@@ -2573,12 +2573,9 @@ fn line_body_start(segment: &str) -> Option<usize> {
     segment[start..].starts_with(['{', '[']).then_some(start)
 }
 
-/// The body that `s` starts with, coloured, and the byte of `s` it ends at.
-/// `typing_at` is where the cursor is (a byte of `s`): the word that ends
-/// there is one being typed, and is not drawn as wrong for what it is not yet.
-fn paint_body(s: &str, typing_at: Option<usize>) -> (String, usize) {
-    let r = "\x1b[0m";
-    let colour = |piece: BodyPiece| match piece {
+/// The colour a piece of JSON is drawn in, wherever JSON is drawn.
+fn body_colour(piece: BodyPiece) -> &'static str {
+    match piece {
         BodyPiece::Key => "\x1b[38;5;110m",     // keys: soft blue
         BodyPiece::Text => "\x1b[38;5;114m",    // string values: green
         BodyPiece::Number => "\x1b[38;5;179m",  // numbers: yellow
@@ -2587,7 +2584,74 @@ fn paint_body(s: &str, typing_at: Option<usize>) -> (String, usize) {
         BodyPiece::TypeKey => "\x1b[38;5;147m", // @type key: light purple
         BodyPiece::Comment => "\x1b[38;5;242m", // comments: dim
         BodyPiece::Wrong => "\x1b[38;5;203m",   // no JSON where it stands: red
+    }
+}
+
+/// A text in the parts it is drawn in, each with its colour or with none.
+type Painted = Vec<(String, Option<&'static str>)>;
+
+/// One JSON value as it is written (`"Ann"`, `42`, `null`, `{"a":1}`), in
+/// its parts and their colours: those of a body under `-x`. A text that is
+/// no JSON is one part without a colour.
+fn json_painted(text: &str) -> Painted {
+    if text.starts_with(['{', '[']) {
+        let scan = scan_body(text, None);
+        let mut parts: Painted = Vec::new();
+        let mut drawn = 0;
+        for &(from, to, piece) in &scan.pieces {
+            if from > drawn {
+                parts.push((text[drawn..from].to_string(), None));
+            }
+            parts.push((text[from..to].to_string(), Some(body_colour(piece))));
+            drawn = to;
+        }
+        if drawn < text.len() {
+            parts.push((text[drawn..].to_string(), None));
+        }
+        return parts;
+    }
+    let piece = match serde_json::from_str::<Value>(text) {
+        Ok(Value::String(_)) => Some(BodyPiece::Text),
+        Ok(Value::Number(_)) => Some(BodyPiece::Number),
+        Ok(Value::Bool(_) | Value::Null) => Some(BodyPiece::Literal),
+        _ => None,
     };
+    vec![(text.to_string(), piece.map(body_colour))]
+}
+
+/// `parts` on one line of at most `budget` columns: what does not fit gives
+/// way to an ellipsis, as in `fit_to_width`. The colours are left out where
+/// the stream is not coloured.
+fn fit_painted(parts: &Painted, budget: usize, coloured: bool) -> String {
+    let whole: String = parts.iter().map(|(text, _)| text.as_str()).collect();
+    let fits = str_width(&whole) <= budget;
+    let mut room = if fits { usize::MAX } else { budget.saturating_sub(1) };
+    let mut out = String::new();
+    for (text, colour) in parts {
+        let shown = if room == usize::MAX { text.as_str() } else { head_chars(text, room) };
+        if room != usize::MAX {
+            room -= str_width(shown);
+        }
+        match colour.filter(|_| coloured && !shown.is_empty()) {
+            Some(colour) => out.push_str(&format!("{}{}\x1b[0m", colour, shown)),
+            None => out.push_str(shown),
+        }
+        if shown.len() < text.len() {
+            break;
+        }
+    }
+    if !fits && budget > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// The body that `s` starts with, coloured, and the byte of `s` it ends at.
+/// `typing_at` is where the cursor is (a byte of `s`): the word that ends
+/// there is one being typed, and is not drawn as wrong for what it is not yet.
+fn paint_body(s: &str, typing_at: Option<usize>) -> (String, usize) {
+    let r = "\x1b[0m";
+    let colour = body_colour;
     // A string or a comment may run over several lines: each line carries
     // its own colour, so a row is coloured whichever rows are drawn above it.
     let paint = |color: &str, text: &str| {
@@ -15129,14 +15193,14 @@ fn markdown_as_text(text: &str) -> String {
 /// What the keys of the form do.
 const PARAM_KEYS: &str = "↑/↓ to move, tab for suggestions, enter to confirm, esc to skip";
 
-/// An expectation of an assertion, said of the value that is asked for.
-fn expectation_in_words(key: &str, value: &str) -> String {
+/// An expectation of an assertion in words, to stand in front of its value.
+fn expectation_words(key: &str) -> &str {
     match key {
-        "is" => format!("needs to be {}", value),
-        "is not" => format!("must not be {}", value),
-        "same as" => format!("needs to be the same as {}", value),
-        "not same as" => format!("must not be the same as {}", value),
-        other => format!("{} {}", other, value),
+        "is" => "needs to be",
+        "is not" => "must not be",
+        "same as" => "needs to be the same as",
+        "not same as" => "must not be the same as",
+        other => other,
     }
 }
 
@@ -15147,8 +15211,8 @@ fn expectation_in_words(key: &str, value: &str) -> String {
 /// tree under the request: the path of each record, and under it a line per
 /// field with its name and its value. Under the tree stands what there is
 /// to say of the field the cursor is on, which changes as the cursor moves:
-/// what the field is, then what it was and what it needs to be. The keys
-/// are the last line.
+/// what the field is, then what it was and what it needs to be, each value
+/// in the colours of the JSON it is. The keys are the last line, dimmed.
 ///
 /// ```text
 /// └─Requires input:
@@ -15217,23 +15281,34 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, in_log: bool, width: usize
     // Under the tree: what there is to say of the field the cursor is on.
     let row = &rows[chosen];
     let shown = |value: &Value| if row.secret && value.is_string() { MASKED_VALUES[0].to_string() } else { value.to_string() };
+    // It is what is read, so it is drawn as the text is, and a value in
+    // it has the colours of the JSON it is. Only a secret has none: nothing
+    // of it is shown, its kind neither.
+    let coloured = colored::control::SHOULD_COLORIZE.should_colorize();
+    let value = |value: &Value| -> Painted {
+        if row.secret { vec![(shown(value), None)] } else { json_painted(&value.to_string()) }
+    };
     let mut info: Vec<String> = Vec::new();
     if let Some(description) = &row.description {
-        info.push(fit_to_width(description, width).dimmed().to_string());
+        info.push(fit_to_width(description, width));
     }
     match &row.note {
         Some(ParamNote::Refused(why)) => info.push(fit_to_width(&format!("refused: {}", collapse_newlines_for_log(why)), width).red().to_string()),
-        Some(ParamNote::Written) => info.push(fit_to_width("written, and it is still not as asserted", width).dimmed().to_string()),
+        Some(ParamNote::Written) => info.push(fit_to_width("written, and it is still not as asserted", width)),
         None => {}
     }
-    let mut needs: Vec<String> = row.was.iter().map(|was| format!("was {}", shown(was))).collect();
-    needs.extend(row.expected.iter().map(|(key, value)| expectation_in_words(key, &shown(value))));
-    let mut needs = collapse_newlines_for_log(&needs.join(", "));
+    let mut needs: Painted = Vec::new();
+    let said = row.was.iter().map(|was| ("was", was)).chain(row.expected.iter().map(|(key, value)| (expectation_words(key), value)));
+    for (words, of) in said {
+        let lead = if needs.is_empty() { "" } else { ", " };
+        needs.push((format!("{}{} ", lead, words), None));
+        needs.extend(value(of));
+    }
     if let (Some(at), true) = (row.picked, row.suggestions.len() > 1) {
-        needs.push_str(&format!(" (suggestion {} of {})", at + 1, row.suggestions.len()));
+        needs.push((format!(" (suggestion {} of {})", at + 1, row.suggestions.len()), None));
     }
     if !needs.is_empty() {
-        info.push(fit_to_width(needs.trim_start(), width).dimmed().to_string());
+        info.push(fit_painted(&needs, width, coloured));
     }
     let keys = fit_to_width(PARAM_KEYS, width).dimmed().to_string();
     let title = fit_to_width(if in_log { "└─Requires input:" } else { "Requires input:" }, width);
@@ -39374,6 +39449,38 @@ PUT /flags/open true   > /tmp/f.json
     }
 
     #[test]
+    fn a_value_is_drawn_in_the_colours_of_the_json_it_is() {
+        let (text, number, literal, key, bracket, r) =
+            ("\x1b[38;5;114m", "\x1b[38;5;179m", "\x1b[38;5;176m", "\x1b[38;5;110m", "\x1b[38;5;245m", "\x1b[0m");
+        let drawn = |written: &str| fit_painted(&json_painted(written), 200, true);
+        assert_eq!(drawn("\"Jahnny\""), format!("{text}\"Jahnny\"{r}"));
+        assert_eq!(drawn("42"), format!("{number}42{r}"));
+        assert_eq!(drawn("12345678901234567890123"), format!("{number}12345678901234567890123{r}"));
+        assert_eq!(drawn("null"), format!("{literal}null{r}"));
+        assert_eq!(drawn("true"), format!("{literal}true{r}"));
+        assert_eq!(
+            drawn("{\"name\":\"Ann\",\"n\":[1,null]}"),
+            format!("{bracket}{{{r}{key}\"name\"{r}:{text}\"Ann\"{r},{key}\"n\"{r}:{bracket}[{r}{number}1{r},{literal}null{r}{bracket}]{r}{bracket}}}{r}")
+        );
+        // What is no JSON has no colour, and neither has anything where the
+        // stream has none.
+        assert_eq!(drawn("********"), "********");
+        assert_eq!(fit_painted(&json_painted("\"Jahnny\""), 200, false), "\"Jahnny\"");
+        // A line is cut as any other is, across its parts, and a colour is
+        // closed where it is cut.
+        let line: Painted = vec![("was ".to_string(), None), ("\"Johnny\"".to_string(), Some(text)), (", needs to be ".to_string(), None), ("42".to_string(), Some(number))];
+        assert_eq!(fit_painted(&line, 200, false), "was \"Johnny\", needs to be 42");
+        assert_eq!(fit_painted(&line, 28, true), format!("was {text}\"Johnny\"{r}, needs to be {number}42{r}"));
+        assert_eq!(fit_painted(&line, 27, true), format!("was {text}\"Johnny\"{r}, needs to be …"));
+        assert_eq!(fit_painted(&line, 8, true), format!("was {text}\"Jo{r}…"));
+        assert_eq!(fit_painted(&line, 4, true), "was…");
+        assert_eq!(fit_painted(&line, 0, true), "");
+        for budget in 0..30 {
+            assert!(str_width(&visible_text(&fit_painted(&line, budget, true))) <= budget, "{budget}");
+        }
+    }
+
+    #[test]
     fn the_parameter_form_keeps_to_the_terminal() {
         // The lines without their colours, whatever the run colours.
         let param_form_lines = |rows: &[ParamRow], chosen: usize, width: usize, height: usize| {
@@ -39399,9 +39506,9 @@ PUT /flags/open true   > /tmp/f.json
         // What a field needs to be, in words.
         let (lines, _, _) = param_form_lines(&rows, 0, 100, 40);
         assert_eq!(lines[lines.len() - 4..lines.len() - 2], ["The name of the agent", "was null, needs to be \"Johnny\""]);
-        assert_eq!(expectation_in_words("is not", "null"), "must not be null");
-        assert_eq!(expectation_in_words("same as", "\"a/b\""), "needs to be the same as \"a/b\"");
-        assert_eq!(expectation_in_words("not same as", "\"a/b\""), "must not be the same as \"a/b\"");
+        assert_eq!(expectation_words("is not"), "must not be");
+        assert_eq!(expectation_words("same as"), "needs to be the same as");
+        assert_eq!(expectation_words("not same as"), "must not be the same as");
 
         // At any size no line is as wide as the terminal, the form is lower
         // than it, and the line that is typed on and the keys are there.

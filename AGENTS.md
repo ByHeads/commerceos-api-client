@@ -1475,7 +1475,10 @@ api -m params.json PUT /assert @asserts.json
   - **Under the tree stands what there is to say of that one field**, and
     it changes as the cursor moves: what the field is, then what it was and
     what it needs to be (`was "Johnny", needs to be "Jahnny"`, `was null,
-    must not be null`), and what the last write to it was answered.
+    must not be null`), and what the last write to it was answered. It is
+    drawn as the text is, and each value in it in the colours of the JSON
+    it is: a string, a number, `true`/`false`/`null`, and the keys and
+    brackets of an object, as a body is coloured under `-x`.
   - **What a field is comes from the failed assertion, or else from the
     API.** A `description` in a failure's entry of the `409` is what is
     shown (for an object, an object of descriptions by member). Where the

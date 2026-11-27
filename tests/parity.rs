@@ -14031,7 +14031,15 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     // filled it in: it is there to be confirmed. The name of the field the
     // cursor is on is bold, and what is said of it is dimmed.
     assert!(term.screen.contains("\x1b[1mname\x1b[0m"), "{:?}", term.screen);
-    assert!(term.screen.contains("\x1b[2mThe name of the thing\x1b[0m"), "{:?}", term.screen);
+    // What is said of the field is drawn as the text is, not dimmed, and a
+    // value in it has the colours of the JSON it is. The keys are dimmed.
+    assert!(term.screen.contains("\r\nThe name of the thing\r\n"), "{:?}", term.screen);
+    assert!(
+        term.screen.contains("\r\nwas \x1b[38;5;176mnull\x1b[0m, needs to be \x1b[38;5;114m\"Johnny\"\x1b[0m\r\n"),
+        "{:?}",
+        term.screen
+    );
+    assert!(term.screen.contains(&format!("\x1b[2m{PARAM_KEYS}\x1b[0m")), "{:?}", term.screen);
     // Nothing was written yet, and what was asked about the values is no
     // request of the run's log.
     assert_eq!(server.seen(), 1);
@@ -14290,6 +14298,8 @@ fn param_mode_shows_nothing_of_a_secret() {
     term.send(b"\x15s3");
     term.pump(Duration::from_millis(300));
     assert_eq!(param_form(&term, 100)[2], "   └──secret  ••");
+    // Nothing of a secret is coloured as a value is: its kind is not shown.
+    assert!(term.screen.contains("\r\nwas ********, needs to be ********\r\n"), "{:?}", term.screen);
     term.send(b"\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(server.take(), [asserted, "PUT /param/x/secret \"s3\"", asserted]);
