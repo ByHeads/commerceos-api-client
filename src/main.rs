@@ -14756,7 +14756,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
     };
     // A description is a text. One of an object may be a text per member.
     let said = |description: Option<&Value>| {
-        description.and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(collapse_newlines_for_log)
+        description.and_then(Value::as_str).map(markdown_as_text).filter(|text| !text.is_empty())
     };
     let row = |path: &str, member: Option<&str>, was: Option<Value>, expected: Vec<(String, Value)>, message: Option<String>, suggested: Vec<Value>, description: Option<String>| {
         let secret = was.as_ref().is_some_and(is_masked)
@@ -14850,7 +14850,7 @@ fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
         let text = |key: &str| metadata.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
         // What the assertion said of the value comes first.
         if row.description.is_none() {
-            row.description = text("description").map(collapse_newlines_for_log);
+            row.description = text("description").map(markdown_as_text).filter(|text| !text.is_empty());
         }
         let kind = text("type").unwrap_or("").to_ascii_lowercase();
         row.secret |= kind.contains("secret");
@@ -15025,8 +15025,80 @@ const SECRET_DOT: &str = "•";
 /// What a path that takes no value says in the form.
 const NOT_WRITTEN_TO: &str = "not a path a value is written to";
 
-/// How many lines of a box a description may take.
-const PARAM_DESCRIPTION_LINES: usize = 3;
+/// A description as plain text on one line. The API writes its descriptions
+/// in Markdown: a link is its text (`[GDPR](https://…)` is `GDPR`, and so
+/// is `[agent]`), and the marks of emphasis, of code, of a heading, of a
+/// quote and of a list item are left out. An underscore inside a word
+/// (`given_name`) and an asterisk between blanks (`2 * 3`) are no marks.
+fn markdown_as_text(text: &str) -> String {
+    fn inline(chars: &[char], out: &mut String) {
+        let is_word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
+        let is_blank = |c: Option<&char>| c.is_none_or(|c| c.is_whitespace());
+        let mut at = 0;
+        while at < chars.len() {
+            let c = chars[at];
+            let before = at.checked_sub(1).and_then(|i| chars.get(i));
+            match c {
+                '\\' if chars.get(at + 1).is_some_and(|next| next.is_ascii_punctuation()) => {
+                    out.push(chars[at + 1]);
+                    at += 2;
+                    continue;
+                }
+                '`' => {}
+                '!' if chars.get(at + 1) == Some(&'[') => {}
+                '~' if chars.get(at + 1) == Some(&'~') => at += 1,
+                '[' => {
+                    // A bracket that another opens in is no link's.
+                    let close = chars[at + 1..].iter().position(|c| matches!(c, ']' | '[')).map(|n| at + 1 + n);
+                    let Some(close) = close.filter(|close| chars[*close] == ']') else {
+                        out.push(c);
+                        at += 1;
+                        continue;
+                    };
+                    inline(&chars[at + 1..close], out);
+                    at = close + 1;
+                    // Where the link leads is not text: `(…)`, or `[…]`.
+                    let ends = match chars.get(at) {
+                        Some('(') => Some(')'),
+                        Some('[') => Some(']'),
+                        _ => None,
+                    };
+                    if let Some(end) = ends.and_then(|end| chars[at..].iter().position(|c| *c == end)) {
+                        at += end + 1;
+                    }
+                    continue;
+                }
+                '*' | '_' => {
+                    let run = chars[at..].iter().take_while(|next| **next == c).count();
+                    let after = chars.get(at + run);
+                    let apart = is_blank(before) && is_blank(after);
+                    let in_word = c == '_' && is_word(before) && is_word(after);
+                    if apart || in_word {
+                        out.extend(std::iter::repeat(c).take(run));
+                    }
+                    at += run;
+                    continue;
+                }
+                _ => out.push(c),
+            }
+            at += 1;
+        }
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut line = line.trim();
+        line = line.trim_start_matches('>').trim_start();
+        if line.starts_with('#') {
+            line = line.trim_start_matches('#').trim_start();
+        }
+        for marker in ["- ", "* ", "+ "] {
+            line = line.strip_prefix(marker).unwrap_or(line);
+        }
+        out.push(' ');
+        inline(&line.chars().collect::<Vec<_>>(), &mut out);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// A terminal narrower than this gets the form without the sides of its
 /// boxes: there is no room for them and a value.
@@ -15035,21 +15107,24 @@ const PARAM_BOX_MIN: usize = 12;
 /// The form as it is drawn: its lines, the line the cursor is on and the
 /// column behind what is typed there.
 ///
-/// Each value is a box: its path in the top edge, with the member's name
-/// in bold, what the value is under it, and the line it is typed on.
+/// The values of one record stand under its path, each in a box of its
+/// own: the member's name in the top edge, one line that says what the
+/// value is, and the line it is typed on.
 ///
 /// ```text
-/// ┌─ api/v1/people/com.heads.foo=123/name ─────────────┐
+/// api/v1/people/com.heads.foo=123
+/// ┌─ name ─────────────────────────────────────────────┐
 /// │ The name of the agent                              │
 /// │ Johnny                                             │
 /// └────────────────────────────────────────────────────┘
 /// ```
 ///
-/// The box the cursor is in is drawn as the text is, the others dimmed.
-/// Under the boxes stands what the server said of the value the cursor is
-/// on, and the keys. No line is wider than the terminal, so none wraps: a
-/// path is cut in front, where it says least, and a value being typed keeps
-/// its end. No more lines are made than fit on the screen with the cursor's
+/// A path that takes no value is one dimmed line, with the reason. The box
+/// the cursor is in is drawn as the text is, the others dimmed. Under the
+/// boxes stands what the server said of the value the cursor is on, and
+/// the keys. No line is wider than the terminal, so none wraps: a path is
+/// cut in front, where it says least, and a value being typed keeps its
+/// end. No more lines are made than fit on the screen with the cursor's
 /// own, so none scrolls off: on a short terminal whole boxes give way, the
 /// ones furthest from the cursor first, and then the top of its own.
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
@@ -15063,46 +15138,41 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         }
         format!("{}{}{}{}", edge("│ "), painted, " ".repeat(inner.saturating_sub(str_width(text))), edge(" │"))
     };
-    // Each box, with the line that is typed on and the column behind the value.
-    let mut boxes: Vec<(Vec<String>, usize, usize)> = Vec::new();
+    // What each value is drawn as: the path it stands under, its lines,
+    // the one that is typed on and the column behind the value.
+    let mut units: Vec<(Option<&str>, Vec<String>, usize, usize)> = Vec::new();
     for (at, row) in rows.iter().enumerate() {
+        if !row.is_asked() {
+            let why = row.message.as_deref().unwrap_or(NOT_WRITTEN_TO);
+            let line = fit_to_width(&format!("{}  {}", row.path, why), width);
+            units.push((None, vec![line.dimmed().to_string()], 0, 0));
+            continue;
+        }
         let edge = |text: &str| if at == chosen { text.to_string() } else { text.dimmed().to_string() };
-        let mut lines: Vec<String> = Vec::new();
-        // The top edge holds the path, the name of the value in bold.
-        let label = if row.is_asked() { row.group_and_label().1 } else { "" };
-        let path = row.value_path();
-        let title = fit_tail_to_width(&path, if sides { width - 6 } else { width });
-        let named = title.len() - label.len().min(title.len());
-        let named = if title.ends_with(label) && title.is_char_boundary(named) { named } else { title.len() };
-        let title_painted = format!("{}{}", &title[..named], title[named..].bold());
-        lines.push(match sides {
-            true => format!("{}{}{}", edge("┌─ "), title_painted, edge(&format!(" {}┐", "─".repeat(width - 5 - str_width(&title))))),
-            false => title_painted,
-        });
-        let said = match (&row.description, row.is_asked()) {
-            (_, false) => vec![row.message.clone().unwrap_or_else(|| NOT_WRITTEN_TO.to_string())],
-            (Some(description), true) => wrap_words(description, inner.max(1)),
-            (None, true) => Vec::new(),
+        // A path of one segment is its own name, under no other.
+        let (heading, name) = match row.group_and_label() {
+            (path, "") => (None, path),
+            (group, label) => (Some(group), label),
         };
-        let cut = said.len() > PARAM_DESCRIPTION_LINES;
-        for (nth, text) in said.iter().take(PARAM_DESCRIPTION_LINES).enumerate() {
-            // The last line that is shown says that there is more.
-            let text = if cut && nth + 1 == PARAM_DESCRIPTION_LINES { format!("{}…", head_chars(text, inner.saturating_sub(1))) } else { fit_to_width(text, inner) };
+        let title = fit_to_width(name, if sides { width - 6 } else { width });
+        let mut lines = vec![match sides {
+            true => format!("{}{}{}", edge("┌─ "), title.bold(), edge(&format!(" {}┐", "─".repeat(width - 5 - str_width(&title))))),
+            false => title.bold().to_string(),
+        }];
+        if let Some(description) = &row.description {
+            let text = fit_to_width(description, inner);
             lines.push(framed(&text, text.dimmed().to_string(), &edge));
         }
-        let (mut typed_on, mut column) = (0, 0);
-        if row.is_asked() {
-            let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
-            // A column is left for the cursor behind what is typed.
-            let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), inner.saturating_sub(1));
-            typed_on = lines.len();
-            column = if sides { 2 } else { 0 } + str_width(&value);
-            lines.push(framed(&value, value.clone(), &edge));
-        }
+        let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
+        // A column is left for the cursor behind what is typed.
+        let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), inner.saturating_sub(1));
+        let typed_on = lines.len();
+        let column = if sides { 2 } else { 0 } + str_width(&value);
+        lines.push(framed(&value, value.clone(), &edge));
         if sides {
             lines.push(edge(&format!("└{}┘", "─".repeat(width - 2))));
         }
-        boxes.push((lines, typed_on, column));
+        units.push((heading, lines, typed_on, column));
     }
 
     let room = width.saturating_sub(2);
@@ -15133,38 +15203,48 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         if filled == 1 { "value" } else { "values" }
     );
 
-    // The boxes, the two lines under them, and the cursor's own row have to
-    // fit. A height of 0 is a terminal that gave none. The box that is typed
-    // in is there first; then the ones above it, nearest first, and the ones
-    // under it, for as long as each fits whole.
+    // The values, the two lines under them, and the cursor's own row have
+    // to fit. A height of 0 is a terminal that gave none. The box that is
+    // typed in is there first; then the ones above it, nearest first, and
+    // the ones under it, for as long as each fits whole. A path is said
+    // once over the boxes that follow each other under it.
     let fits = if height > 0 { height.saturating_sub(3).max(1) } else { usize::MAX };
+    let cost = |first: usize, last: usize| -> usize {
+        let mut said: Option<&str> = None;
+        let mut total = 0;
+        for (heading, lines, _, _) in &units[first..=last] {
+            total += lines.len() + usize::from(heading.is_some() && *heading != said);
+            said = *heading;
+        }
+        total
+    };
     let (mut first, mut last) = (chosen, chosen);
-    let mut used = boxes[chosen].0.len();
-    while first > 0 && used + boxes[first - 1].0.len() <= fits {
+    while first > 0 && cost(first - 1, last) <= fits {
         first -= 1;
-        used += boxes[first].0.len();
     }
-    while last + 1 < boxes.len() && used + boxes[last + 1].0.len() <= fits {
+    while last + 1 < units.len() && cost(first, last + 1) <= fits {
         last += 1;
-        used += boxes[last].0.len();
     }
     let mut lines: Vec<String> = Vec::new();
     let (mut line, mut column) = (0, 0);
-    for (at, (of_box, typed_on, behind)) in boxes.into_iter().enumerate().skip(first).take(last + 1 - first) {
-        if at != chosen {
-            lines.extend(of_box);
-            continue;
+    let mut said: Option<&str> = None;
+    for (at, (heading, of_box, typed_on, behind)) in units.into_iter().enumerate().skip(first).take(last + 1 - first) {
+        if let Some(path) = heading.filter(|_| heading != said) {
+            lines.push(fit_tail_to_width(path, width));
         }
-        // A box too high for the terminal keeps the line that is typed on
-        // and what is under it.
-        let cut = (typed_on + 1).saturating_sub(fits.saturating_sub(of_box.len() - 1 - typed_on).max(1));
-        line = lines.len() + typed_on - cut;
-        column = behind;
-        lines.extend(of_box.into_iter().skip(cut).take(fits));
+        said = heading;
+        if at == chosen {
+            line = lines.len() + typed_on;
+            column = behind;
+        }
+        lines.extend(of_box);
     }
+    // A box too high for the terminal keeps the line that is typed on.
+    let cut = lines.len().saturating_sub(fits).min(line);
+    let mut lines: Vec<String> = lines.into_iter().skip(cut).take(fits).collect();
     lines.push(format!("  {}", about));
     lines.push(format!("  {}", fit_to_width(&hint, room).dimmed()));
-    (lines, line, column)
+    (lines, line - cut, column)
 }
 
 /// Ask for the values, in a form on the terminal: drawn on stderr, with the
@@ -39215,6 +39295,23 @@ PUT /flags/open true   > /tmp/f.json
     }
 
     #[test]
+    fn a_description_in_markdown_is_plain_text() {
+        for (written, read) in [
+            ("The name of the agent", "The name of the agent"),
+            ("Forgotten under the [GDPR](https://en.wikipedia.org/wiki/GDPR) right to erasure", "Forgotten under the GDPR right to erasure"),
+            ("The most common type of [agent] – a [person][p]", "The most common type of agent – a person"),
+            ("A **bold** and *slanted* and __bold__ and _slanted_ `code` word", "A bold and slanted and bold and slanted code word"),
+            ("The given_name of 2 * 3, a snake_case_word", "The given_name of 2 * 3, a snake_case_word"),
+            ("# A heading\n\n> quoted\n- one\n* two\n\nand  more ", "A heading quoted one two and more"),
+            ("An ![image](x.png), ~~gone~~, \\*kept\\*, a [ alone and **[bold link](u)**", "An image, gone, *kept*, a [ alone and bold link"),
+            ("A path like /people~count stays", "A path like /people~count stays"),
+            ("  ", ""),
+        ] {
+            assert_eq!(markdown_as_text(written), read, "{written:?}");
+        }
+    }
+
+    #[test]
     fn the_parameter_form_keeps_to_the_terminal() {
         // The lines without their colours, whatever the run colours.
         let param_form_lines = |rows: &[ParamRow], chosen: usize, width: usize, height: usize| {
@@ -39222,38 +39319,12 @@ PUT /flags/open true   > /tmp/f.json
             (lines.iter().map(|line| visible_text(line)).collect::<Vec<_>>(), line, column)
         };
         let mut rows = failed_parameters(FAILED).unwrap();
-        rows.truncate(5);
         rows[0].description = Some("The name of the agent".to_string());
-        rows[1].description = Some("A text that is a good deal longer than the box it stands in is wide, and so goes on for more lines than a box has for it, which is three, whatever is said".to_string());
+        rows[1].description = Some("A text that is a good deal longer than the box it stands in is wide".to_string());
         rows[1].note = Some(ParamNote::Refused("400 Bad Request".to_string()));
         rows[3].text = "s3cret".to_string();
         let (lines, line, column) = param_form_lines(&rows, 1, 51, 40);
-        assert_eq!(
-            lines,
-            [
-                "┌─ api/v1/people/com.x.id=1/name ────────────────┐",
-                "│ The name of the agent                          │",
-                "│ Johnny                                         │",
-                "└────────────────────────────────────────────────┘",
-                "┌─ api/v1/org/name ──────────────────────────────┐",
-                "│ A text that is a good deal longer than the box │",
-                "│ it stands in is wide, and so goes on for more  │",
-                "│ lines than a box has for it, which is three,…  │",
-                "│ A                                              │",
-                "└────────────────────────────────────────────────┘",
-                "┌─ api/v1/people~count ──────────────────────────┐",
-                "│ not a path a value is written to               │",
-                "└────────────────────────────────────────────────┘",
-                "┌─ api/v1/clients/x/secret ──────────────────────┐",
-                "│ ••••••                                         │",
-                "└────────────────────────────────────────────────┘",
-                "┌─ api/v1/nowhere/x ─────────────────────────────┐",
-                "│ The path could not be read.                    │",
-                "└────────────────────────────────────────────────┘",
-                "  refused: 400 Bad Request · was \"System\" · is no…",
-                "  ↑/↓ to move, tab for suggestions, enter to writ…",
-            ]
-        );
+        assert_eq!(lines, FORM_AT_51, "{lines:#?}");
         // The cursor stands behind what is typed in the chosen box.
         assert_eq!((line, column), (8, 3));
         // Nothing of a secret is in what is drawn.
@@ -39266,7 +39337,7 @@ PUT /flags/open true   > /tmp/f.json
         rows[0].text = "a value that is a good deal longer than a narrow terminal".to_string();
         for width in [200, 80, 40, 24, 13, 12, 10, 6] {
             for height in [0, 50, 9, 8, 6, 5, 4, 2] {
-                for chosen in [0, 1, 3] {
+                for chosen in [0, 1, 3, 6] {
                     let (lines, line, column) = param_form_lines(&rows, chosen, width, height);
                     let size = format!("{width}x{height} at {chosen}: {lines:#?}");
                     assert!(lines.iter().all(|l| str_width(l) < width), "{size}");
@@ -39283,13 +39354,12 @@ PUT /flags/open true   > /tmp/f.json
             }
         }
         // A value being typed keeps its end, and a path its end too.
-        let (lines, _, _) = param_form_lines(&rows, 0, 31, 40);
-        assert_eq!(lines[0], "┌─ …/people/com.x.id=1/name ─┐");
-        assert_eq!(lines[2], "│ …r than a narrow terminal  │");
-        // On a short terminal the box that is typed in is there, whole.
-        let (lines, line, _) = param_form_lines(&rows, 3, 51, 7);
-        assert_eq!(lines[..3], ["┌─ api/v1/clients/x/secret ──────────────────────┐", "│ ••••••                                         │", "└────────────────────────────────────────────────┘"]);
-        assert_eq!((lines.len(), line), (5, 1));
+        let (lines, _, _) = param_form_lines(&rows, 0, 21, 40);
+        assert_eq!(lines[..4], ["…1/people/com.x.id=1", "┌─ name ───────────┐", "│ The name of the… │", "│ …arrow terminal  │"], "{lines:#?}");
+        // On a short terminal the box that is typed in is there, under its
+        // path, and the second of two under one path has the path too.
+        let (lines, line, _) = param_form_lines(&rows, 6, 51, 8);
+        assert_eq!((lines[0].as_str(), lines[1].starts_with("┌─ kind ─"), lines.len(), line), ("api/v1/people/com.x.id=2", true, 6, 2), "{lines:#?}");
     }
 
     #[test]
@@ -39314,4 +39384,31 @@ PUT /flags/open true   > /tmp/f.json
             ]
         );
     }
+    const FORM_AT_51: [&str; 25] = [
+        "api/v1/people/com.x.id=1",
+        "┌─ name ─────────────────────────────────────────┐",
+        "│ The name of the agent                          │",
+        "│ Johnny                                         │",
+        "└────────────────────────────────────────────────┘",
+        "api/v1/org",
+        "┌─ name ─────────────────────────────────────────┐",
+        "│ A text that is a good deal longer than the bo… │",
+        "│ A                                              │",
+        "└────────────────────────────────────────────────┘",
+        "api/v1/people~count  not a path a value is writte…",
+        "api/v1/clients/x",
+        "┌─ secret ───────────────────────────────────────┐",
+        "│ ••••••                                         │",
+        "└────────────────────────────────────────────────┘",
+        "api/v1/nowhere/x  The path could not be read.",
+        "api/v1/people/com.x.id=2",
+        "┌─ name ─────────────────────────────────────────┐",
+        "│ Ann                                            │",
+        "└────────────────────────────────────────────────┘",
+        "┌─ kind ─────────────────────────────────────────┐",
+        "│ y                                              │",
+        "└────────────────────────────────────────────────┘",
+        "  refused: 400 Bad Request · was \"System\" · is no…",
+        "  ↑/↓ to move, tab for suggestions, enter to writ…",
+    ];
 }

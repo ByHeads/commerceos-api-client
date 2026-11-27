@@ -1452,35 +1452,39 @@ api -m params.json PUT /assert @asserts.json
   whatever stdin is:
 
   ```
-  ┌─ api/v1/people/com.heads.foo=123/name ───────────────────────────────┐
+  api/v1/people/com.heads.foo=123
+  ┌─ name ───────────────────────────────────────────────────────────────┐
   │ The name of the agent                                                │
   │ Johnny                                                               │
   └──────────────────────────────────────────────────────────────────────┘
-  ┌─ api/v1/people/com.heads.foo=123/gdprForgotten ──────────────────────┐
-  │ Whether the person has requested to be forgotten under the           │
-  │ [GDPR](https://en.wikipedia.org/wiki/General_Data_Protection_Regula… │
+  ┌─ gdprForgotten ──────────────────────────────────────────────────────┐
+  │ Whether the person has requested to be forgotten under the GDPR rig… │
   │ true                                                                 │
   └──────────────────────────────────────────────────────────────────────┘
-  ┌─ api/v1/people/com.mi6.id=006/personalNumber ────────────────────────┐
+  api/v1/people/com.mi6.id=006
+  ┌─ personalNumber ─────────────────────────────────────────────────────┐
   │ The personal identification number of the person                     │
   │                                                                      │
   └──────────────────────────────────────────────────────────────────────┘
-  ┌─ api/v1/people~count ────────────────────────────────────────────────┐
-  │ not a path a value is written to                                     │
-  └──────────────────────────────────────────────────────────────────────┘
+  api/v1/people~count  not a path a value is written to
     was null · is not null
     ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip
   ```
 
-  - **Each value is a box.** Its top edge has the value's path, the name
-    of the member in bold. Under it is what the value is, on up to three
-    lines, and the last line of the box is where the value is typed. The
-    box the cursor is in is drawn as the text is, the others dimmed.
+  - **Each value is a box, under the path of its record.** The path is
+    said once, over the boxes of its members. A box has the member's name
+    in its top edge, one line that says what the value is, and the line
+    the value is typed on. The box the cursor is in is drawn as the text
+    is, the others dimmed.
   - **What a value is comes from the failed assertion, or else from the
     API.** A `description` in a failure's entry of the `409` is what is
     shown (for an object, an object of descriptions by member). Where the
     assertion says nothing, it is the description `GET <path>~metadata`
     answers. A value neither says anything of has a box without one.
+  - **A description is shown as plain text, on one line.** The API writes
+    its descriptions in Markdown: a link is its text (`[GDPR](https://…)`
+    is `GDPR`), and the marks of emphasis and of code are left out. What
+    does not fit on the line is cut.
   - **A path that is to hold an object asks for its members.** For `"is":
     { "name": "Johnny", "gdprForgotten": true }` each member that is not as
     expected is a box of its own, and they are written as one `PUT` of the
@@ -1501,9 +1505,9 @@ api -m params.json PUT /assert @asserts.json
     is not written. What is still not as asserted is asked for again.
   - **Esc skips it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). `ctrl+c` ends the run.
-  - A path no value can be put at is listed and not asked for: one behind
-    an operator (`…~count`) or in a selector (`a ?? b`), and one the server
-    did not compare (its `message` is shown).
+  - A path no value can be put at is one line, with the reason, and is not
+    asked for: one behind an operator (`…~count`) or in a selector (`a ??
+    b`), and one the server did not compare (its `message` is shown).
 - **A failed assertion is not an error under `-m`**: its `409` is printed
   in orange, as an answer that was asked for, and what it lacks is asked
   for next. A `400`, or any other status, is red as ever.
