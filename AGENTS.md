@@ -1388,6 +1388,42 @@ PUT /assert {"api/v1/people~count":{"is":3}}
   under `failures` (`was`, `expected`, and a `suggestion` where there is
   one); a request the server can't read answers `400`. `-f` turns both into
   a stopped batch with that body on stdout.
+- **What an assertion may hold**, beside `is` and `is not`:
+
+  ```
+  PUT /assert {
+    "api/v1/stores/com.x.id=1/chain": {
+      "is in": ["7-eleven", "pressbyran"],          // one of these
+      "description": "Every store belongs to a chain."
+    },
+    "api/v1/stores/com.x.id=1/status": { "is not in": [null, "Pending"] },
+    "api/v1/people/com.x.id=1/givenName": {
+      "is": { "@resolveValue": "$prior/familyName" } // what a selector answers
+    },
+    "api/v1/config-panels/com.x.p/configuration/chain": {
+      "is in": { "@resolveValue": "api/v1/key-value-stores/com.x.s/cfg/chains" },
+      "suggest": { "@resolveValue": "api/v1/key-value-stores/com.x.s/cfg/chains" }
+    }
+  }
+  ```
+
+  - `is in` and `is not in` take an array of alternatives, each compared as
+    `is` compares: any of them, or none of them.
+  - `suggest` (a value or a list) and `resolveSuggest` (a selector or a
+    list) say what to write where the assertion fails; `same as` and `not
+    same as` take one selector each; `description` is handed back in the
+    failure, as written.
+  - **Where a value stands, a directive may stand**: in `is`, `is not`, `is
+    in`, `is not in` and `suggest`, as the whole value, as one alternative
+    of a list, or as a member at any depth. `{ "@resolveValue":
+    "<selector>" }` is what the selector answers (`$prior` is the object the
+    path stands in, `$this` what it holds), `{ "@value": 5 }` is that value,
+    and a false `"@if": "<selector>"` beside either leaves out what it
+    stands on. The server reads them: a failure shows the values they
+    answered under `expected` and as suggestions, never the directive.
+  - Any other key that begins with `@` (a typo such as `@resolvevalue`, or
+    a directive on the assertion itself, beside `is`) answers `400`, and so
+    does a selector that addresses nothing.
 - **Put `PUT /assert` on a line of its own.** A pass is `200` with `null`,
   and `null` is falsy to `&&`/`||`, to `sleep while` and to the `assert`
   keyword. So `PUT /assert {…} && PUT /x {…}` never runs the write, and
@@ -1448,6 +1484,8 @@ api -m params.json PUT /assert @asserts.json
   written to, and a `null` is no value: it would clear what is there. A
   member of an object that is asserted is named by its own path
   (`…/com.heads.foo=123/name`), or the file gives the object for the path.
+  A value may be a directive (`{ "@resolveValue": "api/v1/…" }`): it is
+  written as it is, and the server reads it where it is written.
 - **What the file has no value for is asked for at the terminal**, in a
   form that is drawn on stderr and reads its keys from the terminal,
   whatever stdin is:
@@ -1508,6 +1546,14 @@ api -m params.json PUT /assert @asserts.json
     filled in; the one there is to choose is. The line under the tree says
     them: `needs to be "Ann", "Bob" or "Cy"`, `must not be null, can be
     true or false`. Anything else can still be typed.
+  - **A directive in the assertion is read by the server**, so the form
+    has what it answered: for `"is in": { "@resolveValue": "<a list>" }`
+    `tab` goes through the elements of that list, the value of `"is": {
+    "@resolveValue": … }` is filled in, and a `suggest` that resolves to a
+    list is a suggestion an element. A failure that still holds a directive
+    comes from a server that does not read them in an assertion: its path
+    is listed with `this server did not read the `@resolveValue` of the
+    assertion`, and is not asked for or written to.
   - **A text is taken as it is typed.** Where the value's type is a string,
     `42` is the text `"42"`. Any other value is JSON where what is typed is
     JSON (`42`, `true`, `{"a": 1}`) and text otherwise. `ctrl+u` empties
@@ -2020,6 +2066,8 @@ Run it: `api -s workshop.api`.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
 - **Enter through the form of `-m` with suggestions filled in** → they are written when the last field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
+- **`"@resolveValue"` beside `is`, on the assertion** → `400`: a directive stands where a value does, `"is": { "@resolveValue": "…" }`. And `{ "@resolveValue": "5" }` addresses nothing: a number is `{ "@value": 5 }`.
+- **A path in the form of `-m` that says `this server did not read the `@resolveValue` of the assertion`** → the server is from before directives were read in an assertion, and sent the directive back as written. The client does not write it. Run against a server that reads them.
 - **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name. A value whose type is a string is the text that is typed.
 - **`-b` alone, expecting the default connection's key** → none is sent, and the request is answered `401`. Add `-k`, or `-c <name>` to lend that connection's credential to the other host.
 - **`"token_env": "<the token>"`** → rejected or reported as an unset variable. It takes the *name* of an environment variable, so the secret stays out of the file.

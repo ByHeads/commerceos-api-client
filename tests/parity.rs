@@ -415,6 +415,33 @@ fn answer(
 /// or `refused` never does. A failure is said as the API says it: `was` (the mask for a
 /// path named `secret`), `expected`, and the suggestions of `suggest`, or
 /// `is` where there is none. A path named `unread` was not compared.
+/// A value of an assertion with its directives read, as the API reads them
+/// before it compares: `@resolveValue` is what its selector answers (a list
+/// for a selector that ends in `/chains`, `"pbx"` for one that ends in
+/// `/chain`), `@value` is its value, and a false `@if` leaves out what it
+/// stands on (`None`).
+fn directives_read(value: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::{json, Value};
+    match value {
+        Value::Object(members) if members.keys().any(|key| ["@if", "@value", "@resolveValue"].contains(&key.as_str())) => {
+            if members.get("@if").and_then(Value::as_str) == Some("false") {
+                return None;
+            }
+            match members.get("@resolveValue").and_then(Value::as_str) {
+                Some(selector) if selector.ends_with("/chains") => Some(json!(["7-eleven", "pressbyran", "pbx"])),
+                Some(selector) if selector.ends_with("/chain") => Some(json!("pbx")),
+                Some(_) => Some(Value::Null),
+                None => members.get("@value").and_then(directives_read),
+            }
+        }
+        Value::Object(members) => {
+            Some(Value::Object(members.iter().filter_map(|(key, of)| Some((key.clone(), directives_read(of)?))).collect()))
+        }
+        Value::Array(elements) => Some(Value::Array(elements.iter().filter_map(directives_read).collect())),
+        other => Some(other.clone()),
+    }
+}
+
 fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
     let asserted: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let asserted = asserted.as_object().cloned().unwrap_or_default();
@@ -424,6 +451,12 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
         let takes_writes = !path.contains("stuck") && !path.contains("refused");
         let last_write = log.iter().rev().find_map(|line| line.strip_prefix(&written));
         let mut expected = assertion.as_object().cloned().unwrap_or_default();
+        // The directives of an assertion are read before it is compared: a
+        // failure shows what they answered. A path named `stale` is answered
+        // as a server from before that answers, with the directive as written.
+        if !path.contains("stale") {
+            expected = expected.iter().filter_map(|(key, of)| Some((key.clone(), directives_read(of)?))).collect();
+        }
         // A record holds the members that were written to it, and an
         // assertion of some of them holds when each was.
         if let (Some(wanted), true) = (expected.get("is").and_then(|is| is.as_object()), path.contains("record")) {
@@ -14421,6 +14454,82 @@ fn param_mode_offers_the_alternatives_of_a_value() {
             asserted
         ]
     );
+}
+
+/// An assertion may hold a directive where a value stands (`@resolveValue`,
+/// `@if`, `@value`). The API reads them, and a failure holds what they
+/// answered: the list a selector answered is what `tab` goes through, the
+/// value it answered is filled in, and a resolved `suggest` is a suggestion
+/// an element. A directive a server left as written is no value to write.
+#[cfg(unix)]
+#[test]
+fn param_mode_reads_what_the_directives_of_an_assertion_answered() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/x/chain":{"is in":{"@resolveValue":"api/v1/param/lists/chains"}},"#,
+        r#""api/v1/param/x/name":{"is":{"@resolveValue":"api/v1/param/y/chain"}},"#,
+        r#""api/v1/param/x/label":{"is not":null,"suggest":{"@resolveValue":"api/v1/param/lists/chains"}},"#,
+        r#""api/v1/param/x/kind":{"is in":["x",{"@if":"false","@value":"gone"}]},"#,
+        r#""api/v1/param/x/stale":{"is":{"@resolveValue":"api/v1/param/y/chain"}}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-sm", "p.api"], 100, 30);
+    let form = param_form(&term, 100);
+    assert_eq!(
+        form,
+        [
+            "└──Requires input:",
+            "└──api/v1/param/x",
+            "   └──chain",
+            "   └──name   pbx",
+            "   └──label  7-eleven",
+            // The one alternative an `@if` left is filled in.
+            "   └──kind   x",
+            "└──api/v1/param/x/stale  this server did not read the `@resolveValue` of the assertion",
+            "The chain of the thing",
+            "was null, needs to be \"7-eleven\", \"pressbyran\" or \"pbx\"",
+            PARAM_KEYS,
+        ],
+        "{}",
+        term.screen
+    );
+    // Tab goes through the list the selector answered.
+    term.send(b"\t\t");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert_eq!(param_typed(&form, "chain"), "pressbyran", "{form:#?}");
+    assert!(form[form.len() - 2].ends_with("(suggestion 2 of 3)"), "{form:#?}");
+    term.send(b"\r\r");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert_eq!(form[form.len() - 2], "must not be null (suggestion 1 of 3)", "{form:#?}");
+    term.send(b"\r\r");
+    // What is left is the path with the directive nobody read: it is not
+    // asked for, so the 409 stands and the run goes on.
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(
+        server.take(),
+        [
+            asserted,
+            "PUT /param/x/chain \"pressbyran\"",
+            "PUT /param/x/name \"pbx\"",
+            "PUT /param/x/label \"7-eleven\"",
+            "PUT /param/x/kind \"x\"",
+            asserted
+        ]
+    );
+    let shown = pty::rows(&term.screen, 100).join("\n");
+    assert!(!shown.contains("Requires input") && !shown.contains("PUT api/v1/param/x/stale"), "{shown}");
+
+    // A value of the parameters file may be a directive itself: it is
+    // written as it is, for the API to read where it is written.
+    let server = RecordingServer::start();
+    std::fs::write(d.join("values.json"), r#"{"api/v1/param/x/name":{"@resolveValue":"api/v1/param/y/chain"}}"#).unwrap();
+    let ran = run_in(&server, d, &["-s", "-m", "values.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.sent, [asserted, "PUT /param/x/name {\"@resolveValue\":\"api/v1/param/y/chain\"}", asserted]);
 }
 
 /// The form keeps to the terminal it is in: no line is wider than it, so

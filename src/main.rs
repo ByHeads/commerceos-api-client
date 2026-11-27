@@ -14718,6 +14718,22 @@ struct ParamRow {
     text: String,
 }
 
+/// The directives of a write envelope. In an assertion they stand where a
+/// value does (`"is": { "@resolveValue": "api/v1/…" }`), and the server
+/// reads them: a failure holds what they answered, not the directive.
+const DIRECTIVE_KEYS: [&str; 3] = ["@if", "@value", "@resolveValue"];
+
+/// The directive `value` holds, at any depth, where it holds one.
+fn directive_in(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Object(members) => members.iter().find_map(|(key, of)| {
+            DIRECTIVE_KEYS.iter().copied().find(|directive| directive == key).or_else(|| directive_in(of))
+        }),
+        Value::Array(elements) => elements.iter().find_map(directive_in),
+        _ => None,
+    }
+}
+
 fn is_masked(value: &Value) -> bool {
     matches!(value, Value::String(text) if MASKED_VALUES.contains(&text.as_str()))
 }
@@ -14900,6 +14916,11 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             _ => failure.get("suggestion").cloned().into_iter().collect(),
         };
         let message = failure.get("message").and_then(Value::as_str).map(str::to_string);
+        // A directive that is still in a failure was not read by the server
+        // (one from before it read them in an assertion). It is no value to
+        // fill in or to write: the path is listed, and not asked for.
+        let unread = expected.iter().map(|(_, of)| of).chain(&suggested).find_map(directive_in);
+        let message = message.or_else(|| unread.map(|directive| format!("this server did not read the `{}` of the assertion", directive)));
         // The object the path is to hold, where that is all that failed.
         let wanted = match expected.as_slice() {
             [(key, Value::Object(wanted))] if key == "is" && !wanted.is_empty() && message.is_none() && is_writable_path(path) => Some(wanted),
@@ -39448,6 +39469,65 @@ PUT /flags/open true   > /tmp/f.json
         for kind in ["", "string?", "strict string", "number", "person", "'a' and 'b'", "'a' or b", "'open", "list of 'a' or 'b'"] {
             assert!(type_alternatives(kind).is_empty(), "{kind}");
         }
+    }
+
+    #[test]
+    fn a_failure_holds_what_the_directives_of_its_assertion_answered() {
+        // As the API answers `"is in": { "@resolveValue": "<a list>" }`,
+        // `"is": { "@resolveValue": "$prior/familyName" }`, a member of an
+        // object from a directive, and a `suggest` that is a resolved list.
+        let resolved = r#"{"@type":"failed assertion","details":"4 of 5 assertions failed.","failures":[{
+            "api/v1/config-panels/p/configuration/chain":{"was":"ica","expected":{"is in":["7-eleven","pressbyran","pbx"]}},
+            "api/v1/people/x/givenName":{"was":"Martin","expected":{"is":"Förnwall"},"suggestion":"Förnwall"},
+            "api/v1/key-value-stores/s/cfg":{"was":{"chain":"x","n":5},"expected":{"is":{"chain":"pbx","n":5}},"suggestion":{"chain":"pbx","n":5}},
+            "api/v1/config-panels/p/configuration/label":{"was":null,"expected":{"is not":null},"suggestion":"7-eleven","suggestions":["7-eleven","pressbyran","pbx"]}
+        },{}]}"#;
+        let rows = failed_parameters(resolved).unwrap();
+        assert!(rows.iter().all(|row| row.is_asked() && row.message.is_none()));
+        let chains = vec![json!("7-eleven"), json!("pressbyran"), json!("pbx")];
+        // The list a selector answered is what the value can be.
+        assert_eq!((rows[0].suggestions.clone(), rows[0].picked), (chains.clone(), None));
+        assert_eq!((rows[1].text.as_str(), rows[1].picked), ("Förnwall", Some(0)));
+        // An object: the member that is not as the directive answered.
+        assert_eq!((rows[2].value_path(), rows[2].text.as_str()), ("api/v1/key-value-stores/s/cfg/chain".to_string(), "pbx"));
+        assert_eq!(rows.len(), 4);
+        // A resolved list as `suggest`: a suggestion an element, the first filled in.
+        assert_eq!((rows[3].suggestions.clone(), rows[3].text.as_str()), (chains, "7-eleven"));
+        let about = |at: usize| {
+            let (lines, _, _) = param_form_lines(&rows, at, true, 200, 0);
+            visible_text(&lines[lines.len() - 3])
+        };
+        assert_eq!(about(0), "was \"ica\", needs to be \"7-eleven\", \"pressbyran\" or \"pbx\"");
+        assert_eq!(about(3), "must not be null (suggestion 1 of 3)");
+
+        // A directive that is still in a failure was not read: it is no
+        // value to fill in or to write, and its path is not asked for.
+        assert_eq!(directive_in(&json!({"a": [1, {"b": {"@resolveValue": "x"}}]})), Some("@resolveValue"));
+        assert_eq!(directive_in(&json!({"@if": "false", "@value": 1})), Some("@if"));
+        assert_eq!(directive_in(&json!({"@type": "person", "name": "@value"})), None);
+        let unread = r#"{"@type":"failed assertion","failures":{
+            "a/x/name":{"was":null,"expected":{"is":{"@resolveValue":"api/v1/o/name"}},"suggestion":{"@resolveValue":"api/v1/o/name"}},
+            "a/x/kind":{"was":null,"expected":{"is in":[{"@if":"false","@value":"a"},"b"]}},
+            "a/x/told":{"was":null,"expected":{"is not":null},"suggestions":["plain",{"@value":5}]},
+            "a/x/record":{"was":null,"expected":{"is":{"name":{"@resolveValue":"api/v1/o/name"}}}},
+            "a/x/unread":{"message":"The 'same as' selector could not be read.","expected":{"is":{"@resolveValue":"x"},"same as":"y"}},
+            "a/x/plain":{"was":null,"expected":{"is":"Ann"},"suggestion":"Ann"}}}"#;
+        let rows = failed_parameters(unread).unwrap();
+        let said: Vec<(&str, bool, Option<&str>)> = rows.iter().map(|row| (row.path.as_str(), row.is_asked(), row.message.as_deref())).collect();
+        assert_eq!(
+            said,
+            [
+                ("a/x/name", false, Some("this server did not read the `@resolveValue` of the assertion")),
+                ("a/x/kind", false, Some("this server did not read the `@if` of the assertion")),
+                ("a/x/told", false, Some("this server did not read the `@value` of the assertion")),
+                // An object is not taken apart into a field called `@resolveValue`.
+                ("a/x/record", false, Some("this server did not read the `@resolveValue` of the assertion")),
+                // What the server says of an assertion it did not compare stands.
+                ("a/x/unread", false, Some("The 'same as' selector could not be read.")),
+                ("a/x/plain", true, None),
+            ]
+        );
+        assert!(rows[..5].iter().all(|row| row.member.is_none()));
     }
 
     #[test]
