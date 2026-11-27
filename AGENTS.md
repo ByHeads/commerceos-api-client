@@ -1467,7 +1467,8 @@ api -m params.json PUT /assert @asserts.json
   - **It is a list of fields, one line each**: the name of the field and
     its value, under the path of the record it is a field of. The path is
     said once, over its fields. `›` marks the field the cursor is on, and
-    what is typed goes there.
+    what is typed goes there. The cursor starts on the first field, also
+    where a suggestion has filled it in: it is there to be confirmed.
   - **Under the list stands what there is to say of that one field**: what
     it is, then what the server said of it (what it `was`, what was
     expected, and what the last write to it was answered), then the keys.

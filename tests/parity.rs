@@ -13999,25 +13999,26 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         form,
         [
             "api/v1/param/x",
-            "  name     Johnny",
-            "› age",
+            "› name     Johnny",
+            "  age",
             "  kind     one",
             "api/v1/param/y",
             "  refused",
             "  bare",
             "api/v1/param/list~count  not a path a value is written to",
             "api/v1/param/unread  The path could not be read.",
-            "  The age of the thing",
-            "  was null · is not null",
+            "  The name of the thing",
+            "  was null · is \"Johnny\"",
             "  ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip",
         ],
         "{}",
         term.screen
     );
-    // The name of the field the cursor is on is bold, and what is said of
-    // it is dimmed.
-    assert!(term.screen.contains("\x1b[1mage\x1b[0m"), "{:?}", term.screen);
-    assert!(term.screen.contains("\x1b[2mThe age of the thing\x1b[0m"), "{:?}", term.screen);
+    // The cursor starts on the first field, also where a suggestion has
+    // filled it in: it is there to be confirmed. The name of the field the
+    // cursor is on is bold, and what is said of it is dimmed.
+    assert!(term.screen.contains("\x1b[1mname\x1b[0m"), "{:?}", term.screen);
+    assert!(term.screen.contains("\x1b[2mThe name of the thing\x1b[0m"), "{:?}", term.screen);
     // The 409 is an answer under `-m`, not an error: it is not red.
     assert!(term.screen.contains("\x1b[38;5;208m409 Conflict") && !term.screen.contains("\x1b[31m409"), "{:?}", term.screen);
     // Nothing was written yet, and what was asked about the values is no
@@ -14028,6 +14029,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     // A number is a number. Down to the suggestions: tab goes through them
     // and round, shift+tab back. A text is the text that is typed, also
     // where it reads as a number.
+    term.send(b"\x1b[B");
     term.send(b"42");
     term.send(b"\x1b[B");
     term.send(b"\t");

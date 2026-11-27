@@ -15255,7 +15255,9 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
 /// when it ends, and the run's log goes on where it was.
 fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
     let asked: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked()).collect();
-    let mut chosen = asked.iter().copied().find(|at| rows[*at].value().is_none()).unwrap_or(asked[0]);
+    // The cursor starts on the first field, filled in or not: a value that
+    // was suggested is there to be confirmed, not to be passed over.
+    let mut chosen = asked[0];
     let _colour = ForStderr::new();
     let mut screen = io::stderr();
     let was_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
