@@ -14640,7 +14640,8 @@ struct ParamRow {
     /// The value is a text (its type is a string): what is typed is that
     /// text, also where it could be read as JSON (`42`, `true`).
     textual: bool,
-    /// What the API says the value is (`~metadata`).
+    /// What the value is: as the failed assertion says it (`description`),
+    /// or else as the API says it of the path (`~metadata`).
     description: Option<String>,
     /// What an earlier round did to it.
     note: Option<ParamNote>,
@@ -14753,7 +14754,11 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
         Value::Array(maps) => maps.iter().filter_map(Value::as_object).collect(),
         _ => return None,
     };
-    let row = |path: &str, member: Option<&str>, was: Option<Value>, expected: Vec<(String, Value)>, message: Option<String>, suggested: Vec<Value>| {
+    // A description is a text. One of an object may be a text per member.
+    let said = |description: Option<&Value>| {
+        description.and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(collapse_newlines_for_log)
+    };
+    let row = |path: &str, member: Option<&str>, was: Option<Value>, expected: Vec<(String, Value)>, message: Option<String>, suggested: Vec<Value>, description: Option<String>| {
         let secret = was.as_ref().is_some_and(is_masked)
             || expected.iter().any(|(_, value)| is_masked(value))
             || suggested.iter().any(is_masked);
@@ -14774,7 +14779,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             picked: None,
             secret,
             textual: false,
-            description: None,
+            description,
             note: None,
             text: String::new(),
         };
@@ -14805,7 +14810,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             _ => None,
         };
         let Some(wanted) = wanted else {
-            rows.push(row(path, None, was, expected, message, suggested));
+            rows.push(row(path, None, was, expected, message, suggested, said(failure.get("description"))));
             continue;
         };
         // `was` holds the members the expectation names. The ones that are
@@ -14819,15 +14824,17 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
         let members: Vec<&String> = if differs.is_empty() { wanted.keys().collect() } else { differs };
         for member in members {
             let of_member: Vec<Value> = suggested.iter().filter_map(|value| value.get(member.as_str()).cloned()).collect();
-            rows.push(row(path, Some(member), there(member), vec![("is".to_string(), wanted[member].clone())], None, of_member));
+            // What is said of the object is not said of each of its members.
+            let description = said(failure.get("description").and_then(|by_member| by_member.get(member.as_str())));
+            rows.push(row(path, Some(member), there(member), vec![("is".to_string(), wanted[member].clone())], None, of_member, description));
         }
     }
     Some(rows)
 }
 
 /// Ask the API what each value that is asked for is (`GET <path>~metadata`):
-/// its description stands over its row in the form, and its type says how
-/// what is typed is read. A text is taken as typed, and a secret is not
+/// its description stands in its box in the form, where the failed
+/// assertion had none, and its type says how what is typed is read. A text is taken as typed, and a secret is not
 /// shown. A path without metadata is asked for as it is.
 fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
     for row in rows.iter_mut().filter(|row| row.is_asked()) {
@@ -14841,7 +14848,10 @@ fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
         let Some((200..=299, body)) = config.last_response.take() else { continue };
         let Ok(metadata) = serde_json::from_str::<Value>(&body) else { continue };
         let text = |key: &str| metadata.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
-        row.description = text("description").map(collapse_newlines_for_log);
+        // What the assertion said of the value comes first.
+        if row.description.is_none() {
+            row.description = text("description").map(collapse_newlines_for_log);
+        }
         let kind = text("type").unwrap_or("").to_ascii_lowercase();
         row.secret |= kind.contains("secret");
         row.textual = kind.contains("string");
@@ -15015,59 +15025,84 @@ const SECRET_DOT: &str = "•";
 /// What a path that takes no value says in the form.
 const NOT_WRITTEN_TO: &str = "not a path a value is written to";
 
+/// How many lines of a box a description may take.
+const PARAM_DESCRIPTION_LINES: usize = 3;
+
+/// A terminal narrower than this gets the form without the sides of its
+/// boxes: there is no room for them and a value.
+const PARAM_BOX_MIN: usize = 12;
+
 /// The form as it is drawn: its lines, the line the cursor is on and the
 /// column behind what is typed there.
 ///
-/// The values stand under what they are members of, each with what the API
-/// says it is over the line it is typed on:
+/// Each value is a box: its path in the top edge, with the member's name
+/// in bold, what the value is under it, and the line it is typed on.
 ///
 /// ```text
-/// │  api/v1/people/com.heads.foo=123
-/// │  The name of the agent
-/// └─ name Johnny
+/// ┌─ api/v1/people/com.heads.foo=123/name ─────────────┐
+/// │ The name of the agent                              │
+/// │ Johnny                                             │
+/// └────────────────────────────────────────────────────┘
 /// ```
 ///
-/// Under them stands what the server said of the value the cursor is on,
-/// and the keys. No line is wider than the terminal, so none wraps: a path
-/// is cut in front, where it says least, and a value being typed keeps its
-/// end. No more lines are made than fit on the screen with the cursor's
-/// own, so none scrolls off: on a short terminal the lines above the one
-/// that is typed on give way.
+/// The box the cursor is in is drawn as the text is, the others dimmed.
+/// Under the boxes stands what the server said of the value the cursor is
+/// on, and the keys. No line is wider than the terminal, so none wraps: a
+/// path is cut in front, where it says least, and a value being typed keeps
+/// its end. No more lines are made than fit on the screen with the cursor's
+/// own, so none scrolls off: on a short terminal whole boxes give way, the
+/// ones furthest from the cursor first, and then the top of its own.
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
     let width = width.max(2).saturating_sub(1);
-    let room = width.saturating_sub(3);
-    let (rail, elbow) = ("│  ".dimmed().to_string(), "└─ ".dimmed().to_string());
-    let mut listed: Vec<String> = Vec::new();
-    let (mut typed_on, mut column) = (0, 0);
-    let mut heading: Option<&str> = None;
+    let sides = width >= PARAM_BOX_MIN;
+    let inner = if sides { width - 4 } else { width };
+    // One line in a box: `│ text │`, the text padded to the box.
+    let framed = |text: &str, painted: String, edge: &dyn Fn(&str) -> String| {
+        if !sides {
+            return painted;
+        }
+        format!("{}{}{}{}", edge("│ "), painted, " ".repeat(inner.saturating_sub(str_width(text))), edge(" │"))
+    };
+    // Each box, with the line that is typed on and the column behind the value.
+    let mut boxes: Vec<(Vec<String>, usize, usize)> = Vec::new();
     for (at, row) in rows.iter().enumerate() {
-        let (group, label) = row.group_and_label();
-        if heading != Some(group) {
-            listed.push(format!("{}{}", rail, fit_tail_to_width(group, room)));
-            heading = Some(group);
+        let edge = |text: &str| if at == chosen { text.to_string() } else { text.dimmed().to_string() };
+        let mut lines: Vec<String> = Vec::new();
+        // The top edge holds the path, the name of the value in bold.
+        let label = if row.is_asked() { row.group_and_label().1 } else { "" };
+        let path = row.value_path();
+        let title = fit_tail_to_width(&path, if sides { width - 6 } else { width });
+        let named = title.len() - label.len().min(title.len());
+        let named = if title.ends_with(label) && title.is_char_boundary(named) { named } else { title.len() };
+        let title_painted = format!("{}{}", &title[..named], title[named..].bold());
+        lines.push(match sides {
+            true => format!("{}{}{}", edge("┌─ "), title_painted, edge(&format!(" {}┐", "─".repeat(width - 5 - str_width(&title))))),
+            false => title_painted,
+        });
+        let said = match (&row.description, row.is_asked()) {
+            (_, false) => vec![row.message.clone().unwrap_or_else(|| NOT_WRITTEN_TO.to_string())],
+            (Some(description), true) => wrap_words(description, inner.max(1)),
+            (None, true) => Vec::new(),
+        };
+        let cut = said.len() > PARAM_DESCRIPTION_LINES;
+        for (nth, text) in said.iter().take(PARAM_DESCRIPTION_LINES).enumerate() {
+            // The last line that is shown says that there is more.
+            let text = if cut && nth + 1 == PARAM_DESCRIPTION_LINES { format!("{}…", head_chars(text, inner.saturating_sub(1))) } else { fit_to_width(text, inner) };
+            lines.push(framed(&text, text.dimmed().to_string(), &edge));
         }
-        if !row.is_asked() {
-            let why = row.message.as_deref().unwrap_or(NOT_WRITTEN_TO);
-            listed.push(format!("{}{}", rail, fit_to_width(why, room).dimmed()));
-            // The next path stands under a heading of its own.
-            heading = None;
-            continue;
+        let (mut typed_on, mut column) = (0, 0);
+        if row.is_asked() {
+            let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
+            // A column is left for the cursor behind what is typed.
+            let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), inner.saturating_sub(1));
+            typed_on = lines.len();
+            column = if sides { 2 } else { 0 } + str_width(&value);
+            lines.push(framed(&value, value.clone(), &edge));
         }
-        if let Some(description) = &row.description {
-            listed.push(format!("{}{}", rail, fit_to_width(description, room).dimmed()));
+        if sides {
+            lines.push(edge(&format!("└{}┘", "─".repeat(width - 2))));
         }
-        let label = fit_to_width(label, (room / 2).max(1));
-        let front = 3 + str_width(&label) + 1;
-        let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
-        // A column is left for the cursor behind what is typed.
-        let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), width.saturating_sub(front + 1));
-        if at == chosen {
-            typed_on = listed.len();
-            column = front + str_width(&value);
-            listed.push(format!("{}{} {}", elbow, label.bold(), value));
-        } else {
-            listed.push(format!("{}{} {}", elbow, label, value));
-        }
+        boxes.push((lines, typed_on, column));
     }
 
     let room = width.saturating_sub(2);
@@ -15098,19 +15133,38 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         if filled == 1 { "value" } else { "values" }
     );
 
-    // The values, a blank line, the two lines under it, and the cursor's
-    // own row have to fit. A height of 0 is a terminal that gave none.
-    let fits = if height > 0 { height.saturating_sub(1).max(3) } else { usize::MAX };
-    let blank = fits >= listed.len() + 3;
-    let shown_lines = listed.len().min(fits.saturating_sub(2).max(1));
-    let first = (typed_on + 1).saturating_sub(shown_lines);
-    let mut lines: Vec<String> = listed.into_iter().skip(first).take(shown_lines).collect();
-    if blank {
-        lines.push(String::new());
+    // The boxes, the two lines under them, and the cursor's own row have to
+    // fit. A height of 0 is a terminal that gave none. The box that is typed
+    // in is there first; then the ones above it, nearest first, and the ones
+    // under it, for as long as each fits whole.
+    let fits = if height > 0 { height.saturating_sub(3).max(1) } else { usize::MAX };
+    let (mut first, mut last) = (chosen, chosen);
+    let mut used = boxes[chosen].0.len();
+    while first > 0 && used + boxes[first - 1].0.len() <= fits {
+        first -= 1;
+        used += boxes[first].0.len();
+    }
+    while last + 1 < boxes.len() && used + boxes[last + 1].0.len() <= fits {
+        last += 1;
+        used += boxes[last].0.len();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let (mut line, mut column) = (0, 0);
+    for (at, (of_box, typed_on, behind)) in boxes.into_iter().enumerate().skip(first).take(last + 1 - first) {
+        if at != chosen {
+            lines.extend(of_box);
+            continue;
+        }
+        // A box too high for the terminal keeps the line that is typed on
+        // and what is under it.
+        let cut = (typed_on + 1).saturating_sub(fits.saturating_sub(of_box.len() - 1 - typed_on).max(1));
+        line = lines.len() + typed_on - cut;
+        column = behind;
+        lines.extend(of_box.into_iter().skip(cut).take(fits));
     }
     lines.push(format!("  {}", about));
     lines.push(format!("  {}", fit_to_width(&hint, room).dimmed()));
-    (lines, typed_on - first, column)
+    (lines, line, column)
 }
 
 /// Ask for the values, in a form on the terminal: drawn on stderr, with the
@@ -39168,65 +39222,96 @@ PUT /flags/open true   > /tmp/f.json
             (lines.iter().map(|line| visible_text(line)).collect::<Vec<_>>(), line, column)
         };
         let mut rows = failed_parameters(FAILED).unwrap();
+        rows.truncate(5);
         rows[0].description = Some("The name of the agent".to_string());
+        rows[1].description = Some("A text that is a good deal longer than the box it stands in is wide, and so goes on for more lines than a box has for it, which is three, whatever is said".to_string());
         rows[1].note = Some(ParamNote::Refused("400 Bad Request".to_string()));
         rows[3].text = "s3cret".to_string();
-        rows[5].description = Some("The name of the agent".to_string());
-        let (lines, line, column) = param_form_lines(&rows, 1, 100, 40);
+        let (lines, line, column) = param_form_lines(&rows, 1, 51, 40);
         assert_eq!(
             lines,
             [
-                "│  api/v1/people/com.x.id=1",
-                "│  The name of the agent",
-                "└─ name Johnny",
-                "│  api/v1/org",
-                "└─ name A",
-                "│  api/v1/people~count",
-                "│  not a path a value is written to",
-                "│  api/v1/clients/x",
-                "└─ secret ••••••",
-                "│  api/v1/nowhere/x",
-                "│  The path could not be read.",
-                "│  api/v1/people/com.x.id=2",
-                "│  The name of the agent",
-                "└─ name Ann",
-                "└─ kind y",
-                "",
-                "  refused: 400 Bad Request · was \"System\" · is not \"System\" · suggestion 1 of 3",
-                "  ↑/↓ to move, tab for suggestions, enter to write 5 values, esc to skip",
+                "┌─ api/v1/people/com.x.id=1/name ────────────────┐",
+                "│ The name of the agent                          │",
+                "│ Johnny                                         │",
+                "└────────────────────────────────────────────────┘",
+                "┌─ api/v1/org/name ──────────────────────────────┐",
+                "│ A text that is a good deal longer than the box │",
+                "│ it stands in is wide, and so goes on for more  │",
+                "│ lines than a box has for it, which is three,…  │",
+                "│ A                                              │",
+                "└────────────────────────────────────────────────┘",
+                "┌─ api/v1/people~count ──────────────────────────┐",
+                "│ not a path a value is written to               │",
+                "└────────────────────────────────────────────────┘",
+                "┌─ api/v1/clients/x/secret ──────────────────────┐",
+                "│ ••••••                                         │",
+                "└────────────────────────────────────────────────┘",
+                "┌─ api/v1/nowhere/x ─────────────────────────────┐",
+                "│ The path could not be read.                    │",
+                "└────────────────────────────────────────────────┘",
+                "  refused: 400 Bad Request · was \"System\" · is no…",
+                "  ↑/↓ to move, tab for suggestions, enter to writ…",
             ]
         );
-        // The cursor stands behind what is typed on the chosen row.
-        assert_eq!((line, column), (4, str_width("└─ name A")));
+        // The cursor stands behind what is typed in the chosen box.
+        assert_eq!((line, column), (8, 3));
         // Nothing of a secret is in what is drawn.
         let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
-        assert_eq!(lines[16], "  was ******** · is ********");
+        assert_eq!(lines[lines.len() - 2], "  was ******** · is ********");
         assert!(!lines.join("\n").contains("hunter2") && !lines.join("\n").contains("s3cret"));
 
         // At any size no line is as wide as the terminal, the form is lower
         // than it, and the line that is typed on and the keys are there.
         rows[0].text = "a value that is a good deal longer than a narrow terminal".to_string();
-        for width in [200, 80, 40, 24, 10, 6] {
-            for height in [0, 50, 9, 8, 6, 5, 2] {
-                for chosen in [0, 1, 3, 6] {
+        for width in [200, 80, 40, 24, 13, 12, 10, 6] {
+            for height in [0, 50, 9, 8, 6, 5, 4, 2] {
+                for chosen in [0, 1, 3] {
                     let (lines, line, column) = param_form_lines(&rows, chosen, width, height);
                     let size = format!("{width}x{height} at {chosen}: {lines:#?}");
                     assert!(lines.iter().all(|l| str_width(l) < width), "{size}");
                     assert!(height == 0 || lines.len() < height.max(4), "{size}");
-                    assert!(lines[line].starts_with("└─ "), "{size}");
                     assert!(column < width, "{size}");
                     assert!(lines.len() >= 3 && lines.last().unwrap().starts_with("  ↑"), "{size}");
+                    // The line the cursor is on holds what is typed there.
+                    let typed = if chosen == 3 { "•" } else { &rows[chosen].text[rows[chosen].text.len() - 1..] };
+                    assert!(lines[line].trim_end_matches([' ', '│']).ends_with(typed), "{size}");
+                    // A box that is drawn is whole, but for the top of the cursor's own.
+                    let (tops, bottoms) = (lines.iter().filter(|l| l.starts_with('┌')).count(), lines.iter().filter(|l| l.starts_with('└')).count());
+                    assert!(tops == bottoms || tops + 1 == bottoms, "{size}");
                 }
             }
         }
         // A value being typed keeps its end, and a path its end too.
-        let (lines, _, _) = param_form_lines(&rows, 0, 30, 40);
-        assert_eq!(lines[0], "│  api/v1/people/com.x.id=1");
-        assert_eq!(lines[2], "└─ name …n a narrow terminal");
-        let (lines, _, _) = param_form_lines(&rows, 0, 20, 40);
-        assert_eq!(lines[0], "│  …ople/com.x.id=1");
-        // On a short terminal the line that is typed on has what it is over it.
-        let (lines, line, _) = param_form_lines(&rows, 5, 100, 5);
-        assert_eq!((lines[..2].to_vec(), line), (vec!["│  The name of the agent".to_string(), "└─ name Ann".to_string()], 1));
+        let (lines, _, _) = param_form_lines(&rows, 0, 31, 40);
+        assert_eq!(lines[0], "┌─ …/people/com.x.id=1/name ─┐");
+        assert_eq!(lines[2], "│ …r than a narrow terminal  │");
+        // On a short terminal the box that is typed in is there, whole.
+        let (lines, line, _) = param_form_lines(&rows, 3, 51, 7);
+        assert_eq!(lines[..3], ["┌─ api/v1/clients/x/secret ──────────────────────┐", "│ ••••••                                         │", "└────────────────────────────────────────────────┘"]);
+        assert_eq!((lines.len(), line), (5, 1));
+    }
+
+    #[test]
+    fn a_failed_assertion_may_say_what_its_value_is() {
+        let told = r#"{"@type":"failed assertion","failures":{
+            "a/b/name":{"was":null,"expected":{"is not":null},"description":" The name on\nthe receipt "},
+            "a/c":{"was":null,"expected":{"is":{"x":1,"y":2}},"description":{"x":"The x of it"}},
+            "a/d":{"was":null,"expected":{"is":{"x":1}},"description":"What the record is"},
+            "a/e":{"was":null,"expected":{"is":1},"description":""}}}"#;
+        let rows = failed_parameters(told).unwrap();
+        let said: Vec<(String, Option<&str>)> = rows.iter().map(|row| (row.value_path(), row.description.as_deref())).collect();
+        assert_eq!(
+            said,
+            [
+                ("a/b/name".to_string(), Some("The name on the receipt")),
+                // Of an object: what is said of each member, where it is.
+                ("a/c/x".to_string(), Some("The x of it")),
+                ("a/c/y".to_string(), None),
+                // What is said of a record is not said of its members.
+                ("a/d/x".to_string(), None),
+                ("a/e".to_string(), None),
+            ]
+        );
     }
 }
