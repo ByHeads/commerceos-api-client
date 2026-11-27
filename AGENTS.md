@@ -1444,42 +1444,64 @@ api -m params.json PUT /assert @asserts.json
   A path is the same however it is written (`api/v1/people/…`,
   `/api/v1/people/…`, `/people/…`). A value is written only to a path an
   assertion fails on, once, without asking. A path that holds is never
-  written to, and a `null` is no value: it would clear what is there.
+  written to, and a `null` is no value: it would clear what is there. A
+  member of an object that is asserted is named by its own path
+  (`…/com.heads.foo=123/name`), or the file gives the object for the path.
 - **What the file has no value for is asked for at the terminal**, in a
   form that is drawn on stderr and reads its keys from the terminal,
   whatever stdin is:
 
   ```
-  3 of 5 assertions failed
-    api/v1/people/com.heads.foo=123/name            Johnny
-  › api/v1/people/com.mi6.id=006/personalNumber
-    api/v1/root-organization/name                   System AB
-    api/v1/people~count                             not a path a value is written to
+  │  api/v1/people/com.heads.foo=123
+  │  The name of the agent
+  └─ name Johnny
+  │  Whether the person has requested to be forgotten under the [GDPR](https://…
+  └─ gdprForgotten true
+  │  api/v1/people/com.mi6.id=006
+  │  The personal identification number of the person
+  └─ personalNumber
+  │  api/v1/people~count
+  │  not a path a value is written to
 
     was null · is not null
-    ↑/↓ to move, tab for the next suggestion, enter to write 2 values, esc to give up
+    ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip
   ```
 
-  - A row is a failed path. Under the rows stands what the server said of
-    the one the cursor is on: what it `was`, what was expected, and what
-    the last write to it was answered.
+  - **A value stands under what it is a member of**: the path of its
+    record, and under that the member's name, where the value is typed.
+    Over that line is what the API says the value is, its description from
+    `GET <path>~metadata`. A path without metadata is asked for without one.
+  - **A path that is to hold an object asks for its members.** For `"is":
+    { "name": "Johnny", "gdprForgotten": true }` each member that is not as
+    expected is a line of its own, and they are written as one `PUT` of the
+    object to the path. A member that is as expected already is not asked
+    for.
+  - Under the values stands what the server said of the one the cursor is
+    on: what it `was`, what was expected, and what the last write to it was
+    answered.
   - **The server's `suggestion` is filled in** (for a failed `is`, that is
     the value of `is`), and `tab` / `shift+tab` go through its `suggestions`
     where there are several.
-  - **What is typed is JSON where it is JSON** (`42`, `true`, `{"a": 1}`,
-    `"42"`) and text otherwise (`Johnny`). `ctrl+u` empties the row.
-  - **Enter writes every row that has a value**, the filled-in suggestions
-    too, in the order of the form, and sends the assertion again. A row
-    left empty is not written. What still fails is asked for again.
-  - **Esc gives up**: the `409` stands, as without `-m` (the batch goes on,
+  - **A text is taken as it is typed.** Where the value's type is a string,
+    `42` is the text `"42"`. Any other value is JSON where what is typed is
+    JSON (`42`, `true`, `{"a": 1}`) and text otherwise. `ctrl+u` empties
+    the line.
+  - **Enter writes every value that is filled in**, the suggestions too, in
+    the order of the form, and sends the assertion again. A line left empty
+    is not written. What is still not as asserted is asked for again.
+  - **Esc skips it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). `ctrl+c` ends the run.
   - A path no value can be put at is listed and not asked for: one behind
     an operator (`…~count`) or in a selector (`a ?? b`), and one the server
     did not compare (its `message` is shown).
-- **A secret is not shown.** A path whose value the server masks
-  (`********`) has what it holds, what is expected of it and what is typed
-  drawn as the mask or as dots, and its write is logged as `PUT <path>
-  "********"`. The mask itself is never filled in or suggested.
+- **A failed assertion is not an error under `-m`**: its `409` is printed
+  in orange, as an answer that was asked for, and what it lacks is asked
+  for next. A `400`, or any other status, is red as ever.
+- **A secret is not shown.** A value the server masks (`********`), or
+  whose type is a secret, has what is there, what is expected of it and
+  what is typed drawn as the mask or as dots, and is the mask in the log
+  of its write (`PUT <path> "********"`). The mask itself is never filled
+  in or suggested.
 - **Every write is in the log**, as the request it is, and so is each
   `PUT /assert` that follows:
 
@@ -1493,10 +1515,10 @@ api -m params.json PUT /assert @asserts.json
   ```
 
 - **A write that is refused does not end the run**, under `-f` neither: its
-  status is in the log, and the form says why on the path's row (`refused:
-  400 Bad Request: failed coercion: …`). A value that was written to a path
-  that still fails says `written, and it still fails`: the server does not
-  say beforehand that no write changes a value.
+  status is in the log, and the form says why under the values (`refused:
+  400 Bad Request: failed coercion: …`). A value that was written and is
+  asked for again says `written, and it is still not as asserted`: the
+  server does not say beforehand that no write changes a value.
 - **Without a terminal nothing is asked.** The file's values are written,
   the assertion is sent once more, and what it answers then is the answer.
   `-m` without a file does nothing there.
@@ -1969,7 +1991,8 @@ Run it: `api -s workshop.api`.
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
-- **Enter in the form of `-m` with suggestions filled in** → they are written. Empty a row (`ctrl+u`) to leave its path as it is.
+- **Enter in the form of `-m` with suggestions filled in** → they are written. Empty a line (`ctrl+u`) to leave its value as it is.
+- **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name. A value whose type is a string is the text that is typed.
 - **`-b` alone, expecting the default connection's key** → none is sent, and the request is answered `401`. Add `-k`, or `-c <name>` to lend that connection's credential to the other host.
 - **`"token_env": "<the token>"`** → rejected or reported as an unset variable. It takes the *name* of an environment variable, so the secret stays out of the file.
 - **`import dir cl { "path": "cl" }`** → `import alias … clashes`. An alias can't share its name with a file or directory next to the `.api` file; name the alias something else.

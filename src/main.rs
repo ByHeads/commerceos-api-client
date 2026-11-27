@@ -14616,12 +14616,16 @@ impl ParamMode {
     }
 }
 
-/// One failed path of a `409 failed assertion`, and what is typed for it.
+/// One value a `409 failed assertion` asks for, and what is typed for it: a
+/// failed path, or one member of the object a failed path is to hold.
 #[derive(Clone, Debug)]
 struct ParamRow {
-    /// The path as the assertion writes it, which is where a value is put.
+    /// The failed path, as the assertion writes it.
     path: String,
-    /// What the path holds, where the server said (`null` is something said).
+    /// The member of the object the path is to hold (`"is": { "name": … }`),
+    /// where the row is one. The path itself is asked for otherwise.
+    member: Option<String>,
+    /// What is there now, where the server said (`null` is something said).
     was: Option<Value>,
     /// The expectations that failed, as the server lists them.
     expected: Vec<(String, Value)>,
@@ -14631,9 +14635,14 @@ struct ParamRow {
     suggestions: Vec<Value>,
     /// Which of them the text is, while it is one.
     picked: Option<usize>,
-    /// The path holds a secret: nothing of it is shown.
+    /// The value is a secret: nothing of it is shown.
     secret: bool,
-    /// What an earlier round did to the path.
+    /// The value is a text (its type is a string): what is typed is that
+    /// text, also where it could be read as JSON (`42`, `true`).
+    textual: bool,
+    /// What the API says the value is (`~metadata`).
+    description: Option<String>,
+    /// What an earlier round did to it.
     note: Option<ParamNote>,
     /// The value as it is typed.
     text: String,
@@ -14643,9 +14652,9 @@ fn is_masked(value: &Value) -> bool {
     matches!(value, Value::String(text) if MASKED_VALUES.contains(&text.as_str()))
 }
 
-/// Whether a value can be put at `path` at all: not behind an operator
-/// (`…~count`) and not in a selector (`a ?? b`).
-fn is_writable_path(path: &str) -> bool {
+/// Where the last segment of `path` starts, when no value can be put behind
+/// it (an operator, `…~count`, or a selector, `a ?? b`) is `None`.
+fn last_segment_start(path: &str) -> Option<usize> {
     let mut depth = 0usize;
     let mut last_segment = 0usize;
     for (at, c) in path.char_indices() {
@@ -14653,11 +14662,17 @@ fn is_writable_path(path: &str) -> bool {
             '(' | '[' => depth += 1,
             ')' | ']' => depth = depth.saturating_sub(1),
             '/' if depth == 0 => last_segment = at + 1,
-            c if c.is_whitespace() && depth == 0 => return false,
+            c if c.is_whitespace() && depth == 0 => return None,
             _ => {}
         }
     }
-    !path.is_empty() && !path[last_segment..].contains('~')
+    (!path.is_empty() && !path[last_segment..].contains('~')).then_some(last_segment)
+}
+
+/// Whether a value can be put at `path` at all: not behind an operator
+/// (`…~count`) and not in a selector (`a ?? b`).
+fn is_writable_path(path: &str) -> bool {
+    last_segment_start(path).is_some()
 }
 
 impl ParamRow {
@@ -14665,30 +14680,53 @@ impl ParamRow {
         self.message.is_none() && is_writable_path(&self.path)
     }
 
-    /// The value the text stands for, or none while nothing is typed. JSON
-    /// is the JSON it is (`42`, `true`, `{"a":1}`, `"42"`) and anything else
-    /// a string. A secret is the text it is.
+    /// The path of the value itself: where its metadata is read, and what a
+    /// parameters file names it by.
+    fn value_path(&self) -> String {
+        match &self.member {
+            Some(member) => format!("{}/{}", self.path.trim_end_matches('/'), member),
+            None => self.path.clone(),
+        }
+    }
+
+    /// What the value is a member of, the heading its row stands under, and
+    /// what it is called there. A path that is not asked for is its own
+    /// heading.
+    fn group_and_label(&self) -> (&str, &str) {
+        if let Some(member) = &self.member {
+            return (&self.path, member);
+        }
+        match last_segment_start(&self.path).filter(|start| *start > 0 && self.is_asked()) {
+            Some(start) => (self.path[..start].trim_end_matches('/'), &self.path[start..]),
+            None => (&self.path, ""),
+        }
+    }
+
+    /// The value the text stands for, or none while nothing is typed. A
+    /// text is the text it is, and so is a secret. Anything else is the
+    /// JSON it is (`42`, `true`, `{"a":1}`, `"42"`), or a string.
     fn value(&self) -> Option<Value> {
         let typed = self.text.trim();
         if typed.is_empty() {
             return None;
         }
-        if self.secret {
+        if self.secret || self.textual {
             return Some(Value::String(self.text.clone()));
         }
         Some(serde_json::from_str(typed).unwrap_or_else(|_| Value::String(typed.to_string())))
     }
 
     fn pick(&mut self, at: usize) {
-        self.text = value_as_typed(&self.suggestions[at], self.secret);
+        self.text = value_as_typed(&self.suggestions[at], self.secret || self.textual);
         self.picked = Some(at);
     }
 }
 
 /// `value` as it is typed for `ParamRow::value` to read the same value from.
-fn value_as_typed(value: &Value, secret: bool) -> String {
+/// `as_text` is how a row that holds a text reads what is typed.
+fn value_as_typed(value: &Value, as_text: bool) -> String {
     match value {
-        Value::String(text) if secret => text.clone(),
+        Value::String(text) if as_text => text.clone(),
         Value::String(text)
             if !text.is_empty() && text.trim() == text && serde_json::from_str::<Value>(text).is_err() =>
         {
@@ -14698,10 +14736,14 @@ fn value_as_typed(value: &Value, secret: bool) -> String {
     }
 }
 
-/// The failed paths of a `409 failed assertion`, in the order the server
-/// lists them, and its count (`2 of 5 assertions failed`). `failures` is one
-/// map, or one per element of an array body; a path is listed once.
-fn failed_parameters(body: &str) -> Option<(String, Vec<ParamRow>)> {
+/// The values a `409 failed assertion` asks for, in the order the server
+/// lists its failures. `failures` is one map, or one per element of an array
+/// body; a path is read once.
+///
+/// A path that is to hold an object (`"is": { "name": "Ann" }`) asks for the
+/// members of it that are not as expected, one row each. Any other path is
+/// one row.
+fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
     let answer: Value = serde_json::from_str(body).ok()?;
     if answer.get("@type").and_then(Value::as_str) != Some("failed assertion") {
         return None;
@@ -14710,6 +14752,36 @@ fn failed_parameters(body: &str) -> Option<(String, Vec<ParamRow>)> {
         Value::Object(map) => vec![map],
         Value::Array(maps) => maps.iter().filter_map(Value::as_object).collect(),
         _ => return None,
+    };
+    let row = |path: &str, member: Option<&str>, was: Option<Value>, expected: Vec<(String, Value)>, message: Option<String>, suggested: Vec<Value>| {
+        let secret = was.as_ref().is_some_and(is_masked)
+            || expected.iter().any(|(_, value)| is_masked(value))
+            || suggested.iter().any(is_masked);
+        // The mask is never a value to write, and a `null` is no suggestion.
+        let mut suggestions: Vec<Value> = Vec::new();
+        for value in suggested {
+            if !value.is_null() && !is_masked(&value) && !suggestions.contains(&value) {
+                suggestions.push(value);
+            }
+        }
+        let mut row = ParamRow {
+            path: path.to_string(),
+            member: member.map(str::to_string),
+            was,
+            expected,
+            message,
+            suggestions,
+            picked: None,
+            secret,
+            textual: false,
+            description: None,
+            note: None,
+            text: String::new(),
+        };
+        if !row.suggestions.is_empty() {
+            row.pick(0);
+        }
+        row
     };
     let mut rows: Vec<ParamRow> = Vec::new();
     for (path, failure) in maps.into_iter().flatten() {
@@ -14726,29 +14798,93 @@ fn failed_parameters(body: &str) -> Option<(String, Vec<ParamRow>)> {
             Some(Value::Array(several)) => several.clone(),
             _ => failure.get("suggestion").cloned().into_iter().collect(),
         };
-        let secret = was.as_ref().is_some_and(is_masked)
-            || expected.iter().any(|(_, value)| is_masked(value))
-            || suggested.iter().any(is_masked);
-        // The mask is never a value to write.
-        let suggestions: Vec<Value> = suggested.into_iter().filter(|value| !value.is_null() && !is_masked(value)).collect();
-        let mut row = ParamRow {
-            path: path.clone(),
-            was,
-            expected,
-            message: failure.get("message").and_then(Value::as_str).map(str::to_string),
-            suggestions,
-            picked: None,
-            secret,
-            note: None,
-            text: String::new(),
+        let message = failure.get("message").and_then(Value::as_str).map(str::to_string);
+        // The object the path is to hold, where that is all that failed.
+        let wanted = match expected.as_slice() {
+            [(key, Value::Object(wanted))] if key == "is" && !wanted.is_empty() && message.is_none() && is_writable_path(path) => Some(wanted),
+            _ => None,
         };
-        if !row.suggestions.is_empty() {
-            row.pick(0);
+        let Some(wanted) = wanted else {
+            rows.push(row(path, None, was, expected, message, suggested));
+            continue;
+        };
+        // `was` holds the members the expectation names. The ones that are
+        // as expected already are not asked for.
+        let there = |member: &str| match &was {
+            Some(Value::Object(was)) => Some(was.get(member).cloned().unwrap_or(Value::Null)),
+            Some(Value::Null) => Some(Value::Null),
+            _ => None,
+        };
+        let differs: Vec<&String> = wanted.keys().filter(|member| there(member).as_ref() != Some(&wanted[*member])).collect();
+        let members: Vec<&String> = if differs.is_empty() { wanted.keys().collect() } else { differs };
+        for member in members {
+            let of_member: Vec<Value> = suggested.iter().filter_map(|value| value.get(member.as_str()).cloned()).collect();
+            rows.push(row(path, Some(member), there(member), vec![("is".to_string(), wanted[member].clone())], None, of_member));
         }
-        rows.push(row);
     }
-    let count = answer.get("details").and_then(Value::as_str).unwrap_or("assertions failed");
-    Some((count.trim_end_matches('.').to_string(), rows))
+    Some(rows)
+}
+
+/// Ask the API what each value that is asked for is (`GET <path>~metadata`):
+/// its description stands over its row in the form, and its type says how
+/// what is typed is read. A text is taken as typed, and a secret is not
+/// shown. A path without metadata is asked for as it is.
+fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
+    for row in rows.iter_mut().filter(|row| row.is_asked()) {
+        // Read as a poll is: nothing of it is printed, and it is no request
+        // of the run for `-f` to stop at.
+        let quiet = config.quiet;
+        config.quiet = true;
+        config.last_response = None;
+        run_non_interactive(config, "GET", &format!("{}~metadata", row.value_path()), "");
+        config.quiet = quiet;
+        let Some((200..=299, body)) = config.last_response.take() else { continue };
+        let Ok(metadata) = serde_json::from_str::<Value>(&body) else { continue };
+        let text = |key: &str| metadata.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+        row.description = text("description").map(collapse_newlines_for_log);
+        let kind = text("type").unwrap_or("").to_ascii_lowercase();
+        row.secret |= kind.contains("secret");
+        row.textual = kind.contains("string");
+        // The suggestion that is filled in is typed as its type is read.
+        if let Some(at) = row.picked {
+            row.pick(at);
+        }
+    }
+}
+
+/// One `PUT` of parameter mode: where, what, how the log shows it, and the
+/// values (by their own paths) it is the write of.
+struct ParamWrite {
+    path: String,
+    body: Value,
+    shown: Value,
+    values: Vec<String>,
+}
+
+/// The writes of `values`, in their order: a value at a path of its own is
+/// one `PUT` of that path, and the members of one object are one `PUT` of
+/// the object. A secret is the mask in what the log shows.
+fn param_writes(values: Vec<(&ParamRow, Value)>) -> Vec<ParamWrite> {
+    let mut writes: Vec<ParamWrite> = Vec::new();
+    for (row, value) in values {
+        let shown = if row.secret { Value::String(MASKED_VALUES[0].to_string()) } else { value.clone() };
+        let Some(member) = &row.member else {
+            writes.push(ParamWrite { path: row.path.clone(), body: value, shown, values: vec![row.value_path()] });
+            continue;
+        };
+        let at = writes.iter().position(|write| write.path == row.path && write.body.is_object() && !write.values.contains(&row.path));
+        let at = at.unwrap_or_else(|| {
+            writes.push(ParamWrite { path: row.path.clone(), body: Value::Object(Map::new()), shown: Value::Object(Map::new()), values: Vec::new() });
+            writes.len() - 1
+        });
+        let write = &mut writes[at];
+        if let (Value::Object(body), Value::Object(shown_body)) = (&mut write.body, &mut write.shown) {
+            body.insert(member.clone(), value);
+            shown_body.insert(member.clone(), shown);
+        }
+        write.values.push(row.value_path());
+    }
+    writes
 }
 
 /// `-m` on a `PUT /assert` that answered `409`: set what it fails on and
@@ -14757,28 +14893,39 @@ fn failed_parameters(body: &str) -> Option<(String, Vec<ParamRow>)> {
 /// A value of the parameters file is written without asking, once. What is
 /// left after that is asked for at the terminal, where there is one.
 fn answer_failed_assertion(config: &mut Config, method: &str, uri: &str, body: &str, answer: &str) -> Option<RequestOutcome> {
-    let (count, mut rows) = failed_parameters(answer)?;
+    let mut rows = failed_parameters(answer)?;
     let mut mode = config.param.take()?;
     // A `PUT /assert` that failed for the first time starts afresh.
     if mode.round == 0 {
         mode.notes.clear();
     }
-    let resolved = |path: &str| resolve_request_path(&config.api_path, path);
-    let mut writes: Vec<(String, Value, bool)> = Vec::new();
-    for row in &mut rows {
-        row.note = mode.notes.get(&resolved(&row.path)).cloned();
-        if let (None, Some(value)) = (&row.note, mode.default_for(&resolved(&row.path))) {
-            writes.push((row.path.clone(), value.clone(), row.secret));
+    let api_path = config.api_path.clone();
+    let resolved = |path: &str| resolve_request_path(&api_path, path);
+    let mut given: Vec<(usize, Value)> = Vec::new();
+    for (at, row) in rows.iter_mut().enumerate() {
+        row.note = mode.notes.get(&resolved(&row.value_path())).cloned();
+        if row.note.is_some() || !row.is_asked() {
+            continue;
+        }
+        // By its own path, or as a member of the object its path is given.
+        let own = mode.default_for(&resolved(&row.value_path())).cloned();
+        let of_object = || {
+            let member = row.member.as_deref()?;
+            mode.default_for(&resolved(&row.path))?.get(member).filter(|value| !value.is_null()).cloned()
+        };
+        if let Some(value) = own.or_else(of_object) {
+            given.push((at, value));
         }
     }
+    let mut writes = param_writes(given.into_iter().map(|(at, value)| (&rows[at], value)).collect());
     if writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer() {
-        match ask_parameters(&mut rows, &count) {
+        config.param = Some(mode);
+        describe_parameters(config, &mut rows);
+        mode = config.param.take()?;
+        match ask_parameters(&mut rows) {
             Ok(FormEnd::Write) => {
-                writes = rows
-                    .iter()
-                    .filter(|row| row.is_asked())
-                    .filter_map(|row| row.value().map(|value| (row.path.clone(), value, row.secret)))
-                    .collect();
+                let typed = rows.iter().filter(|row| row.is_asked()).filter_map(|row| row.value().map(|value| (row, value)));
+                writes = param_writes(typed.collect());
             }
             Ok(FormEnd::GaveUp) => {}
             Ok(FormEnd::Quit) => exit_process(130),
@@ -14789,9 +14936,11 @@ fn answer_failed_assertion(config: &mut Config, method: &str, uri: &str, body: &
         config.param = Some(mode);
         return None;
     }
-    for (path, value, secret) in writes {
-        let note = write_parameter(config, &path, &value, secret);
-        mode.notes.insert(resolve_request_path(&config.api_path, &path), note);
+    for write in writes {
+        let note = write_parameter(config, &write);
+        for value in &write.values {
+            mode.notes.insert(resolved(value), note.clone());
+        }
     }
 
     // The assertion again, logged as the request it is.
@@ -14817,17 +14966,15 @@ fn say_request_line(config: &Config, line: &str) {
 }
 
 /// `PUT <path> <value>`, logged with its status. A secret is not logged.
-fn write_parameter(config: &mut Config, path: &str, value: &Value, secret: bool) -> ParamNote {
-    let body = value.to_string();
-    let shown = if secret { format!("\"{}\"", MASKED_VALUES[0]) } else { body.clone() };
-    say_request_line(config, &format_request_preview("PUT", path, &shown));
+fn write_parameter(config: &mut Config, write: &ParamWrite) -> ParamNote {
+    say_request_line(config, &format_request_preview("PUT", &write.path, &write.shown.to_string()));
     // The answer is a verdict: its body is not data of the run, and under
     // `-f` a refused value is the form's to say, not the end of the run.
     let (check_only, expect_falsy) = (config.check_only, config.expect_falsy);
     config.check_only = true;
     config.expect_falsy = false;
     config.last_response = None;
-    run_non_interactive(config, "PUT", path, &body);
+    run_non_interactive(config, "PUT", &write.path, &write.body.to_string());
     config.check_only = check_only;
     config.expect_falsy = expect_falsy;
     match config.last_response.take() {
@@ -14862,50 +15009,66 @@ enum FormEnd {
     Quit,
 }
 
-const PARAM_PATH_MIN: usize = 12;
-
 /// What one typed character of a secret is drawn as.
 const SECRET_DOT: &str = "•";
+
+/// What a path that takes no value says in the form.
+const NOT_WRITTEN_TO: &str = "not a path a value is written to";
 
 /// The form as it is drawn: its lines, the line the cursor is on and the
 /// column behind what is typed there.
 ///
-/// It is laid out as the settings menu is: `› path  value` per failed path,
-/// the one the cursor is on marked, then what the server said about that
-/// path, and the keys. No line is wider than the terminal, so none wraps:
-/// a path is cut in front, where it says least, and a value being typed
-/// keeps its end. No more lines are made than fit on the screen with the
-/// cursor's own, so none scrolls off: the paths are then shown as many as
-/// there is room for, moved along with the cursor.
-fn param_form_lines(rows: &[ParamRow], chosen: usize, heading: &str, width: usize, height: usize) -> (Vec<String>, usize, usize) {
+/// The values stand under what they are members of, each with what the API
+/// says it is over the line it is typed on:
+///
+/// ```text
+/// │  api/v1/people/com.heads.foo=123
+/// │  The name of the agent
+/// └─ name Johnny
+/// ```
+///
+/// Under them stands what the server said of the value the cursor is on,
+/// and the keys. No line is wider than the terminal, so none wraps: a path
+/// is cut in front, where it says least, and a value being typed keeps its
+/// end. No more lines are made than fit on the screen with the cursor's
+/// own, so none scrolls off: on a short terminal the lines above the one
+/// that is typed on give way.
+fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
     let width = width.max(2).saturating_sub(1);
-    let path_width = rows.iter().map(|row| str_width(&row.path)).max().unwrap_or(0);
-    let path_width = path_width.min((width.saturating_sub(4) * 3 / 5).max(PARAM_PATH_MIN)).min(width.saturating_sub(4));
-    let value_width = width.saturating_sub(4 + path_width);
-    let mut column = 0;
-    let listed: Vec<String> = rows
-        .iter()
-        .enumerate()
-        .map(|(at, row)| {
-            let path = pad_to_width(&fit_tail_to_width(&row.path, path_width), path_width);
-            let front = format!("{} {}  ", if at == chosen { "›" } else { " " }, path);
-            let value = if !row.is_asked() {
-                fit_to_width(row.message.as_deref().unwrap_or("not a path a value is written to"), value_width)
-            } else {
-                let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
-                // A column is left for the cursor behind what is typed.
-                fit_tail_to_width(&collapse_newlines_for_log(&typed), value_width.saturating_sub(1))
-            };
-            // On a terminal too narrow for the marker and its blanks, too.
-            let line = fit_to_width(&format!("{}{}", front, value), width);
-            if at == chosen {
-                column = str_width(&line);
-                line
-            } else {
-                line.dimmed().to_string()
-            }
-        })
-        .collect();
+    let room = width.saturating_sub(3);
+    let (rail, elbow) = ("│  ".dimmed().to_string(), "└─ ".dimmed().to_string());
+    let mut listed: Vec<String> = Vec::new();
+    let (mut typed_on, mut column) = (0, 0);
+    let mut heading: Option<&str> = None;
+    for (at, row) in rows.iter().enumerate() {
+        let (group, label) = row.group_and_label();
+        if heading != Some(group) {
+            listed.push(format!("{}{}", rail, fit_tail_to_width(group, room)));
+            heading = Some(group);
+        }
+        if !row.is_asked() {
+            let why = row.message.as_deref().unwrap_or(NOT_WRITTEN_TO);
+            listed.push(format!("{}{}", rail, fit_to_width(why, room).dimmed()));
+            // The next path stands under a heading of its own.
+            heading = None;
+            continue;
+        }
+        if let Some(description) = &row.description {
+            listed.push(format!("{}{}", rail, fit_to_width(description, room).dimmed()));
+        }
+        let label = fit_to_width(label, (room / 2).max(1));
+        let front = 3 + str_width(&label) + 1;
+        let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
+        // A column is left for the cursor behind what is typed.
+        let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), width.saturating_sub(front + 1));
+        if at == chosen {
+            typed_on = listed.len();
+            column = front + str_width(&value);
+            listed.push(format!("{}{} {}", elbow, label.bold(), value));
+        } else {
+            listed.push(format!("{}{} {}", elbow, label, value));
+        }
+    }
 
     let room = width.saturating_sub(2);
     let row = &rows[chosen];
@@ -14913,7 +15076,7 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, heading: &str, width: usiz
     let mut about: Vec<String> = Vec::new();
     match &row.note {
         Some(ParamNote::Refused(why)) => about.push(format!("refused: {}", why)),
-        Some(ParamNote::Written) => about.push("written, and it still fails".to_string()),
+        Some(ParamNote::Written) => about.push("written, and it is still not as asserted".to_string()),
         None => {}
     }
     if let Some(was) = &row.was {
@@ -14930,31 +15093,30 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, heading: &str, width: usiz
     };
     let filled = rows.iter().filter(|row| row.is_asked() && row.value().is_some()).count();
     let hint = format!(
-        "↑/↓ to move, tab for the next suggestion, enter to write {} {}, esc to give up",
+        "↑/↓ to move, tab for suggestions, enter to write {} {}, esc to skip",
         filled,
         if filled == 1 { "value" } else { "values" }
     );
 
-    // The heading, the paths, a blank line, the two lines under it, and the
-    // cursor's own row have to fit. A height of 0 is a terminal that gave none.
-    let fits = if height > 0 { height.saturating_sub(1).max(4) } else { usize::MAX };
-    let blank = fits >= listed.len() + 4;
-    let shown_rows = listed.len().min(fits.saturating_sub(3).max(1));
-    let first = (chosen + 1).saturating_sub(shown_rows);
-    let mut lines = vec![fit_to_width(heading, width).bold().to_string()];
-    lines.extend(listed.into_iter().skip(first).take(shown_rows));
+    // The values, a blank line, the two lines under it, and the cursor's
+    // own row have to fit. A height of 0 is a terminal that gave none.
+    let fits = if height > 0 { height.saturating_sub(1).max(3) } else { usize::MAX };
+    let blank = fits >= listed.len() + 3;
+    let shown_lines = listed.len().min(fits.saturating_sub(2).max(1));
+    let first = (typed_on + 1).saturating_sub(shown_lines);
+    let mut lines: Vec<String> = listed.into_iter().skip(first).take(shown_lines).collect();
     if blank {
         lines.push(String::new());
     }
     lines.push(format!("  {}", about));
     lines.push(format!("  {}", fit_to_width(&hint, room).dimmed()));
-    (lines, 1 + chosen - first, column)
+    (lines, typed_on - first, column)
 }
 
-/// Ask for the values of the failed paths, in a form on the terminal: drawn
-/// on stderr, with the keys read from the terminal whatever stdin is. It is
-/// taken away again when it ends, and the run's log goes on where it was.
-fn ask_parameters(rows: &mut [ParamRow], count: &str) -> io::Result<FormEnd> {
+/// Ask for the values, in a form on the terminal: drawn on stderr, with the
+/// keys read from the terminal whatever stdin is. It is taken away again
+/// when it ends, and the run's log goes on where it was.
+fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
     let asked: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked()).collect();
     let mut chosen = asked.iter().copied().find(|at| rows[*at].value().is_none()).unwrap_or(asked[0]);
     let _colour = ForStderr::new();
@@ -14967,7 +15129,7 @@ fn ask_parameters(rows: &mut [ParamRow], count: &str) -> io::Result<FormEnd> {
     let mut above = 0u16;
     let end = loop {
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        let (lines, line, column) = param_form_lines(rows, chosen, count, width as usize, height as usize);
+        let (lines, line, column) = param_form_lines(rows, chosen, width as usize, height as usize);
         if above > 0 {
             queue!(screen, cursor::MoveUp(above))?;
         }
@@ -15160,7 +15322,13 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
         ticker.interrupt(|| {
             // Coloured as the stream it is written to.
             let _colour = (!config.bulk_silent).then(ForStderr::new);
-            let status_str = format_status(status, config.expect_falsy);
+            // Under `-m` a failed assertion is a question that was answered:
+            // what it lacks is asked for next. It is no error of the run.
+            let lacks = config.param.is_some()
+                && status.as_u16() == 409
+                && method.eq_ignore_ascii_case("PUT")
+                && is_assert_uri(&config.api_path, actual_uri);
+            let status_str = format_status(status, config.expect_falsy || lacks);
             if config.bulk_silent {
                 // Bulk silent mode: print compact status to stdout with box-draw prefix
                 outln!(
@@ -38789,24 +38957,38 @@ PUT /flags/open true   > /tmp/f.json
 
     const FAILED: &str = r#"{
         "@type": "failed assertion",
-        "details": "5 of 7 assertions failed.",
+        "details": "6 of 8 assertions failed.",
         "failures": {
             "api/v1/people/com.x.id=1/name": { "was": null, "expected": { "is": "Johnny" }, "suggestion": "Johnny" },
             "api/v1/org/name": { "was": "System", "expected": { "is not": "System" }, "suggestion": "A", "suggestions": ["A", null, "42", {"a": 1}] },
             "api/v1/people~count": { "was": 215, "expected": { "is": 3 } },
             "api/v1/clients/x/secret": { "was": "********", "expected": { "is": "hunter2" }, "suggestion": "hunter2" },
-            "api/v1/nowhere/x": { "message": "The path could not be read.", "expected": { "is": 1 }, "error": { "@type": "not found" } }
+            "api/v1/nowhere/x": { "message": "The path could not be read.", "expected": { "is": 1 }, "error": { "@type": "not found" } },
+            "api/v1/people/com.x.id=2": {
+                "was": { "name": "Jo", "age": 7, "kind": "x" },
+                "expected": { "is": { "name": "Ann", "age": 7, "kind": "y" } },
+                "suggestion": { "name": "Ann", "age": 7, "kind": "y" },
+                "suggestions": [{ "name": "Ann", "age": 7, "kind": "y" }, { "name": "Anna" }]
+            }
         }
     }"#;
 
     #[test]
     fn failed_parameters_reads_what_the_server_said_of_each_path() {
-        let (count, rows) = failed_parameters(FAILED).unwrap();
-        assert_eq!(count, "5 of 7 assertions failed");
-        let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+        let rows = failed_parameters(FAILED).unwrap();
+        let values: Vec<String> = rows.iter().map(ParamRow::value_path).collect();
         assert_eq!(
-            paths,
-            ["api/v1/people/com.x.id=1/name", "api/v1/org/name", "api/v1/people~count", "api/v1/clients/x/secret", "api/v1/nowhere/x"]
+            values,
+            [
+                "api/v1/people/com.x.id=1/name",
+                "api/v1/org/name",
+                "api/v1/people~count",
+                "api/v1/clients/x/secret",
+                "api/v1/nowhere/x",
+                // An object: the members that are not as expected, one row each.
+                "api/v1/people/com.x.id=2/name",
+                "api/v1/people/com.x.id=2/kind",
+            ]
         );
         // The suggestion is filled in, and is the value it was.
         assert_eq!((rows[0].text.as_str(), rows[0].value()), ("Johnny", Some(json!("Johnny"))));
@@ -38819,11 +39001,27 @@ PUT /flags/open true   > /tmp/f.json
         assert!(!rows[2].is_asked() && !rows[4].is_asked() && rows[0].is_asked() && rows[3].is_asked());
         assert_eq!(rows[4].message.as_deref(), Some("The path could not be read."));
         assert!(rows[3].secret && !rows[0].secret);
+        // A member has what the object said of it.
+        assert_eq!((rows[5].path.as_str(), rows[5].member.as_deref()), ("api/v1/people/com.x.id=2", Some("name")));
+        assert_eq!((rows[5].was.clone(), rows[5].expected.clone()), (Some(json!("Jo")), vec![("is".to_string(), json!("Ann"))]));
+        assert_eq!(rows[5].suggestions, [json!("Ann"), json!("Anna")]);
+        assert_eq!(rows[6].suggestions, [json!("y")]);
+
+        // What a value stands under in the form, and what it is called there.
+        assert_eq!(rows[0].group_and_label(), ("api/v1/people/com.x.id=1", "name"));
+        assert_eq!(rows[5].group_and_label(), ("api/v1/people/com.x.id=2", "name"));
+        assert_eq!(rows[2].group_and_label(), ("api/v1/people~count", ""));
+
+        // A record that is not there: every member of the object. And an
+        // object in which nothing differs is asked for whole.
+        let absent = r#"{"@type":"failed assertion","failures":{"a/b":{"was":null,"expected":{"is":{"x":1,"y":2}}},"a/c":{"was":{"x":1},"expected":{"is":{"x":1}}},"a/d":{"was":1,"expected":{"is":{"x":1},"is not":null}}}}"#;
+        let rows = failed_parameters(absent).unwrap();
+        assert_eq!(rows.iter().map(ParamRow::value_path).collect::<Vec<_>>(), ["a/b/x", "a/b/y", "a/c/x", "a/d"]);
+        assert_eq!(rows[0].was, Some(Value::Null));
 
         // An array body has a map per element: the paths of all of them, each once.
         let several = r#"{"@type":"failed assertion","failures":[{"a/b":{"was":1,"expected":{"is":2}}},{},{"a/b":{"was":1},"a/c":{"was":null}}]}"#;
-        let (count, rows) = failed_parameters(several).unwrap();
-        assert_eq!(count, "assertions failed");
+        let rows = failed_parameters(several).unwrap();
         assert_eq!(rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(), ["a/b", "a/c"]);
 
         // Any other 409 is not for parameter mode.
@@ -38837,7 +39035,7 @@ PUT /flags/open true   > /tmp/f.json
         let masked = r#"{"@type":"failed assertion","failures":{
             "a/secret":{"was":"x","expected":{"is":"********"},"suggestion":"********"},
             "a/other":{"was":"*******","expected":{"is not":null},"suggestions":["********","real"]}}}"#;
-        let (_, rows) = failed_parameters(masked).unwrap();
+        let rows = failed_parameters(masked).unwrap();
         assert!(rows[0].secret && rows[0].suggestions.is_empty() && rows[0].value().is_none());
         assert_eq!(rows[1].suggestions, [json!("real")]);
         // A secret is the text that was typed, not the JSON it could be read as.
@@ -38848,29 +39046,41 @@ PUT /flags/open true   > /tmp/f.json
 
     #[test]
     fn a_typed_value_is_json_or_text_and_a_suggestion_is_typed_as_itself() {
-        let (_, rows) = failed_parameters(FAILED).unwrap();
-        let typed = |text: &str| {
+        let rows = failed_parameters(FAILED).unwrap();
+        let typed = |text: &str, textual: bool| {
             let mut row = rows[0].clone();
+            row.textual = textual;
             row.text = text.to_string();
             row.value()
         };
-        assert_eq!(typed("42"), Some(json!(42)));
-        assert_eq!(typed(" true "), Some(json!(true)));
-        assert_eq!(typed("\"42\""), Some(json!("42")));
-        assert_eq!(typed("{\"a\": [1]}"), Some(json!({"a": [1]})));
-        assert_eq!(typed("null"), Some(Value::Null));
-        assert_eq!(typed("Johnny Cash"), Some(json!("Johnny Cash")));
-        assert_eq!(typed("{broken"), Some(json!("{broken")));
-        assert_eq!(typed("   "), None);
+        assert_eq!(typed("42", false), Some(json!(42)));
+        assert_eq!(typed(" true ", false), Some(json!(true)));
+        assert_eq!(typed("\"42\"", false), Some(json!("42")));
+        assert_eq!(typed("{\"a\": [1]}", false), Some(json!({"a": [1]})));
+        assert_eq!(typed("null", false), Some(Value::Null));
+        assert_eq!(typed("Johnny Cash", false), Some(json!("Johnny Cash")));
+        assert_eq!(typed("{broken", false), Some(json!("{broken")));
+        assert_eq!(typed("   ", false), None);
         // A number keeps its digits.
-        assert_eq!(typed("12345678901234567890123").unwrap().to_string(), "12345678901234567890123");
+        assert_eq!(typed("12345678901234567890123", false).unwrap().to_string(), "12345678901234567890123");
+        // Where the value is a text, what is typed is that text.
+        assert_eq!(typed("42", true), Some(json!("42")));
+        assert_eq!(typed("true", true), Some(json!("true")));
+        assert_eq!(typed("\"quoted\"", true), Some(json!("\"quoted\"")));
+        assert_eq!(typed("  ", true), None);
 
         // What is filled in for a suggestion reads back as the suggestion.
-        for value in [json!("Johnny"), json!("42"), json!("true"), json!(""), json!(" x "), json!("{}"), json!(42), json!(false), json!({"a": "b"}), json!(["x"])] {
-            let mut row = rows[1].clone();
-            row.suggestions = vec![value.clone()];
-            row.pick(0);
-            assert_eq!(row.value(), Some(value.clone()), "{value} typed as {:?}", row.text);
+        for textual in [false, true] {
+            for value in [json!("Johnny"), json!("42"), json!("true"), json!(" x "), json!("{}"), json!(42), json!(false), json!({"a": "b"}), json!(["x"])] {
+                if textual && !value.is_string() {
+                    continue;
+                }
+                let mut row = rows[1].clone();
+                row.textual = textual;
+                row.suggestions = vec![value.clone()];
+                row.pick(0);
+                assert_eq!(row.value(), Some(value.clone()), "{value} typed as {:?}", row.text);
+            }
         }
         assert_eq!(value_as_typed(&json!("Johnny"), false), "Johnny");
         assert_eq!(value_as_typed(&json!("42"), false), "\"42\"");
@@ -38885,6 +39095,36 @@ PUT /flags/open true   > /tmp/f.json
         for path in ["api/v1/people~count", "api/v1/people/x/name ?? null", "api/v1/people~where(a/b=1)", "api/v1/people/x/name~toString", ""] {
             assert!(!is_writable_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn the_members_of_an_object_are_one_write() {
+        let rows = failed_parameters(FAILED).unwrap();
+        let mut secret = rows[3].clone();
+        secret.member = Some("secret".to_string());
+        secret.path = "api/v1/people/com.x.id=2".to_string();
+        let writes = param_writes(vec![
+            (&rows[0], json!("Johnny")),
+            (&rows[5], json!("Ann")),
+            (&rows[1], json!({"a": 1})),
+            (&rows[6], json!("y")),
+            (&secret, json!("hunter2")),
+        ]);
+        let said: Vec<(&str, String, String)> = writes.iter().map(|w| (w.path.as_str(), w.body.to_string(), w.shown.to_string())).collect();
+        assert_eq!(
+            said,
+            [
+                ("api/v1/people/com.x.id=1/name", "\"Johnny\"".to_string(), "\"Johnny\"".to_string()),
+                (
+                    "api/v1/people/com.x.id=2",
+                    r#"{"name":"Ann","kind":"y","secret":"hunter2"}"#.to_string(),
+                    r#"{"name":"Ann","kind":"y","secret":"********"}"#.to_string()
+                ),
+                // An object that is the value of a path is not a write to add members to.
+                ("api/v1/org/name", r#"{"a":1}"#.to_string(), r#"{"a":1}"#.to_string()),
+            ]
+        );
+        assert_eq!(writes[1].values, ["api/v1/people/com.x.id=2/name", "api/v1/people/com.x.id=2/kind", "api/v1/people/com.x.id=2/secret"]);
     }
 
     #[test]
@@ -38923,54 +39163,70 @@ PUT /flags/open true   > /tmp/f.json
     #[test]
     fn the_parameter_form_keeps_to_the_terminal() {
         // The lines without their colours, whatever the run colours.
-        let param_form_lines = |rows: &[ParamRow], chosen: usize, count: &str, width: usize, height: usize| {
-            let (lines, line, column) = param_form_lines(rows, chosen, count, width, height);
+        let param_form_lines = |rows: &[ParamRow], chosen: usize, width: usize, height: usize| {
+            let (lines, line, column) = param_form_lines(rows, chosen, width, height);
             (lines.iter().map(|line| visible_text(line)).collect::<Vec<_>>(), line, column)
         };
-        let (count, mut rows) = failed_parameters(FAILED).unwrap();
+        let mut rows = failed_parameters(FAILED).unwrap();
+        rows[0].description = Some("The name of the agent".to_string());
         rows[1].note = Some(ParamNote::Refused("400 Bad Request".to_string()));
         rows[3].text = "s3cret".to_string();
-        let (lines, line, column) = param_form_lines(&rows, 1, &count, 100, 30);
+        rows[5].description = Some("The name of the agent".to_string());
+        let (lines, line, column) = param_form_lines(&rows, 1, 100, 40);
         assert_eq!(
             lines,
             [
-                "5 of 7 assertions failed",
-                "  api/v1/people/com.x.id=1/name  Johnny",
-                "› api/v1/org/name                A",
-                "  api/v1/people~count            not a path a value is written to",
-                "  api/v1/clients/x/secret        ••••••",
-                "  api/v1/nowhere/x               The path could not be read.",
+                "│  api/v1/people/com.x.id=1",
+                "│  The name of the agent",
+                "└─ name Johnny",
+                "│  api/v1/org",
+                "└─ name A",
+                "│  api/v1/people~count",
+                "│  not a path a value is written to",
+                "│  api/v1/clients/x",
+                "└─ secret ••••••",
+                "│  api/v1/nowhere/x",
+                "│  The path could not be read.",
+                "│  api/v1/people/com.x.id=2",
+                "│  The name of the agent",
+                "└─ name Ann",
+                "└─ kind y",
                 "",
                 "  refused: 400 Bad Request · was \"System\" · is not \"System\" · suggestion 1 of 3",
-                "  ↑/↓ to move, tab for the next suggestion, enter to write 3 values, esc to give up",
+                "  ↑/↓ to move, tab for suggestions, enter to write 5 values, esc to skip",
             ]
         );
         // The cursor stands behind what is typed on the chosen row.
-        assert_eq!((line, column), (2, str_width("› api/v1/org/name                A")));
+        assert_eq!((line, column), (4, str_width("└─ name A")));
         // Nothing of a secret is in what is drawn.
-        let (lines, _, _) = param_form_lines(&rows, 3, &count, 100, 30);
-        assert_eq!(lines[7], "  was ******** · is ********");
+        let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
+        assert_eq!(lines[16], "  was ******** · is ********");
         assert!(!lines.join("\n").contains("hunter2") && !lines.join("\n").contains("s3cret"));
 
         // At any size no line is as wide as the terminal, the form is lower
-        // than it, and the chosen row, what is said of it and the keys are there.
+        // than it, and the line that is typed on and the keys are there.
         rows[0].text = "a value that is a good deal longer than a narrow terminal".to_string();
         for width in [200, 80, 40, 24, 10, 6] {
             for height in [0, 50, 9, 8, 6, 5, 2] {
-                for chosen in [0, 1, 3] {
-                    let (lines, line, column) = param_form_lines(&rows, chosen, &count, width, height);
+                for chosen in [0, 1, 3, 6] {
+                    let (lines, line, column) = param_form_lines(&rows, chosen, width, height);
                     let size = format!("{width}x{height} at {chosen}: {lines:#?}");
-                    assert!(lines.iter().all(|l| str_width(l) < width.max(2)), "{size}");
-                    assert!(height == 0 || lines.len() < height.max(5), "{size}");
-                    assert!(lines[line].starts_with('›'), "{size}");
-                    assert!(column < width.max(2), "{size}");
-                    assert_eq!(lines.iter().filter(|l| l.starts_with('›')).count(), 1, "{size}");
-                    assert!(lines.len() >= 4, "{size}");
+                    assert!(lines.iter().all(|l| str_width(l) < width), "{size}");
+                    assert!(height == 0 || lines.len() < height.max(4), "{size}");
+                    assert!(lines[line].starts_with("└─ "), "{size}");
+                    assert!(column < width, "{size}");
+                    assert!(lines.len() >= 3 && lines.last().unwrap().starts_with("  ↑"), "{size}");
                 }
             }
         }
         // A value being typed keeps its end, and a path its end too.
-        let (lines, _, _) = param_form_lines(&rows, 0, &count, 40, 30);
-        assert_eq!(lines[1], "› …ople/com.x.id=1/name  …row terminal");
+        let (lines, _, _) = param_form_lines(&rows, 0, 30, 40);
+        assert_eq!(lines[0], "│  api/v1/people/com.x.id=1");
+        assert_eq!(lines[2], "└─ name …n a narrow terminal");
+        let (lines, _, _) = param_form_lines(&rows, 0, 20, 40);
+        assert_eq!(lines[0], "│  …ople/com.x.id=1");
+        // On a short terminal the line that is typed on has what it is over it.
+        let (lines, line, _) = param_form_lines(&rows, 5, 100, 5);
+        assert_eq!((lines[..2].to_vec(), line), (vec!["│  The name of the agent".to_string(), "└─ name Ann".to_string()], 1));
     }
 }
