@@ -14695,8 +14695,13 @@ struct ParamRow {
     expected: Vec<(String, Value)>,
     /// Why the assertion was not compared. Such a path is not asked for.
     message: Option<String>,
-    /// The values the server suggests, the first being its `suggestion`.
+    /// The values `tab` goes through: what the server suggests, the first
+    /// being its `suggestion`, then the alternatives of an `is in`, then
+    /// the values its type takes (`can_be`).
     suggestions: Vec<Value>,
+    /// The values the type of the field takes, where it is one of a few (a
+    /// boolean, an enum) and the assertion does not say which it is to be.
+    can_be: Vec<Value>,
     /// Which of them the text is, while it is one.
     picked: Option<usize>,
     /// The value is a secret: nothing of it is shown.
@@ -14781,6 +14786,26 @@ impl ParamRow {
         Some(serde_json::from_str(typed).unwrap_or_else(|_| Value::String(typed.to_string())))
     }
 
+    /// Whether the assertion says that the value must not be `value`.
+    fn rules_out(&self, value: &Value) -> bool {
+        self.expected.iter().any(|(key, of)| match key.as_str() {
+            "is not" => of == value,
+            "is not in" => of.as_array().is_some_and(|all| all.contains(value)),
+            _ => false,
+        })
+    }
+
+    /// Add `values` to what `tab` goes through, each once. The mask is
+    /// never a value to write, a `null` is no suggestion, and neither is
+    /// what the assertion rules out.
+    fn offer(&mut self, values: impl IntoIterator<Item = Value>) {
+        for value in values {
+            if !value.is_null() && !is_masked(&value) && !self.rules_out(&value) && !self.suggestions.contains(&value) {
+                self.suggestions.push(value);
+            }
+        }
+    }
+
     fn pick(&mut self, at: usize) {
         self.text = value_as_typed(&self.suggestions[at], self.secret || self.textual);
         self.picked = Some(at);
@@ -14826,20 +14851,14 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
         let secret = was.as_ref().is_some_and(is_masked)
             || expected.iter().any(|(_, value)| is_masked(value))
             || suggested.iter().any(is_masked);
-        // The mask is never a value to write, and a `null` is no suggestion.
-        let mut suggestions: Vec<Value> = Vec::new();
-        for value in suggested {
-            if !value.is_null() && !is_masked(&value) && !suggestions.contains(&value) {
-                suggestions.push(value);
-            }
-        }
         let mut row = ParamRow {
             path: path.to_string(),
             member: member.map(str::to_string),
             was,
             expected,
             message,
-            suggestions,
+            suggestions: Vec::new(),
+            can_be: Vec::new(),
             picked: None,
             secret,
             textual: false,
@@ -14847,7 +14866,20 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             note: None,
             text: String::new(),
         };
-        if !row.suggestions.is_empty() {
+        row.offer(suggested);
+        let suggested = row.suggestions.len();
+        // The alternatives of an `is in` are what the value can be.
+        let alternatives: Vec<Value> = row
+            .expected
+            .iter()
+            .filter(|(key, _)| key == "is in")
+            .filter_map(|(_, of)| of.as_array().cloned())
+            .flatten()
+            .collect();
+        row.offer(alternatives);
+        // What the server suggests is filled in, and so is the one value
+        // there is to choose. Of several alternatives none is chosen.
+        if suggested > 0 || row.suggestions.len() == 1 {
             row.pick(0);
         }
         row
@@ -14919,10 +14951,48 @@ fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
         let kind = text("type").unwrap_or("").to_ascii_lowercase();
         row.secret |= kind.contains("secret");
         row.textual = kind.contains("string");
+        // A type of a few values offers them, where the assertion does not
+        // say what the value is to be.
+        let chosen_for_it = row.expected.iter().any(|(key, _)| key == "is" || key == "is in");
+        if !row.secret && !chosen_for_it {
+            let of_type = type_alternatives(text("type").unwrap_or(""));
+            row.can_be = of_type.iter().filter(|value| !row.rules_out(value)).cloned().collect();
+            row.offer(of_type);
+            if row.picked.is_none() && row.text.is_empty() && row.suggestions.len() == 1 {
+                row.pick(0);
+            }
+        }
         // The suggestion that is filled in is typed as its type is read.
         if let Some(at) = row.picked {
             row.pick(at);
         }
+    }
+}
+
+/// The values a type takes, as `~metadata` names it, where it takes a few:
+/// `true` and `false` for a `boolean`, and the literals of an enum (`'Active',
+/// 'Inactive' or 'Pending'`). No values for any other type.
+fn type_alternatives(kind: &str) -> Vec<Value> {
+    let kind = kind.trim().trim_end_matches('?').trim();
+    if kind.eq_ignore_ascii_case("boolean") {
+        return vec![Value::Bool(true), Value::Bool(false)];
+    }
+    let mut values = Vec::new();
+    let mut rest = kind;
+    loop {
+        let Some(quoted) = rest.strip_prefix('\'') else { return Vec::new() };
+        let Some(end) = quoted.find('\'') else { return Vec::new() };
+        values.push(Value::String(quoted[..end].to_string()));
+        rest = quoted[end + 1..].trim_start();
+        if rest.is_empty() || rest == "or null" {
+            return values;
+        }
+        // `, ` or ` or ` between two literals, or both.
+        let after_comma = rest.strip_prefix(',').map(str::trim_start);
+        rest = match after_comma.unwrap_or(rest).strip_prefix("or ").map(str::trim_start).or(after_comma) {
+            Some(rest) => rest,
+            None => return Vec::new(),
+        };
     }
 }
 
@@ -15197,7 +15267,8 @@ const PARAM_KEYS: &str = "↑/↓ to move, tab for suggestions, enter to confirm
 fn expectation_words(key: &str) -> &str {
     match key {
         "is" => "needs to be",
-        "is not" => "must not be",
+        "is not" | "is not in" => "must not be",
+        "is in" => "needs to be",
         "same as" => "needs to be the same as",
         "not same as" => "must not be the same as",
         other => other,
@@ -15297,15 +15368,39 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, in_log: bool, width: usize
         Some(ParamNote::Written) => info.push(fit_to_width("written, and it is still not as asserted", width)),
         None => {}
     }
-    let mut needs: Painted = Vec::new();
+    // Several values, as they are said: `"Ann", "Bob" or "Cy"`.
+    let listed = |values: &[Value]| -> Painted {
+        let mut parts: Painted = Vec::new();
+        for (at, of) in values.iter().enumerate() {
+            if at > 0 {
+                parts.push((if at + 1 == values.len() { " or " } else { ", " }.to_string(), None));
+            }
+            parts.extend(value(of));
+        }
+        if parts.is_empty() {
+            parts.push(("nothing".to_string(), None));
+        }
+        parts
+    };
     // What it was is not said where an expectation says it already: `was
     // null, must not be null` is `must not be null`.
-    let was = row.was.iter().filter(|was| !row.expected.iter().any(|(key, value)| key == "is not" && value == *was));
-    let said = was.map(|was| ("was", was)).chain(row.expected.iter().map(|(key, value)| (expectation_words(key), value)));
+    let was = row.was.iter().filter(|was| !row.rules_out(was));
+    let mut said: Vec<(&str, Painted)> = was.map(|was| ("was", value(was))).collect();
+    for (key, of) in &row.expected {
+        let of = match (key.as_str(), of.as_array()) {
+            ("is in" | "is not in", Some(all)) => listed(all),
+            _ => value(of),
+        };
+        said.push((expectation_words(key), of));
+    }
+    if !row.can_be.is_empty() {
+        said.push(("can be", listed(&row.can_be)));
+    }
+    let mut needs: Painted = Vec::new();
     for (words, of) in said {
         let lead = if needs.is_empty() { "" } else { ", " };
         needs.push((format!("{}{} ", lead, words), None));
-        needs.extend(value(of));
+        needs.extend(of);
     }
     if let (Some(at), true) = (row.picked, row.suggestions.len() > 1) {
         needs.push((format!(" (suggestion {} of {})", at + 1, row.suggestions.len()), None));
@@ -39305,6 +39400,54 @@ PUT /flags/open true   > /tmp/f.json
         assert!(failed_parameters(r#"{"@type":"conflict","failures":{}}"#).is_none());
         assert!(failed_parameters(r#"{"@type":"failed assertion"}"#).is_none());
         assert!(failed_parameters("not json").is_none());
+    }
+
+    #[test]
+    fn the_alternatives_of_an_assertion_and_of_a_type_are_what_tab_goes_through() {
+        let asked = r#"{"@type":"failed assertion","failures":{
+            "a/x/name":{"was":null,"expected":{"is in":["Ann","Bob"]}},
+            "a/x/one":{"was":null,"expected":{"is in":["Only"]}},
+            "a/x/both":{"was":"Cy","expected":{"is in":["X","Y",null,"X"],"is not in":["Y","Cy"]},"suggestion":"Z"},
+            "a/x/flag":{"was":false,"expected":{"is not in":[false]}},
+            "a/x/open":{"was":null,"expected":{"is not":null}},
+            "a/x/none":{"was":null,"expected":{"is in":[]}}}}"#;
+        let mut rows = failed_parameters(asked).unwrap();
+        // Of several alternatives none is filled in: tab goes through them.
+        assert_eq!((rows[0].suggestions.clone(), rows[0].picked, rows[0].text.as_str()), (vec![json!("Ann"), json!("Bob")], None, ""));
+        // The one there is to choose is filled in, as the value of an `is` is.
+        assert_eq!((rows[1].suggestions.clone(), rows[1].picked, rows[1].text.as_str()), (vec![json!("Only")], Some(0), "Only"));
+        // What the server suggests comes first and is filled in. What the
+        // assertion rules out, a `null` and a value twice are not offered.
+        assert_eq!((rows[2].suggestions.clone(), rows[2].text.as_str()), (vec![json!("Z"), json!("X")], "Z"));
+        assert!(rows[2].rules_out(&json!("Cy")) && rows[2].rules_out(&json!("Y")) && !rows[2].rules_out(&json!("X")));
+        assert!(rows[3].suggestions.is_empty() && rows[5].suggestions.is_empty());
+
+        // What the form says of each: the alternatives as a list, and what
+        // it was left out where it is ruled out.
+        let about = |rows: &[ParamRow], at: usize| {
+            let (lines, _, _) = param_form_lines(rows, at, true, 200, 0);
+            visible_text(&lines[lines.len() - 3])
+        };
+        assert_eq!(about(&rows, 0), "was null, needs to be \"Ann\" or \"Bob\"");
+        assert_eq!(about(&rows, 1), "was null, needs to be \"Only\"");
+        assert_eq!(about(&rows, 2), "needs to be \"X\", \"Y\", null or \"X\", must not be \"Y\" or \"Cy\" (suggestion 1 of 2)");
+        assert_eq!(about(&rows, 3), "must not be false");
+        assert_eq!(about(&rows, 5), "was null, needs to be nothing");
+        // The alternatives have the colours of the JSON they are.
+        let (lines, _, _) = param_form_lines(&rows, 0, true, 200, 0);
+        assert!(lines[lines.len() - 3].ends_with("\x1b[38;5;114m\"Ann\"\x1b[0m or \x1b[38;5;114m\"Bob\"\x1b[0m") || !colored::control::SHOULD_COLORIZE.should_colorize());
+
+        // The values of a type, as `~metadata` names it.
+        assert_eq!(type_alternatives("boolean"), [json!(true), json!(false)]);
+        assert_eq!(type_alternatives(" Boolean? "), [json!(true), json!(false)]);
+        assert_eq!(type_alternatives("'Active', 'Inactive' or 'Pending'"), [json!("Active"), json!("Inactive"), json!("Pending")]);
+        assert_eq!(type_alternatives("'a' or 'b'?"), [json!("a"), json!("b")]);
+        assert_eq!(type_alternatives("'a', 'b', or 'c'"), [json!("a"), json!("b"), json!("c")]);
+        assert_eq!(type_alternatives("'a', 'b' or null"), [json!("a"), json!("b")]);
+        assert_eq!(type_alternatives("'only'"), [json!("only")]);
+        for kind in ["", "string?", "strict string", "number", "person", "'a' and 'b'", "'a' or b", "'open", "list of 'a' or 'b'"] {
+            assert!(type_alternatives(kind).is_empty(), "{kind}");
+        }
     }
 
     #[test]

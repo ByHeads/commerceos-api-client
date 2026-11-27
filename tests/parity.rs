@@ -308,11 +308,12 @@ fn answer(
         // What a value is: a text, unless its path says otherwise. One
         // named `bare` has no metadata.
         let member = of.rsplit('/').next().unwrap_or("");
-        let kind = ["secret", "age", "flag"].into_iter().find(|kind| member.contains(kind));
+        let kind = ["secret", "age", "flag", "status"].into_iter().find(|kind| member.contains(kind));
         let kind = match kind {
             Some("secret") => "secret?",
             Some("age") => "number?",
             Some("flag") => "boolean",
+            Some("status") => "'Active', 'Inactive' or 'Pending'",
             _ => "strict string?",
         };
         if member.contains("bare") {
@@ -14337,6 +14338,89 @@ fn param_mode_shows_what_the_assertion_says_of_a_value() {
     }
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+}
+
+/// What a value can be is what `tab` goes through: the alternatives of an
+/// `is in`, and the values of a type that takes a few (a boolean, an enum),
+/// without what the assertion rules out. Of several none is filled in; the
+/// one there is to choose is.
+#[cfg(unix)]
+#[test]
+fn param_mode_offers_the_alternatives_of_a_value() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/x/name":{"is in":["Ann","Bob","Cy"]},"api/v1/param/x/flag":{"is not":null},"#,
+        r#""api/v1/param/x/status":{"is not in":[null,"Pending"]},"api/v1/param/x/lastflag":{"is not in":[null,true]}}"#
+    );
+    std::fs::write(dir.path().join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, dir.path(), &["-sm", "p.api"], 100, 30);
+    let form = param_form(&term, 100);
+    assert_eq!(
+        form,
+        [
+            "└──Requires input:",
+            "└──api/v1/param/x",
+            "   └──name",
+            "   └──flag",
+            "   └──status",
+            // The one value the type has left is filled in.
+            "   └──lastflag  false",
+            "The name of the thing",
+            "was null, needs to be \"Ann\", \"Bob\" or \"Cy\"",
+            PARAM_KEYS,
+        ],
+        "{}",
+        term.screen
+    );
+    // Tab goes through the alternatives and round, shift+tab back.
+    let mut typed = Vec::new();
+    for key in [&b"\t"[..], b"\t", b"\t", b"\t", b"\x1b[Z"] {
+        term.send(key);
+        term.pump(Duration::from_millis(250));
+        let form = param_form(&term, 100);
+        typed.push((param_typed(&form, "name"), form[form.len() - 2].clone()));
+    }
+    let said = |n: usize| format!("was null, needs to be \"Ann\", \"Bob\" or \"Cy\" (suggestion {n} of 3)");
+    assert_eq!(
+        typed,
+        [("Ann".to_string(), said(1)), ("Bob".to_string(), said(2)), ("Cy".to_string(), said(3)), ("Ann".to_string(), said(1)), ("Cy".to_string(), said(3))]
+    );
+    // A boolean is `true` or `false`, and what is typed in its place stands.
+    term.send(b"\r");
+    term.pump(Duration::from_millis(250));
+    let form = param_form(&term, 100);
+    assert_eq!(form[form.len() - 3..form.len() - 1], ["The flag of the thing", "must not be null, can be true or false"], "{form:#?}");
+    term.send(b"\t\t");
+    term.pump(Duration::from_millis(250));
+    assert_eq!(param_typed(&param_form(&term, 100), "flag"), "false");
+    // An enum is its literals, without the one the assertion rules out.
+    term.send(b"\r");
+    term.pump(Duration::from_millis(250));
+    let form = param_form(&term, 100);
+    assert_eq!(form[form.len() - 2], "must not be null or \"Pending\", can be \"Active\" or \"Inactive\"", "{form:#?}");
+    term.send(b"\t\t\t\t");
+    term.pump(Duration::from_millis(250));
+    let form = param_form(&term, 100);
+    assert_eq!(param_typed(&form, "status"), "Inactive", "{form:#?}");
+    assert!(form[form.len() - 2].ends_with("(suggestion 2 of 2)"), "{form:#?}");
+    term.send(b"\r");
+    term.pump(Duration::from_millis(250));
+    let form = param_form(&term, 100);
+    assert_eq!(form[form.len() - 2], "must not be null or true, can be false", "{form:#?}");
+    term.send(b"\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(
+        server.take(),
+        [
+            asserted,
+            "PUT /param/x/name \"Cy\"",
+            "PUT /param/x/flag false",
+            "PUT /param/x/status \"Inactive\"",
+            "PUT /param/x/lastflag false",
+            asserted
+        ]
+    );
 }
 
 /// The form keeps to the terminal it is in: no line is wider than it, so

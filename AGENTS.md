@@ -1372,7 +1372,8 @@ PUT /assert {"api/v1/people~count":{"is":3}}
   stderr and stdout is the body alone, which is the easiest thing to parse.
 - This is how to check conditions with the `/assert` endpoint. `PUT /assert`
   takes a body that maps API paths, written from the base (`api/v1/…`), to
-  what they should hold (`is`, `is not`), any number of them in one request:
+  what they should hold (`is`, `is not`, and `is in` / `is not in` with an
+  array of alternatives), any number of them in one request:
 
   ```
   PUT /assert {
@@ -1498,6 +1499,15 @@ api -m params.json PUT /assert @asserts.json
   - **The server's `suggestion` is filled in** (for a failed `is`, that is
     the value of `is`), and `tab` / `shift+tab` go through its `suggestions`
     where there are several.
+  - **`tab` goes through what a value can be**, as it goes through the
+    values of an enum at the prompt: after the server's suggestions, the
+    alternatives of an `"is in": [ … ]`, and, where the assertion does not
+    say what the value is to be, the values its type takes: `true` and
+    `false` for a boolean, the literals of an enum. What an `is not` or an
+    `is not in` rules out is not offered. Of several alternatives none is
+    filled in; the one there is to choose is. The line under the tree says
+    them: `needs to be "Ann", "Bob" or "Cy"`, `must not be null, can be
+    true or false`. Anything else can still be typed.
   - **A text is taken as it is typed.** Where the value's type is a string,
     `42` is the text `"42"`. Any other value is JSON where what is typed is
     JSON (`42`, `true`, `{"a": 1}`) and text otherwise. `ctrl+u` empties
