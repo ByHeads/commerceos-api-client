@@ -15298,7 +15298,10 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, in_log: bool, width: usize
         None => {}
     }
     let mut needs: Painted = Vec::new();
-    let said = row.was.iter().map(|was| ("was", was)).chain(row.expected.iter().map(|(key, value)| (expectation_words(key), value)));
+    // What it was is not said where an expectation says it already: `was
+    // null, must not be null` is `must not be null`.
+    let was = row.was.iter().filter(|was| !row.expected.iter().any(|(key, value)| key == "is not" && value == *was));
+    let said = was.map(|was| ("was", was)).chain(row.expected.iter().map(|(key, value)| (expectation_words(key), value)));
     for (words, of) in said {
         let lead = if needs.is_empty() { "" } else { ", " };
         needs.push((format!("{}{} ", lead, words), None));
@@ -39506,6 +39509,13 @@ PUT /flags/open true   > /tmp/f.json
         // What a field needs to be, in words.
         let (lines, _, _) = param_form_lines(&rows, 0, 100, 40);
         assert_eq!(lines[lines.len() - 4..lines.len() - 2], ["The name of the agent", "was null, needs to be \"Johnny\""]);
+        // What it was is left out where it is what it must not be.
+        let (lines, _, _) = param_form_lines(&rows, 1, 100, 40);
+        assert_eq!(lines[lines.len() - 3], "must not be \"System\" (suggestion 1 of 3)");
+        let mut differs = rows.clone();
+        differs[1].was = Some(json!("Other"));
+        let (lines, _, _) = param_form_lines(&differs, 1, 100, 40);
+        assert_eq!(lines[lines.len() - 3], "was \"Other\", must not be \"System\" (suggestion 1 of 3)");
         assert_eq!(expectation_words("is not"), "must not be");
         assert_eq!(expectation_words("same as"), "needs to be the same as");
         assert_eq!(expectation_words("not same as"), "must not be the same as");
@@ -39578,7 +39588,7 @@ PUT /flags/open true   > /tmp/f.json
         "",
         "A text that is a good deal longer than the termin…",
         "refused: 400 Bad Request",
-        "was \"System\", must not be \"System\" (suggestion 1 …",
+        "must not be \"System\" (suggestion 1 of 3)",
         "",
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];

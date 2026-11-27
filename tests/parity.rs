@@ -14050,7 +14050,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     term.send(b"\r");
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
-    assert_eq!(form[form.len() - 3..form.len() - 1], ["The age of the thing", "was null, must not be null"], "{form:#?}");
+    assert_eq!(form[form.len() - 3..form.len() - 1], ["The age of the thing", "must not be null"], "{form:#?}");
     assert_eq!(server.seen(), 1);
     // A number is a number. Down to the suggestions: tab goes through them
     // and round, shift+tab back. A text is the text that is typed, also
@@ -14083,7 +14083,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     let form = param_form(&term, 100);
     assert_eq!(
         form[form.len() - 3..form.len() - 1],
-        ["└──api/v1/param/unread  The path could not be read.", "was null, must not be null"],
+        ["└──api/v1/param/unread  The path could not be read.", "must not be null"],
         "{form:#?}"
     );
     term.send(b"\x1b[B");
@@ -14130,7 +14130,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
             "└──api/v1/param/unread  The path could not be read.",
             "The refused of the thing",
             "refused: 400 Bad Request: failed coercion: Not a name",
-            "was null, must not be null",
+            "must not be null",
             PARAM_KEYS,
         ],
         "{}",

@@ -1474,8 +1474,10 @@ api -m params.json PUT /assert @asserts.json
     it in: it is there to be confirmed.
   - **Under the tree stands what there is to say of that one field**, and
     it changes as the cursor moves: what the field is, then what it was and
-    what it needs to be (`was "Johnny", needs to be "Jahnny"`, `was null,
-    must not be null`), and what the last write to it was answered. It is
+    what it needs to be (`was "Johnny", needs to be "Jahnny"`), and what
+    the last write to it was answered. What it was is left out where it is
+    what it must not be: `must not be null`, not `was null, must not be
+    null`. It is
     drawn as the text is, and each value in it in the colours of the JSON
     it is: a string, a number, `true`/`false`/`null`, and the keys and
     brackets of an object, as a body is coloured under `-x`.
