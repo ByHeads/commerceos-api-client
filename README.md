@@ -378,6 +378,8 @@ Usage: api [OPTIONS] [METHOD] [URI] [BODY]
   -p, --preview                   Show the request(s) and confirm before sending
   -f, --fail-fast                 Stop at the first response of 400 or above: print its body, exit 1
   -d, --describe-first            Print the describe block of the file being run before running it
+  -m, --param [FILE]              Ask for what a failed `PUT /assert` lacks, write it and assert again;
+                                  FILE (.json, path: value) gives values that are written without asking
       --describe <FILE>           Print the describe block of FILE as JSON; sends nothing
       --asserts <FILE>            Print every `PUT /assert` body FILE sends as one JSON array; sends nothing
       --imports <FILE>            Print every import FILE reads and where it resolved to, as one JSON array; sends nothing

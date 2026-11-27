@@ -2498,6 +2498,52 @@ fn fail_fast_passes_on_a_body_of_several_lines_whole() {
     assert!(serde_json::from_str::<serde_json::Value>(body).is_ok());
 }
 
+/// `-m` with a parameters file against the real endpoint: what the API says
+/// of a failed assertion is what the client reads, the values of the file
+/// are written to the paths that fail, and the assertion then holds.
+///
+/// It writes to one person, `com.heads.apiClientTest=param`, which is there
+/// from the first run on: this API deletes no person. Each run starts by
+/// taking the person's names away again.
+#[test]
+fn param_mode_sets_what_an_assertion_of_a_local_cos_fails_on() {
+    require_local_cos();
+    let dir = tempdir().unwrap();
+    let person = "api/v1/people/com.heads.apiClientTest=param";
+    let batch = format!(
+        "PUT /assert {{\n  \"{person}/givenName\": {{ \"is\": \"Ann\" }},\n  \"{person}/familyName\": {{ \"is not\": null }},\n  \"api/v1/about/api-versions\": {{ \"is not\": null }}\n}}\nGET {person}/fullName > full.json\n"
+    );
+    std::fs::write(dir.path().join("p.api"), batch).unwrap();
+    // A path the assertion does not fail on is not written to.
+    std::fs::write(
+        dir.path().join("params.json"),
+        format!("{{ \"{person}/givenName\": \"Ann\", \"/{person}/familyName\": \"Lee\", \"{person}/nickname\": \"never\" }}"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = api().env("NO_COLOR", "1").current_dir(dir.path()).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string())
+    };
+
+    // Deleting the full name unsets the given and the family name.
+    let reset = api().current_dir(dir.path()).args(["-s", "DELETE", &format!("{person}/fullName")]).output().unwrap();
+    assert!(reset.status.success(), "{}", String::from_utf8_lossy(&reset.stderr));
+
+    // Without the file the 409 stands, and nothing is written.
+    let (code, stdout) = run(&["-sfm", "p.api"]);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("└─HTTP/1.1").count(), 1, "{stdout}");
+
+    let (code, stdout) = run(&["-sf", "-m", "params.json", "p.api"]);
+    assert_eq!(code, Some(0), "{stdout}");
+    let statuses: Vec<&str> = stdout.lines().filter_map(|line| line.strip_prefix("└─HTTP/1.1 ")).map(|line| &line[..3]).collect();
+    assert_eq!(statuses, ["409", "200", "200", "200", "200"], "{stdout}");
+    assert!(stdout.contains(&format!("PUT {person}/givenName \"Ann\"")), "{stdout}");
+    assert!(stdout.contains(&format!("PUT {person}/familyName \"Lee\"")), "{stdout}");
+    assert!(!stdout.contains("nickname\" ") && !stdout.contains("never"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("full.json")).unwrap().trim(), "\"Ann Lee\"");
+}
+
 /// The real endpoint, on a local CommerceOS that has it. Asserting changes
 /// nothing on the server.
 #[test]

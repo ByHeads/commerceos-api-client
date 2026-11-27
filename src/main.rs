@@ -696,6 +696,12 @@ struct Args {
     #[arg(short = 'd', long = "describe-first")]
     describe_first: bool,
 
+    /// Parameter mode: ask for the values of the paths a `PUT /assert` fails
+    /// on, write them and assert again, until it holds. FILE (a .json file of
+    /// path: value) gives values that are written without asking
+    #[arg(short = 'm', long = "param", value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
+    param: Option<String>,
+
     /// Print the describe block of a .api file as JSON and send nothing
     #[arg(long = "describe", value_name = "FILE")]
     describe: Option<String>,
@@ -809,6 +815,9 @@ struct Config {
     expect_falsy: bool,
     /// `-f`: a response of 400 or above ends the run. See `fail_fast_trips`.
     fail_fast: bool,
+    /// `-m`: a failed `PUT /assert` is answered by setting what it fails on.
+    /// See `fill_parameters`.
+    param: Option<ParamMode>,
     /// `-d`: print the describe block of the file being run before it runs.
     describe_first: bool,
     /// Export mode, from `--export <name>`, the `"export"` of a `set` line or the
@@ -880,6 +889,7 @@ impl Default for Config {
             last_response: None,
             expect_falsy: false,
             fail_fast: false,
+            param: None,
             describe_first: false,
             named_describe: None,
             export_id: None,
@@ -5009,6 +5019,25 @@ fn main() {
         exit_process(0);
     }
 
+    // `-m` may have a parameters file behind it, and may stand in front of
+    // the file to run or the request (`api -sm seed.api`, `api -m PUT /assert
+    // …`). A parameters file is named `.json`; any other word behind `-m` is
+    // the first word of what is run. `--param=<file>` is a file whatever its
+    // name.
+    if let Some(word) = args.param.clone().filter(|word| !word.is_empty()) {
+        let attached = std::env::args().any(|arg| arg.starts_with("--param="));
+        if !attached && !word.to_ascii_lowercase().ends_with(".json") {
+            let mut words = std::iter::once(word)
+                .chain(args.method.take())
+                .chain(args.uri.take())
+                .chain(std::mem::take(&mut args.body));
+            args.method = words.next();
+            args.uri = words.next();
+            args.body = words.collect();
+            args.param = Some(String::new());
+        }
+    }
+
     // `api -` runs the file on stdin, as `-` is stdin to `--format` and to
     // `--describe`. What stands behind the `-` is a request beside a file,
     // and is refused as one beside `-a` is, below.
@@ -5239,6 +5268,21 @@ fn main() {
 
     if args.me {
         config.api_path = "/api/me/v1".to_string();
+    }
+
+    if let Some(file) = &args.param {
+        // The prompt has no parameter mode yet: it is for a run.
+        if args.all.is_none() && args.method.is_none() {
+            errln!("error: -m asks for what the `PUT /assert` of a run fails on: give a file to run or a request");
+            exit_process(1);
+        }
+        match ParamMode::read(file, &config.api_path) {
+            Ok(mode) => config.param = Some(mode),
+            Err(e) => {
+                errln!("error: {}", e);
+                exit_process(1);
+            }
+        }
     }
 
     // Detect whether user explicitly provided auth/connection args
@@ -14518,6 +14562,483 @@ fn local_write_failed(config: &Config) -> RequestOutcome {
     RequestOutcome::Errored
 }
 
+// ---------------------------------------------------------------------------
+// `-m`, `--param [FILE]`: parameter mode
+// ---------------------------------------------------------------------------
+
+/// What `-m` has to go by: the values of its parameters file, and what the
+/// rounds so far did to the paths of the assertion that is being answered.
+#[derive(Clone, Default)]
+struct ParamMode {
+    /// The parameters file: a path, as `resolve_request_path` reads it, and
+    /// the value to write there when an assertion fails on it.
+    defaults: Vec<(String, Value)>,
+    /// What was done to a path since its `PUT /assert` first failed.
+    notes: HashMap<String, ParamNote>,
+    /// How many times that `PUT /assert` was sent again.
+    round: usize,
+}
+
+/// What a round did to a path.
+#[derive(Clone, Debug, PartialEq)]
+enum ParamNote {
+    /// A value was written. The path is here because it still fails.
+    Written,
+    /// The write was refused, with what the server said.
+    Refused(String),
+}
+
+impl ParamMode {
+    /// `-m` alone (`file` is empty), or with its parameters file: one JSON
+    /// object of path: value, read as the `@file` of a `set` line is.
+    fn read(file: &str, api_path: &str) -> Result<ParamMode, String> {
+        if file.is_empty() {
+            return Ok(ParamMode::default());
+        }
+        let json = directive_json(&format!("@{}", file), "--param", "parameters file", None, None)?;
+        let refused = |what: &str| format!("parameters file {}: {}", file, what);
+        let object = match serde_json::from_str::<Value>(&json) {
+            Ok(Value::Object(object)) => object,
+            Ok(_) => return Err(refused("it is not an object of path: value")),
+            Err(e) => return Err(refused(&e.to_string())),
+        };
+        let defaults = object
+            .into_iter()
+            // A `null` is no value to write: it would clear what is there.
+            .filter(|(_, value)| !value.is_null())
+            .map(|(path, value)| (resolve_request_path(api_path, path.trim()), value))
+            .collect();
+        Ok(ParamMode { defaults, ..ParamMode::default() })
+    }
+
+    fn default_for(&self, path: &str) -> Option<&Value> {
+        self.defaults.iter().find(|(named, _)| named == path).map(|(_, value)| value)
+    }
+}
+
+/// One failed path of a `409 failed assertion`, and what is typed for it.
+#[derive(Clone, Debug)]
+struct ParamRow {
+    /// The path as the assertion writes it, which is where a value is put.
+    path: String,
+    /// What the path holds, where the server said (`null` is something said).
+    was: Option<Value>,
+    /// The expectations that failed, as the server lists them.
+    expected: Vec<(String, Value)>,
+    /// Why the assertion was not compared. Such a path is not asked for.
+    message: Option<String>,
+    /// The values the server suggests, the first being its `suggestion`.
+    suggestions: Vec<Value>,
+    /// Which of them the text is, while it is one.
+    picked: Option<usize>,
+    /// The path holds a secret: nothing of it is shown.
+    secret: bool,
+    /// What an earlier round did to the path.
+    note: Option<ParamNote>,
+    /// The value as it is typed.
+    text: String,
+}
+
+fn is_masked(value: &Value) -> bool {
+    matches!(value, Value::String(text) if MASKED_VALUES.contains(&text.as_str()))
+}
+
+/// Whether a value can be put at `path` at all: not behind an operator
+/// (`…~count`) and not in a selector (`a ?? b`).
+fn is_writable_path(path: &str) -> bool {
+    let mut depth = 0usize;
+    let mut last_segment = 0usize;
+    for (at, c) in path.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '/' if depth == 0 => last_segment = at + 1,
+            c if c.is_whitespace() && depth == 0 => return false,
+            _ => {}
+        }
+    }
+    !path.is_empty() && !path[last_segment..].contains('~')
+}
+
+impl ParamRow {
+    fn is_asked(&self) -> bool {
+        self.message.is_none() && is_writable_path(&self.path)
+    }
+
+    /// The value the text stands for, or none while nothing is typed. JSON
+    /// is the JSON it is (`42`, `true`, `{"a":1}`, `"42"`) and anything else
+    /// a string. A secret is the text it is.
+    fn value(&self) -> Option<Value> {
+        let typed = self.text.trim();
+        if typed.is_empty() {
+            return None;
+        }
+        if self.secret {
+            return Some(Value::String(self.text.clone()));
+        }
+        Some(serde_json::from_str(typed).unwrap_or_else(|_| Value::String(typed.to_string())))
+    }
+
+    fn pick(&mut self, at: usize) {
+        self.text = value_as_typed(&self.suggestions[at], self.secret);
+        self.picked = Some(at);
+    }
+}
+
+/// `value` as it is typed for `ParamRow::value` to read the same value from.
+fn value_as_typed(value: &Value, secret: bool) -> String {
+    match value {
+        Value::String(text) if secret => text.clone(),
+        Value::String(text)
+            if !text.is_empty() && text.trim() == text && serde_json::from_str::<Value>(text).is_err() =>
+        {
+            text.clone()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The failed paths of a `409 failed assertion`, in the order the server
+/// lists them, and its count (`2 of 5 assertions failed`). `failures` is one
+/// map, or one per element of an array body; a path is listed once.
+fn failed_parameters(body: &str) -> Option<(String, Vec<ParamRow>)> {
+    let answer: Value = serde_json::from_str(body).ok()?;
+    if answer.get("@type").and_then(Value::as_str) != Some("failed assertion") {
+        return None;
+    }
+    let maps: Vec<&Map<String, Value>> = match answer.get("failures")? {
+        Value::Object(map) => vec![map],
+        Value::Array(maps) => maps.iter().filter_map(Value::as_object).collect(),
+        _ => return None,
+    };
+    let mut rows: Vec<ParamRow> = Vec::new();
+    for (path, failure) in maps.into_iter().flatten() {
+        if rows.iter().any(|row| &row.path == path) {
+            continue;
+        }
+        let expected: Vec<(String, Value)> = failure
+            .get("expected")
+            .and_then(Value::as_object)
+            .map(|expected| expected.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+            .unwrap_or_default();
+        let was = failure.get("was").cloned();
+        let suggested: Vec<Value> = match failure.get("suggestions") {
+            Some(Value::Array(several)) => several.clone(),
+            _ => failure.get("suggestion").cloned().into_iter().collect(),
+        };
+        let secret = was.as_ref().is_some_and(is_masked)
+            || expected.iter().any(|(_, value)| is_masked(value))
+            || suggested.iter().any(is_masked);
+        // The mask is never a value to write.
+        let suggestions: Vec<Value> = suggested.into_iter().filter(|value| !value.is_null() && !is_masked(value)).collect();
+        let mut row = ParamRow {
+            path: path.clone(),
+            was,
+            expected,
+            message: failure.get("message").and_then(Value::as_str).map(str::to_string),
+            suggestions,
+            picked: None,
+            secret,
+            note: None,
+            text: String::new(),
+        };
+        if !row.suggestions.is_empty() {
+            row.pick(0);
+        }
+        rows.push(row);
+    }
+    let count = answer.get("details").and_then(Value::as_str).unwrap_or("assertions failed");
+    Some((count.trim_end_matches('.').to_string(), rows))
+}
+
+/// `-m` on a `PUT /assert` that answered `409`: set what it fails on and
+/// send it again. `None` when nothing was set, and the 409 is the answer.
+///
+/// A value of the parameters file is written without asking, once. What is
+/// left after that is asked for at the terminal, where there is one.
+fn answer_failed_assertion(config: &mut Config, method: &str, uri: &str, body: &str, answer: &str) -> Option<RequestOutcome> {
+    let (count, mut rows) = failed_parameters(answer)?;
+    let mut mode = config.param.take()?;
+    // A `PUT /assert` that failed for the first time starts afresh.
+    if mode.round == 0 {
+        mode.notes.clear();
+    }
+    let resolved = |path: &str| resolve_request_path(&config.api_path, path);
+    let mut writes: Vec<(String, Value, bool)> = Vec::new();
+    for row in &mut rows {
+        row.note = mode.notes.get(&resolved(&row.path)).cloned();
+        if let (None, Some(value)) = (&row.note, mode.default_for(&resolved(&row.path))) {
+            writes.push((row.path.clone(), value.clone(), row.secret));
+        }
+    }
+    if writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer() {
+        match ask_parameters(&mut rows, &count) {
+            Ok(FormEnd::Write) => {
+                writes = rows
+                    .iter()
+                    .filter(|row| row.is_asked())
+                    .filter_map(|row| row.value().map(|value| (row.path.clone(), value, row.secret)))
+                    .collect();
+            }
+            Ok(FormEnd::GaveUp) => {}
+            Ok(FormEnd::Quit) => exit_process(130),
+            Err(e) => errln!("warning: could not ask for the parameters: {}", e),
+        }
+    }
+    if writes.is_empty() {
+        config.param = Some(mode);
+        return None;
+    }
+    for (path, value, secret) in writes {
+        let note = write_parameter(config, &path, &value, secret);
+        mode.notes.insert(resolve_request_path(&config.api_path, &path), note);
+    }
+
+    // The assertion again, logged as the request it is.
+    say_request_line(config, &format_request_preview(method, uri, body));
+    mode.round += 1;
+    let round = mode.round;
+    config.param = Some(mode);
+    let outcome = run_non_interactive(config, method, uri, body);
+    if let Some(mode) = config.param.as_mut() {
+        mode.round = round - 1;
+    }
+    Some(outcome)
+}
+
+/// A request line of parameter mode, where the run's log is: stdout in
+/// silent batch mode, else stderr, above the status line.
+fn say_request_line(config: &Config, line: &str) {
+    if config.bulk_silent {
+        outln!("{}", line);
+    } else if !config.silent {
+        errln!("{}", line);
+    }
+}
+
+/// `PUT <path> <value>`, logged with its status. A secret is not logged.
+fn write_parameter(config: &mut Config, path: &str, value: &Value, secret: bool) -> ParamNote {
+    let body = value.to_string();
+    let shown = if secret { format!("\"{}\"", MASKED_VALUES[0]) } else { body.clone() };
+    say_request_line(config, &format_request_preview("PUT", path, &shown));
+    // The answer is a verdict: its body is not data of the run, and under
+    // `-f` a refused value is the form's to say, not the end of the run.
+    let (check_only, expect_falsy) = (config.check_only, config.expect_falsy);
+    config.check_only = true;
+    config.expect_falsy = false;
+    config.last_response = None;
+    run_non_interactive(config, "PUT", path, &body);
+    config.check_only = check_only;
+    config.expect_falsy = expect_falsy;
+    match config.last_response.take() {
+        Some((status, _)) if (200..300).contains(&status) => ParamNote::Written,
+        Some((status, answer)) => ParamNote::Refused(describe_refusal(status, &answer)),
+        None => ParamNote::Refused("no answer".to_string()),
+    }
+}
+
+/// Why a write was refused, on one line: the status, and the error's own
+/// words where it has some (`400 Bad Request: failed coercion: …`).
+fn describe_refusal(status: u16, body: &str) -> String {
+    let said = serde_json::from_str::<Value>(body).ok().and_then(|error| {
+        let text = |key: &str| error.get(key).and_then(Value::as_str).map(str::to_string);
+        let parts: Vec<String> = [text("@type"), text("details").or_else(|| text("error"))].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(": "))
+    });
+    let status = describe_check_response(status, "");
+    match said {
+        Some(said) => format!("{}: {}", status, collapse_newlines_for_log(&said)),
+        None => status,
+    }
+}
+
+/// How the form of parameter mode ended.
+enum FormEnd {
+    /// Enter: write what is filled in.
+    Write,
+    /// Esc: the failed assertion stands.
+    GaveUp,
+    /// Ctrl+c: leave the client.
+    Quit,
+}
+
+const PARAM_PATH_MIN: usize = 12;
+
+/// What one typed character of a secret is drawn as.
+const SECRET_DOT: &str = "•";
+
+/// The form as it is drawn: its lines, the line the cursor is on and the
+/// column behind what is typed there.
+///
+/// It is laid out as the settings menu is: `› path  value` per failed path,
+/// the one the cursor is on marked, then what the server said about that
+/// path, and the keys. No line is wider than the terminal, so none wraps:
+/// a path is cut in front, where it says least, and a value being typed
+/// keeps its end. No more lines are made than fit on the screen with the
+/// cursor's own, so none scrolls off: the paths are then shown as many as
+/// there is room for, moved along with the cursor.
+fn param_form_lines(rows: &[ParamRow], chosen: usize, heading: &str, width: usize, height: usize) -> (Vec<String>, usize, usize) {
+    let width = width.max(2).saturating_sub(1);
+    let path_width = rows.iter().map(|row| str_width(&row.path)).max().unwrap_or(0);
+    let path_width = path_width.min((width.saturating_sub(4) * 3 / 5).max(PARAM_PATH_MIN)).min(width.saturating_sub(4));
+    let value_width = width.saturating_sub(4 + path_width);
+    let mut column = 0;
+    let listed: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .map(|(at, row)| {
+            let path = pad_to_width(&fit_tail_to_width(&row.path, path_width), path_width);
+            let front = format!("{} {}  ", if at == chosen { "›" } else { " " }, path);
+            let value = if !row.is_asked() {
+                fit_to_width(row.message.as_deref().unwrap_or("not a path a value is written to"), value_width)
+            } else {
+                let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
+                // A column is left for the cursor behind what is typed.
+                fit_tail_to_width(&collapse_newlines_for_log(&typed), value_width.saturating_sub(1))
+            };
+            // On a terminal too narrow for the marker and its blanks, too.
+            let line = fit_to_width(&format!("{}{}", front, value), width);
+            if at == chosen {
+                column = str_width(&line);
+                line
+            } else {
+                line.dimmed().to_string()
+            }
+        })
+        .collect();
+
+    let room = width.saturating_sub(2);
+    let row = &rows[chosen];
+    let shown = |value: &Value| if row.secret && value.is_string() { MASKED_VALUES[0].to_string() } else { value.to_string() };
+    let mut about: Vec<String> = Vec::new();
+    match &row.note {
+        Some(ParamNote::Refused(why)) => about.push(format!("refused: {}", why)),
+        Some(ParamNote::Written) => about.push("written, and it still fails".to_string()),
+        None => {}
+    }
+    if let Some(was) = &row.was {
+        about.push(format!("was {}", shown(was)));
+    }
+    about.extend(row.expected.iter().map(|(key, value)| format!("{} {}", key, shown(value))));
+    if let (Some(at), true) = (row.picked, row.suggestions.len() > 1) {
+        about.push(format!("suggestion {} of {}", at + 1, row.suggestions.len()));
+    }
+    let about = fit_to_width(&collapse_newlines_for_log(&about.join(" · ")), room);
+    let about = match row.note {
+        Some(ParamNote::Refused(_)) => about.red().to_string(),
+        _ => about.dimmed().to_string(),
+    };
+    let filled = rows.iter().filter(|row| row.is_asked() && row.value().is_some()).count();
+    let hint = format!(
+        "↑/↓ to move, tab for the next suggestion, enter to write {} {}, esc to give up",
+        filled,
+        if filled == 1 { "value" } else { "values" }
+    );
+
+    // The heading, the paths, a blank line, the two lines under it, and the
+    // cursor's own row have to fit. A height of 0 is a terminal that gave none.
+    let fits = if height > 0 { height.saturating_sub(1).max(4) } else { usize::MAX };
+    let blank = fits >= listed.len() + 4;
+    let shown_rows = listed.len().min(fits.saturating_sub(3).max(1));
+    let first = (chosen + 1).saturating_sub(shown_rows);
+    let mut lines = vec![fit_to_width(heading, width).bold().to_string()];
+    lines.extend(listed.into_iter().skip(first).take(shown_rows));
+    if blank {
+        lines.push(String::new());
+    }
+    lines.push(format!("  {}", about));
+    lines.push(format!("  {}", fit_to_width(&hint, room).dimmed()));
+    (lines, 1 + chosen - first, column)
+}
+
+/// Ask for the values of the failed paths, in a form on the terminal: drawn
+/// on stderr, with the keys read from the terminal whatever stdin is. It is
+/// taken away again when it ends, and the run's log goes on where it was.
+fn ask_parameters(rows: &mut [ParamRow], count: &str) -> io::Result<FormEnd> {
+    let asked: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked()).collect();
+    let mut chosen = asked.iter().copied().find(|at| rows[*at].value().is_none()).unwrap_or(asked[0]);
+    let _colour = ForStderr::new();
+    let mut screen = io::stderr();
+    let was_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
+    terminal::enable_raw_mode()?;
+    let _ = execute!(screen, EnableBracketedPaste);
+
+    // How many lines of the form stand above the cursor.
+    let mut above = 0u16;
+    let end = loop {
+        let (width, height) = terminal::size().unwrap_or((80, 24));
+        let (lines, line, column) = param_form_lines(rows, chosen, count, width as usize, height as usize);
+        if above > 0 {
+            queue!(screen, cursor::MoveUp(above))?;
+        }
+        queue!(screen, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown), Print("\x1b[?7l"))?;
+        queue!(screen, Print(lines.join("\r\n")), Print("\x1b[?7h"))?;
+        let below = (lines.len() - 1 - line) as u16;
+        if below > 0 {
+            queue!(screen, cursor::MoveUp(below))?;
+        }
+        queue!(screen, cursor::MoveToColumn(column as u16))?;
+        screen.flush()?;
+        above = line as u16;
+
+        let row = &mut rows[chosen];
+        match event::read() {
+            Err(e) => break Err(e),
+            Ok(Event::Paste(text)) => {
+                row.text.extend(text.chars().filter(|c| !c.is_control()));
+                row.picked = None;
+            }
+            Ok(Event::Key(key)) if key.kind == event::KeyEventKind::Press => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let place = asked.iter().position(|at| *at == chosen).unwrap_or(0);
+                match key.code {
+                    KeyCode::Char('c') if ctrl => break Ok(FormEnd::Quit),
+                    KeyCode::Esc => break Ok(FormEnd::GaveUp),
+                    KeyCode::Enter => {
+                        if rows.iter().any(|row| row.is_asked() && row.value().is_some()) {
+                            break Ok(FormEnd::Write);
+                        }
+                    }
+                    KeyCode::Up => chosen = asked[(place + asked.len() - 1) % asked.len()],
+                    KeyCode::Down => chosen = asked[(place + 1) % asked.len()],
+                    KeyCode::Tab if !row.suggestions.is_empty() => {
+                        let next = row.picked.map_or(0, |at| (at + 1) % row.suggestions.len());
+                        row.pick(next);
+                    }
+                    KeyCode::BackTab if !row.suggestions.is_empty() => {
+                        let count = row.suggestions.len();
+                        let next = row.picked.map_or(count - 1, |at| (at + count - 1) % count);
+                        row.pick(next);
+                    }
+                    KeyCode::Backspace => {
+                        row.text.pop();
+                        row.picked = None;
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        row.text.clear();
+                        row.picked = None;
+                    }
+                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                        row.text.push(c);
+                        row.picked = None;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+        }
+    };
+
+    if above > 0 {
+        let _ = queue!(screen, cursor::MoveUp(above));
+    }
+    let _ = execute!(screen, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown), DisableBracketedPaste);
+    if !was_raw {
+        terminal::disable_raw_mode()?;
+    }
+    end
+}
+
 /// Send one request and report what it means for a `&&` chain. Errors are
 /// printed here; deciding whether they end the run is the caller's business
 /// (bulk exits 1, the TUI stops the chain and stays open).
@@ -14733,6 +15254,18 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
     if config.quiet || config.check_only {
         config.last_response = Some((status.as_u16(), body_text));
         return outcome;
+    }
+
+    // `-m`: a failed `PUT /assert` is answered by setting what it fails on,
+    // and is then asked again. Its 409 stands when nothing was set.
+    if config.param.is_some()
+        && status.as_u16() == 409
+        && method.eq_ignore_ascii_case("PUT")
+        && is_assert_uri(&config.api_path, actual_uri)
+    {
+        if let Some(outcome) = answer_failed_assertion(config, method, uri, body, &body_text) {
+            return outcome;
+        }
     }
 
     // A body that is shown or written is not the bytes the server sent when
@@ -38248,5 +38781,196 @@ PUT /flags/open true   > /tmp/f.json
                 assert_eq!(formatted.ends_with('\n'), text.ends_with('\n'), "{}", file.display());
             }
         }
+    }
+
+    // --- `-m`: parameter mode ---
+
+    use serde_json::json;
+
+    const FAILED: &str = r#"{
+        "@type": "failed assertion",
+        "details": "5 of 7 assertions failed.",
+        "failures": {
+            "api/v1/people/com.x.id=1/name": { "was": null, "expected": { "is": "Johnny" }, "suggestion": "Johnny" },
+            "api/v1/org/name": { "was": "System", "expected": { "is not": "System" }, "suggestion": "A", "suggestions": ["A", null, "42", {"a": 1}] },
+            "api/v1/people~count": { "was": 215, "expected": { "is": 3 } },
+            "api/v1/clients/x/secret": { "was": "********", "expected": { "is": "hunter2" }, "suggestion": "hunter2" },
+            "api/v1/nowhere/x": { "message": "The path could not be read.", "expected": { "is": 1 }, "error": { "@type": "not found" } }
+        }
+    }"#;
+
+    #[test]
+    fn failed_parameters_reads_what_the_server_said_of_each_path() {
+        let (count, rows) = failed_parameters(FAILED).unwrap();
+        assert_eq!(count, "5 of 7 assertions failed");
+        let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["api/v1/people/com.x.id=1/name", "api/v1/org/name", "api/v1/people~count", "api/v1/clients/x/secret", "api/v1/nowhere/x"]
+        );
+        // The suggestion is filled in, and is the value it was.
+        assert_eq!((rows[0].text.as_str(), rows[0].value()), ("Johnny", Some(json!("Johnny"))));
+        assert_eq!(rows[0].was, Some(Value::Null));
+        // Several: the first, and a `null` is none of them.
+        assert_eq!(rows[1].suggestions, [json!("A"), json!("42"), json!({"a": 1})]);
+        assert_eq!(rows[1].picked, Some(0));
+        // No suggestion: nothing typed, no value.
+        assert_eq!((rows[2].text.as_str(), rows[2].value()), ("", None));
+        assert!(!rows[2].is_asked() && !rows[4].is_asked() && rows[0].is_asked() && rows[3].is_asked());
+        assert_eq!(rows[4].message.as_deref(), Some("The path could not be read."));
+        assert!(rows[3].secret && !rows[0].secret);
+
+        // An array body has a map per element: the paths of all of them, each once.
+        let several = r#"{"@type":"failed assertion","failures":[{"a/b":{"was":1,"expected":{"is":2}}},{},{"a/b":{"was":1},"a/c":{"was":null}}]}"#;
+        let (count, rows) = failed_parameters(several).unwrap();
+        assert_eq!(count, "assertions failed");
+        assert_eq!(rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(), ["a/b", "a/c"]);
+
+        // Any other 409 is not for parameter mode.
+        assert!(failed_parameters(r#"{"@type":"conflict","failures":{}}"#).is_none());
+        assert!(failed_parameters(r#"{"@type":"failed assertion"}"#).is_none());
+        assert!(failed_parameters("not json").is_none());
+    }
+
+    #[test]
+    fn the_mask_is_never_a_value_to_write() {
+        let masked = r#"{"@type":"failed assertion","failures":{
+            "a/secret":{"was":"x","expected":{"is":"********"},"suggestion":"********"},
+            "a/other":{"was":"*******","expected":{"is not":null},"suggestions":["********","real"]}}}"#;
+        let (_, rows) = failed_parameters(masked).unwrap();
+        assert!(rows[0].secret && rows[0].suggestions.is_empty() && rows[0].value().is_none());
+        assert_eq!(rows[1].suggestions, [json!("real")]);
+        // A secret is the text that was typed, not the JSON it could be read as.
+        let mut row = rows[0].clone();
+        row.text = " 42 ".to_string();
+        assert_eq!(row.value(), Some(json!(" 42 ")));
+    }
+
+    #[test]
+    fn a_typed_value_is_json_or_text_and_a_suggestion_is_typed_as_itself() {
+        let (_, rows) = failed_parameters(FAILED).unwrap();
+        let typed = |text: &str| {
+            let mut row = rows[0].clone();
+            row.text = text.to_string();
+            row.value()
+        };
+        assert_eq!(typed("42"), Some(json!(42)));
+        assert_eq!(typed(" true "), Some(json!(true)));
+        assert_eq!(typed("\"42\""), Some(json!("42")));
+        assert_eq!(typed("{\"a\": [1]}"), Some(json!({"a": [1]})));
+        assert_eq!(typed("null"), Some(Value::Null));
+        assert_eq!(typed("Johnny Cash"), Some(json!("Johnny Cash")));
+        assert_eq!(typed("{broken"), Some(json!("{broken")));
+        assert_eq!(typed("   "), None);
+        // A number keeps its digits.
+        assert_eq!(typed("12345678901234567890123").unwrap().to_string(), "12345678901234567890123");
+
+        // What is filled in for a suggestion reads back as the suggestion.
+        for value in [json!("Johnny"), json!("42"), json!("true"), json!(""), json!(" x "), json!("{}"), json!(42), json!(false), json!({"a": "b"}), json!(["x"])] {
+            let mut row = rows[1].clone();
+            row.suggestions = vec![value.clone()];
+            row.pick(0);
+            assert_eq!(row.value(), Some(value.clone()), "{value} typed as {:?}", row.text);
+        }
+        assert_eq!(value_as_typed(&json!("Johnny"), false), "Johnny");
+        assert_eq!(value_as_typed(&json!("42"), false), "\"42\"");
+        assert_eq!(value_as_typed(&json!("42"), true), "42");
+    }
+
+    #[test]
+    fn a_value_is_written_to_a_path_and_not_to_an_operator_or_a_selector() {
+        for path in ["api/v1/people/com.x.id=1/name", "api/v1/people~where(a=1)~first/name", "api/v1/people/com.x.id=[a b]/name", "/people/x"] {
+            assert!(is_writable_path(path), "{path}");
+        }
+        for path in ["api/v1/people~count", "api/v1/people/x/name ?? null", "api/v1/people~where(a/b=1)", "api/v1/people/x/name~toString", ""] {
+            assert!(!is_writable_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_parameters_file_is_an_object_of_values_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.json");
+        let path = file.to_str().unwrap();
+        fs::write(&file, "{ // a comment\n \"api/v1/a/b\": 1, \"/a/c\": \"x\", \" a/d \": {\"n\": [1]}, \"/v1/a/e\": null }").unwrap();
+        let mode = ParamMode::read(path, "/api/v1").unwrap();
+        assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(1)));
+        assert_eq!(mode.default_for("/api/v1/a/c"), Some(&json!("x")));
+        assert_eq!(mode.default_for("/api/v1/a/d"), Some(&json!({"n": [1]})));
+        // A `null` would clear what is there: it is no value to write.
+        assert_eq!(mode.default_for("/api/v1/a/e"), None);
+        assert_eq!(mode.default_for("/api/v1/a/z"), None);
+        // `-m` alone has no values.
+        assert!(ParamMode::read("", "/api/v1").unwrap().defaults.is_empty());
+
+        fs::write(&file, "[1]").unwrap();
+        assert_eq!(ParamMode::read(path, "/api/v1").err().unwrap(), format!("parameters file {}: it is not an object of path: value", path));
+        fs::write(&file, "{,}").unwrap();
+        assert!(ParamMode::read(path, "/api/v1").err().unwrap().starts_with(&format!("parameters file {}: ", path)));
+        assert!(ParamMode::read("/nowhere/p.json", "/api/v1").is_err());
+    }
+
+    #[test]
+    fn a_refused_write_is_said_on_one_line() {
+        assert_eq!(
+            describe_refusal(400, "{\"@type\":\"failed coercion\",\"error\":\"Bad.\",\"details\":\"Not\\na name\"}"),
+            "400 Bad Request: failed coercion: Not a name"
+        );
+        assert_eq!(describe_refusal(404, "{\"error\":\"gone\"}"), "404 Not Found: gone");
+        assert_eq!(describe_refusal(500, "<html>"), "500 Internal Server Error");
+    }
+
+    #[test]
+    fn the_parameter_form_keeps_to_the_terminal() {
+        // The lines without their colours, whatever the run colours.
+        let param_form_lines = |rows: &[ParamRow], chosen: usize, count: &str, width: usize, height: usize| {
+            let (lines, line, column) = param_form_lines(rows, chosen, count, width, height);
+            (lines.iter().map(|line| visible_text(line)).collect::<Vec<_>>(), line, column)
+        };
+        let (count, mut rows) = failed_parameters(FAILED).unwrap();
+        rows[1].note = Some(ParamNote::Refused("400 Bad Request".to_string()));
+        rows[3].text = "s3cret".to_string();
+        let (lines, line, column) = param_form_lines(&rows, 1, &count, 100, 30);
+        assert_eq!(
+            lines,
+            [
+                "5 of 7 assertions failed",
+                "  api/v1/people/com.x.id=1/name  Johnny",
+                "› api/v1/org/name                A",
+                "  api/v1/people~count            not a path a value is written to",
+                "  api/v1/clients/x/secret        ••••••",
+                "  api/v1/nowhere/x               The path could not be read.",
+                "",
+                "  refused: 400 Bad Request · was \"System\" · is not \"System\" · suggestion 1 of 3",
+                "  ↑/↓ to move, tab for the next suggestion, enter to write 3 values, esc to give up",
+            ]
+        );
+        // The cursor stands behind what is typed on the chosen row.
+        assert_eq!((line, column), (2, str_width("› api/v1/org/name                A")));
+        // Nothing of a secret is in what is drawn.
+        let (lines, _, _) = param_form_lines(&rows, 3, &count, 100, 30);
+        assert_eq!(lines[7], "  was ******** · is ********");
+        assert!(!lines.join("\n").contains("hunter2") && !lines.join("\n").contains("s3cret"));
+
+        // At any size no line is as wide as the terminal, the form is lower
+        // than it, and the chosen row, what is said of it and the keys are there.
+        rows[0].text = "a value that is a good deal longer than a narrow terminal".to_string();
+        for width in [200, 80, 40, 24, 10, 6] {
+            for height in [0, 50, 9, 8, 6, 5, 2] {
+                for chosen in [0, 1, 3] {
+                    let (lines, line, column) = param_form_lines(&rows, chosen, &count, width, height);
+                    let size = format!("{width}x{height} at {chosen}: {lines:#?}");
+                    assert!(lines.iter().all(|l| str_width(l) < width.max(2)), "{size}");
+                    assert!(height == 0 || lines.len() < height.max(5), "{size}");
+                    assert!(lines[line].starts_with('›'), "{size}");
+                    assert!(column < width.max(2), "{size}");
+                    assert_eq!(lines.iter().filter(|l| l.starts_with('›')).count(), 1, "{size}");
+                    assert!(lines.len() >= 4, "{size}");
+                }
+            }
+        }
+        // A value being typed keeps its end, and a path its end too.
+        let (lines, _, _) = param_form_lines(&rows, 0, &count, 40, 30);
+        assert_eq!(lines[1], "› …ople/com.x.id=1/name  …row terminal");
     }
 }

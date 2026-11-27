@@ -11,7 +11,7 @@
 | `-t, --stream` | `--stream` | `-t` is a tenant |
 | `--no-streaming` | `--no-stream` | `unexpected option` |
 | `API_STREAMING` | `API_STREAM` | not read |
-| `-m, --describe-first` | `-d, --describe-first` | `unexpected option` |
+| `-m, --describe-first` | `-d, --describe-first` | `-m` is parameter mode |
 | `--assert <FILE>` | `--asserts <FILE>` | `unexpected option` |
 | `--install-syntax <EDITOR>` | `--install-editor <EDITOR>` | `unexpected option` |
 
@@ -21,6 +21,7 @@
 - **Streaming has one spelling: `--stream`, `--no-stream`, `API_STREAM`.** `--stream` has no short option any more. `API_STREAMING` is not read: a run that set it buffers its responses until the variable is renamed.
 - **A bearer token is `--token`, with no short option.** `-t <token>` is refused without the token being repeated: `-t names a tenant. Use --token <TOKEN> for a bearer token.`
 - **`-d` is `--describe-first`** (it was `-m`): `api -spd catalog.api`.
+- **`-m` (`--param [FILE]`) is parameter mode: a failed `PUT /assert` is answered by setting what it fails on.** `api -sm seed.api` asks, at the terminal, for a value for each path a `PUT /assert` of the run fails on, writes each with a `PUT` of that path and sends the assertion again, until it holds. The form lists the failed paths, as the `ctrl+t` menu lists settings, with what the server said of the one the cursor is on (`was null · is not null`). The server's `suggestion` is filled in and `tab` goes through its `suggestions`; what is typed is JSON where it is JSON and text otherwise; enter writes every row that has a value, and esc gives up, after which the `409` stands as it does without `-m`. A path behind an operator (`…~count`), one in a selector, and one the server did not compare are listed and not asked for. **A parameters file gives values that are written without asking**: `api -sm params.json seed.api`, a JSON object of path: value (`{ "api/v1/people/com.heads.foo=123/name": "Johnny" }`), comments allowed. A value is written only to a path an assertion fails on, once; only what the file has no value for is asked for. Without a terminal nothing is asked: the file's values are written, the assertion is sent once more, and its answer stands, so `api -sf -m params.json seed.api` is a run for CI. **A secret is not shown**: a path the server masks has its values drawn as the mask or as dots, and its write is logged as `"********"`. Every write and every repeated `PUT /assert` is in the log with its status; a write that is refused does not end the run under `-f`, and the form says why. A word behind `-m` is the parameters file only when it is named `.json` (`api -sm seed.api` runs `seed.api`), and `--param=<file>` is one whatever its name. The interactive prompt does not have the mode yet.
 - **`--asserts <file>` lists a file's `PUT /assert` bodies** (it was `--assert`), named as `--imports` is. It does not assert anything, and does not list the lines of the `assert` keyword.
 - **`--install-editor <editor>`** (it was `--install-syntax`) installs what it installed before: highlighting, completions and the format command. Run it once more under the new name only to update an editor; what is installed keeps working.
 

@@ -304,6 +304,11 @@ fn answer(
         ("409 Conflict", r#"{"error":"conflict"}"#.to_string())
     } else if path.contains("/barred") {
         ("403 Forbidden", r#"{"error":"barred"}"#.to_string())
+    } else if path.contains("/param/") && path.contains("refused") && method == "PUT" {
+        // A value this path does not take.
+        ("400 Bad Request", r#"{"@type":"failed coercion","error":"Bad value.","details":"Not a name"}"#.to_string())
+    } else if path.ends_with("/assert") && method == "PUT" && body.contains("/param/") {
+        param_assert(&body, &log.lock().unwrap())
     } else if path.ends_with("/assert") && method == "PUT" {
         // Every assertion holds: `200` with `null`, as the API answers.
         ("200 OK", "null".to_string())
@@ -381,6 +386,58 @@ fn answer(
         .as_bytes(),
     );
     let _ = stream.flush();
+}
+
+/// `PUT /assert` on paths under `/param/`: a path holds once a value was
+/// written to it (a `PUT` of the path is in the log), and one named `stuck`
+/// or `refused` never does. A failure is said as the API says it: `was` (the mask for a
+/// path named `secret`), `expected`, and the suggestions of `suggest`, or
+/// `is` where there is none. A path named `unread` was not compared.
+fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
+    let asserted: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let asserted = asserted.as_object().cloned().unwrap_or_default();
+    let mut failures = serde_json::Map::new();
+    for (path, assertion) in &asserted {
+        let written = format!("PUT {} ", path.trim_start_matches('/').strip_prefix("api/v1").unwrap_or(path));
+        let takes_writes = !path.contains("stuck") && !path.contains("refused");
+        if takes_writes && log.iter().any(|line| line.starts_with(&written)) {
+            continue;
+        }
+        let mut expected = assertion.as_object().cloned().unwrap_or_default();
+        let suggest = expected.remove("suggest");
+        let mut failure = serde_json::Map::new();
+        if path.contains("unread") {
+            failure.insert("message".into(), "The path could not be read.".into());
+            failure.insert("expected".into(), expected.into());
+            failures.insert(path.clone(), failure.into());
+            continue;
+        }
+        let was = if path.contains("secret") { serde_json::json!("********") } else { serde_json::Value::Null };
+        let candidates: Vec<serde_json::Value> = match suggest {
+            Some(serde_json::Value::Array(several)) => several,
+            Some(one) => vec![one],
+            None => expected.get("is").cloned().into_iter().collect(),
+        };
+        failure.insert("was".into(), was);
+        failure.insert("expected".into(), expected.into());
+        if let Some(first) = candidates.first() {
+            failure.insert("suggestion".into(), first.clone());
+        }
+        if candidates.len() > 1 {
+            failure.insert("suggestions".into(), candidates.into());
+        }
+        failures.insert(path.clone(), failure.into());
+    }
+    if failures.is_empty() {
+        return ("200 OK", "null".to_string());
+    }
+    let answer = serde_json::json!({
+        "@type": "failed assertion",
+        "error": "One or more assertions failed.",
+        "details": format!("{} of {} assertions failed.", failures.len(), asserted.len()),
+        "failures": failures,
+    });
+    ("409 Conflict", serde_json::to_string_pretty(&answer).unwrap())
 }
 
 /// What `/gone` answers, with its 404.
@@ -10558,14 +10615,15 @@ fn a_dash_runs_the_file_on_stdin_and_the_old_spellings_that_are_kept_still_work(
 
     // What the help lists, and what it does not.
     let help = run_bare(&server, d, &["--help"]).stdout;
-    for listed in ["-b, --base-url <URL>", "-t, --tenant <NAME>", "-d, --describe-first", "--asserts <FILE>", "--install-editor <EDITOR>", "--no-stream ", "      --stream ", "      --token <TOKEN>", "-v, --version"] {
+    for listed in ["-b, --base-url <URL>", "-t, --tenant <NAME>", "-d, --describe-first", "-m, --param [<FILE>]", "--asserts <FILE>", "--install-editor <EDITOR>", "--no-stream ", "      --stream ", "      --token <TOKEN>", "-v, --version"] {
         assert!(help.contains(listed), "{listed}:\n{help}");
     }
-    for gone in ["--all", "-a,", "--base-uri", "--no-streaming", "--install-syntax", "-m,", "--assert <", "API_STREAMING"] {
+    for gone in ["--all", "-a,", "--base-uri", "--no-streaming", "--install-syntax", "--assert <", "API_STREAMING"] {
         assert!(!help.contains(gone), "{gone}:\n{help}");
     }
-    // The names that were given up are no options.
-    for old in ["-m", "--assert", "--no-streaming", "--install-syntax"] {
+    // The names that were given up are no options. (`-m`, which was
+    // `--describe-first`, is parameter mode: see `param_mode_…`.)
+    for old in ["--assert", "--no-streaming", "--install-syntax"] {
         let got = run_in(&server, d, &[old, "seed.api"]);
         assert_eq!((got.code, got.sent.len()), (Some(1), 0), "{old}");
         assert_eq!(got.stderr.trim(), format!("error: unexpected option {old}"));
@@ -13666,4 +13724,403 @@ fn the_prompt_starts_on_what_the_newer_1p_list_names() {
     let (sent, shown) = run_pasted(&mut prompt, &server, "GET /typed");
     assert_eq!(sent, ["GET /typed"], "{shown}");
     assert!(shown.contains("200 OK"), "{shown}");
+}
+
+// ---------------------------------------------------------------------------
+// `-m`, `--param [FILE]`: parameter mode
+// ---------------------------------------------------------------------------
+
+/// The values of a parameters file are written to the paths a `PUT /assert`
+/// fails on, once and without asking, and the assertion is sent again. A
+/// path that holds is not written to, whatever the file says of it.
+#[test]
+fn param_mode_writes_the_values_of_its_file_and_asserts_again() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let assert_a_b = r#"PUT /assert {"api/v1/param/a":{"is":"A"},"api/v1/param/b":{"is not":null}}"#;
+    std::fs::write(d.join("p.api"), format!("PUT /param/held 1\n{assert_a_b}\nGET /after\n")).unwrap();
+    // A path is the same however it is written, comments are allowed, and
+    // a `null` is no value.
+    std::fs::write(
+        d.join("both.json"),
+        r#"{ "/param/a": "Ann", // by its short name
+             "api/v1/param/b": {"n": 1}, "api/v1/param/held": 2, "api/v1/param/other": 3, "api/v1/param/none": null }"#,
+    )
+    .unwrap();
+    let ran = run_in(&server, d, &["-s", "-m", "both.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(
+        ran.sent,
+        [
+            "PUT /param/held 1",
+            &assert_a_b[..],
+            "PUT /param/a \"Ann\"",
+            "PUT /param/b {\"n\":1}",
+            &assert_a_b[..],
+            "GET /after",
+        ],
+        "{}",
+        ran.stdout
+    );
+    // The log has every request with its status.
+    assert!(ran.stdout.contains("PUT api/v1/param/a \"Ann\"\n└─HTTP/1.1 200 OK"), "{}", ran.stdout);
+    assert_eq!(ran.stdout.matches("└─HTTP/1.1 409 Conflict").count(), 1, "{}", ran.stdout);
+    assert_eq!(ran.stdout.matches("PUT /assert ").count(), 2, "{}", ran.stdout);
+
+    // A file that leaves a path out: its value is written, the assertion
+    // still fails, and without a terminal that 409 is the answer. Nothing is
+    // written twice.
+    let server = RecordingServer::start();
+    std::fs::write(d.join("one.json"), r#"{"api/v1/param/a":"Ann"}"#).unwrap();
+    let ran = run_in(&server, d, &["-s", "--param", "one.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.sent, ["PUT /param/held 1", assert_a_b, "PUT /param/a \"Ann\"", assert_a_b, "GET /after"]);
+    assert_eq!(ran.stdout.matches("└─HTTP/1.1 409 Conflict").count(), 2, "{}", ran.stdout);
+
+    // Under `-f` that second 409 ends the run, with its body last on stdout.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-sf", "-m", "one.json", "p.api"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(ran.sent, ["PUT /param/held 1", assert_a_b, "PUT /param/a \"Ann\"", assert_a_b]);
+    let failed: serde_json::Value =
+        serde_json::from_str(ran.stdout.rsplit_once("409 Conflict").unwrap().1.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(failed["details"], "1 of 2 assertions failed.");
+
+    // A value the path does not take is refused, said in the log, and not
+    // the end of the run, with `-f` neither: the 409 that follows is.
+    let server = RecordingServer::start();
+    let assert_refused = r#"PUT /assert {"api/v1/param/refused":{"is":"A"}}"#;
+    std::fs::write(d.join("r.api"), format!("{assert_refused}\nGET /after\n")).unwrap();
+    std::fs::write(d.join("r.json"), r#"{"api/v1/param/refused":"x"}"#).unwrap();
+    let ran = run_in(&server, d, &["-sf", "-m", "r.json", "r.api"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(ran.sent, [assert_refused, "PUT /param/refused \"x\"", assert_refused]);
+    assert!(ran.stdout.contains("└─HTTP/1.1 400 Bad Request"), "{}", ran.stdout);
+}
+
+/// Without a terminal and without a file there is nothing to answer a failed
+/// assertion with: `-m` changes nothing. And `-m` is told from what stands
+/// behind it: a parameters file is named `.json`.
+#[test]
+fn param_mode_is_given_as_an_option_with_or_without_a_file() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let assert_a = r#"PUT /assert {"api/v1/param/a":{"is":"A"}}"#;
+    std::fs::write(d.join("p.api"), format!("{assert_a}\nGET /after\n")).unwrap();
+    std::fs::write(d.join("a.json"), r#"{"api/v1/param/a":"Ann"}"#).unwrap();
+    std::fs::write(d.join("a.txt"), r#"{"api/v1/param/a":"Ann"}"#).unwrap();
+    let answered = [assert_a, "PUT /param/a \"Ann\"", assert_a, "GET /after"];
+
+    // The file to run behind `-m` is the file to run.
+    for args in [&["-sm", "p.api"][..], &["-s", "--param", "p.api"], &["-m", "-s", "p.api"]] {
+        let ran = run_in(&server, d, args);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.stderr);
+        assert_eq!(ran.sent, [assert_a, "GET /after"], "{args:?}");
+    }
+    // With `-f` the 409 ends the run as it does without `-m`.
+    let ran = run_in(&server, d, &["-sfm", "p.api"]);
+    assert_eq!((ran.code, ran.sent.len()), (Some(1), 1), "{}", ran.stderr);
+
+    // A `.json` file behind it is the parameters file, and `--param=` a file
+    // whatever its name.
+    for args in [&["-sm", "a.json", "p.api"][..], &["-s", "--param=a.txt", "p.api"], &["-s", "p.api", "-m", "a.json"]] {
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, args);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.stderr);
+        assert_eq!(ran.sent, answered, "{args:?}");
+    }
+
+    // One request, with the option in front of it and behind it.
+    let body = r#"{"api/v1/param/a":{"is":"A"}}"#;
+    for args in [&["-m", "PUT", "/assert", body][..], &["-m", "a.json", "PUT", "/assert", body], &["PUT", "/assert", body, "-m", "a.json"]] {
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, args);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.stderr);
+        let with_file = args.contains(&"a.json");
+        assert_eq!(ran.sent, if with_file { &answered[..3] } else { &answered[..1] }, "{args:?}");
+        // The answer that stands is what is printed: `null` once it holds.
+        assert_eq!(ran.stdout.trim() == "null", with_file, "{args:?}: {}", ran.stdout);
+        if with_file {
+            assert!(ran.stderr.contains("PUT api/v1/param/a \"Ann\"\nHTTP/1.1 200 OK"), "{args:?}: {}", ran.stderr);
+        }
+    }
+
+    // What is not for `-m`: a chain is, the `assert` keyword and a plain 409 are not.
+    let server = RecordingServer::start();
+    std::fs::write(d.join("c.api"), format!("{assert_a} || GET /else\nassert not GET /missing\nGET /conflict\n")).unwrap();
+    let ran = run_in(&server, d, &["-sm", "a.json", "c.api"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.sent, [assert_a, "PUT /param/a \"Ann\"", assert_a, "GET /else", "GET /missing", "GET /conflict"]);
+
+    // Nothing to run, and a file that can't be used: said, and nothing sent.
+    std::fs::write(d.join("list.json"), "[1]").unwrap();
+    std::fs::write(d.join("bad.json"), "{,}").unwrap();
+    for (args, said) in [
+        (&["-m"][..], "error: -m asks for what the `PUT /assert` of a run fails on: give a file to run or a request"),
+        (&["-m", "a.json"], "give a file to run or a request"),
+        (&["-sm", "gone.json", "p.api"], "error: File not found: gone.json"),
+        (&["-sm", "list.json", "p.api"], "error: parameters file list.json: it is not an object of path: value"),
+        (&["-sm", "bad.json", "p.api"], "error: parameters file bad.json: "),
+    ] {
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, args);
+        assert_eq!(ran.code, Some(1), "{args:?}");
+        assert!(ran.stderr.contains(said), "{args:?}: {}", ran.stderr);
+        assert!(ran.sent.is_empty(), "{args:?}: {:?}", ran.sent);
+    }
+}
+
+/// A batch under `-m` in a terminal, up to where its form is drawn.
+#[cfg(unix)]
+fn open_param_form(server: &RecordingServer, dir: &Path, args: &[&str], cols: u16, rows: u16) -> pty::Prompt {
+    let mut cmd = api(server.port, dir);
+    cmd.args(args);
+    let mut term = pty::Prompt::open_with(cmd, cols, rows);
+    term.wait_for("assertions failed", Duration::from_secs(10));
+    term.pump(Duration::from_millis(200));
+    term
+}
+
+/// The lines of the form that is on the screen: from its heading down.
+#[cfg(unix)]
+fn param_form(term: &pty::Prompt, cols: u16) -> Vec<String> {
+    let rows = pty::rows(&term.screen, cols as usize);
+    let top = rows.iter().rposition(|row| row.contains("assertions failed")).expect("a form");
+    rows[top..].iter().map(|row| row.trim_end().to_string()).filter(|row| !row.is_empty()).collect()
+}
+
+/// Wait for the run in the terminal to end, and say how.
+#[cfg(unix)]
+fn param_run_ended(term: &mut pty::Prompt) -> Option<bool> {
+    let start = Instant::now();
+    let mut ended = None;
+    while ended.is_none() && start.elapsed() < Duration::from_secs(15) {
+        term.pump(Duration::from_millis(50));
+        ended = term.exited();
+    }
+    term.pump(Duration::from_millis(100));
+    ended
+}
+
+/// At a terminal the failed paths are asked for in a form: the suggestion
+/// of each is filled in, `tab` goes through several, what is typed is JSON
+/// or text, and enter writes the values and sends the assertion again. What
+/// still fails is asked for again, with what the write was answered.
+#[cfg(unix)]
+#[test]
+fn param_mode_asks_for_what_fails_in_a_form() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/name":{"is":"Johnny"},"api/v1/param/age":{"is not":null},"#,
+        r#""api/v1/param/kind":{"is not":"x","suggest":["one","two","3"]},"api/v1/param/refused":{"is not":null},"#,
+        r#""api/v1/param/list~count":{"is":3},"api/v1/param/unread":{"is":1}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "p.api"], 100, 30);
+    let form = param_form(&term, 100);
+    assert_eq!(
+        form,
+        [
+            "6 of 6 assertions failed",
+            "  api/v1/param/name        Johnny",
+            "› api/v1/param/age",
+            "  api/v1/param/kind        one",
+            "  api/v1/param/refused",
+            "  api/v1/param/list~count  not a path a value is written to",
+            "  api/v1/param/unread      The path could not be read.",
+            "  was null · is not null",
+            "  ↑/↓ to move, tab for the next suggestion, enter to write 2 values, esc to give up",
+        ],
+        "{}",
+        term.screen
+    );
+    // Nothing was written yet.
+    assert_eq!(server.seen(), 1);
+
+    // A number is a number. Down to the suggestions: tab goes through them
+    // and round, shift+tab back. A suggestion that would be read as a number
+    // is written as the text it is.
+    term.send(b"42");
+    term.send(b"\x1b[B");
+    term.send(b"\t");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert_eq!(form[2], "  api/v1/param/age         42", "{form:#?}");
+    assert_eq!(form[3], "› api/v1/param/kind        two", "{form:#?}");
+    assert_eq!(form[7], "  was null · is not \"x\" · suggestion 2 of 3", "{form:#?}");
+    term.send(b"\t");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_form(&term, 100)[3], "› api/v1/param/kind        \"3\"");
+    term.send(b"\t");
+    term.send(b"\x1b[Z");
+    // Down passes the rows that are not asked for, and round to the first.
+    term.send(b"\x1b[B");
+    term.send(b"no\x7f\x7fbad name");
+    term.send(b"\x1b[B");
+    term.send(b"\x15");
+    term.paste("{\"given\": \"Jo\"}\n");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert_eq!(form[1], "› api/v1/param/name        {\"given\": \"Jo\"}", "{form:#?}");
+    assert_eq!(form[4], "  api/v1/param/refused     bad name", "{form:#?}");
+    assert!(form[8].contains("enter to write 4 values"), "{form:#?}");
+
+    // Enter: the values are written, in the order of the form, and the
+    // assertion is sent again.
+    term.send(b"\r");
+    term.wait_for("3 of 6 assertions failed", Duration::from_secs(10));
+    term.pump(Duration::from_millis(200));
+    assert_eq!(
+        server.take(),
+        [
+            asserted,
+            "PUT /param/name {\"given\":\"Jo\"}",
+            "PUT /param/age 42",
+            "PUT /param/kind \"3\"",
+            "PUT /param/refused \"bad name\"",
+            asserted,
+        ]
+    );
+    // What is left is asked for again, and the refused value says why.
+    let form = param_form(&term, 100);
+    assert_eq!(
+        form,
+        [
+            "3 of 6 assertions failed",
+            "› api/v1/param/refused",
+            "  api/v1/param/list~count  not a path a value is written to",
+            "  api/v1/param/unread      The path could not be read.",
+            "  refused: 400 Bad Request: failed coercion: Not a name · was null · is not null",
+            "  ↑/↓ to move, tab for the next suggestion, enter to write 0 values, esc to give up",
+        ],
+        "{}",
+        term.screen
+    );
+    // Enter with nothing filled in writes nothing and the form stays.
+    term.send(b"\r");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(server.seen(), 0);
+    // Esc gives up: the 409 stands, and the batch goes on as after any
+    // failed request. The form is gone from the screen, the log is there.
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(server.take(), ["GET /after"]);
+    let rows = pty::rows(&term.screen, 100);
+    let shown = rows.join("\n");
+    assert!(!shown.contains("esc to give up") && !shown.contains("assertions failed"), "{shown}");
+    assert!(shown.contains("PUT api/v1/param/age 42") && shown.contains("GET /after"), "{shown}");
+    assert!(term.is_cooked(), "the terminal was left raw");
+}
+
+/// A form that is answered until the assertion holds: the run goes on, and
+/// under `-f` a form that is given up ends it with the 409.
+#[cfg(unix)]
+#[test]
+fn param_mode_goes_on_when_the_assertion_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/name":{"is":"Johnny"},"api/v1/param/age":{"is not":null}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    std::fs::write(d.join("name.json"), r#"{"api/v1/param/name":"John"}"#).unwrap();
+
+    // The value of the file is written first, without a form. Then only
+    // what is still missing is asked for.
+    let server = RecordingServer::start();
+    let mut term = open_param_form(&server, d, &["-sf", "-m", "name.json", "p.api"], 100, 30);
+    // (The server tells what was written from its log: it is not taken yet.)
+    assert_eq!(server.seen(), 3);
+    let form = param_form(&term, 100);
+    assert_eq!(form[..2], ["1 of 2 assertions failed", "› api/v1/param/age"], "{form:#?}");
+    term.send(b"true\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(
+        server.take(),
+        [asserted, "PUT /param/name \"John\"", asserted, "PUT /param/age true", asserted, "GET /after"]
+    );
+    let shown = pty::plain(&term.screen);
+    assert_eq!(shown.matches("└─HTTP/1.1 409 Conflict").count(), 2, "{shown}");
+    assert!(shown.contains("└─HTTP/1.1 200 OK"), "{shown}");
+
+    // Given up under `-f`: exit 1, the body of the 409 on stdout, nothing more sent.
+    let server = RecordingServer::start();
+    let mut term = open_param_form(&server, d, &["-sfm", "p.api"], 100, 30);
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(false), "{}", term.screen);
+    assert_eq!(server.take(), [asserted]);
+    assert!(pty::plain(&term.screen).contains("\"@type\": \"failed assertion\""), "{}", term.screen);
+
+    // Ctrl+c leaves the client, with the terminal as it was.
+    let server = RecordingServer::start();
+    let mut term = open_param_form(&server, d, &["-sm", "p.api"], 100, 30);
+    term.send(b"\x03");
+    assert_eq!(param_run_ended(&mut term), Some(false), "{}", term.screen);
+    assert_eq!(server.take(), [asserted]);
+    assert!(term.is_cooked(), "the terminal was left raw");
+}
+
+/// A secret is not shown: not what the path holds, not what is expected of
+/// it, not what is typed, and not in the log of the write.
+#[cfg(unix)]
+#[test]
+fn param_mode_shows_nothing_of_a_secret() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/secret":{"is":"hunter2"}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-m", "p.api"], 100, 30);
+    let form = param_form(&term, 100);
+    assert_eq!(form[1], "› api/v1/param/secret  •••••••", "{form:#?}");
+    assert_eq!(form[2], "  was ******** · is ********", "{form:#?}");
+    term.send(b"\x15s3");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_form(&term, 100)[1], "› api/v1/param/secret  ••");
+    term.send(b"\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(server.take(), [asserted, "PUT /param/secret \"s3\"", asserted]);
+    let shown = pty::plain(&term.screen);
+    assert!(shown.contains("PUT api/v1/param/secret \"********\""), "{shown}");
+    assert!(!shown.contains("s3") && !term.screen.contains("hunter2\x1b"), "{shown}");
+}
+
+/// The form keeps to the terminal it is in: no line is wider than it, so
+/// none wraps, and on a short one the paths are moved along with the cursor.
+#[cfg(unix)]
+#[test]
+fn param_mode_fits_its_form_to_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let paths: Vec<String> = (1..=9).map(|n| format!(r#""api/v1/param/people/com.example.id=number-{n}/name":{{"is not":null}}"#)).collect();
+    std::fs::write(d.join("p.api"), format!("PUT /assert {{{}}}\n", paths.join(","))).unwrap();
+    for (cols, rows) in [(100u16, 30u16), (60, 30), (34, 30), (100, 8), (34, 6)] {
+        let server = RecordingServer::start();
+        let mut term = open_param_form(&server, d, &["-sm", "p.api"], cols, rows);
+        // To the last path and round to the first, and a long value.
+        for _ in 0..8 {
+            term.send(b"\x1b[B");
+        }
+        term.send(b"a value that is longer than the room a narrow terminal has for it");
+        term.pump(Duration::from_millis(400));
+        let form = param_form(&term, cols);
+        let size = format!("{cols}x{rows}: {form:#?}");
+        assert!(form.iter().all(|line| line.chars().count() < cols as usize), "{size}");
+        assert!(form.len() < rows as usize, "{size}");
+        assert!(form[0].starts_with("9 of 9 ass"), "{size}");
+        let chosen: Vec<&String> = form.iter().filter(|line| line.starts_with('›')).collect();
+        assert_eq!(chosen.len(), 1, "{size}");
+        assert!(chosen[0].contains("r-9/name") && chosen[0].ends_with("has for it"), "{size}");
+        assert!(form.last().unwrap().starts_with("  ↑/↓ to move"), "{size}");
+        // Every line of the screen is one of the log or one of the form:
+        // nothing of an earlier frame was left behind.
+        let all = pty::rows(&term.screen, cols as usize);
+        assert_eq!(all.iter().filter(|row| row.contains("9 of 9 ass")).count(), 1, "{size}\n{all:#?}");
+        term.send(b"\x1b");
+        assert_eq!(param_run_ended(&mut term), Some(true), "{size}");
+        let after = pty::rows(&term.screen, cols as usize).join("\n");
+        assert!(!after.contains("to move") && !after.contains("9 of 9"), "{size}\n{after}");
+    }
 }

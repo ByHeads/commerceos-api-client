@@ -1147,7 +1147,7 @@ GET /people~count > /tmp/count.json          # as the server answers, nulls incl
 - **Only these seven are settings.** What decides where a request goes and
   as whom (`-b`, `-k`, `--token`, `-c`, `--no-keychain`, `--me`) is never a
   file's to set, and neither is what is for the reader of a run (`-s`, `-p`,
-  `-d`). A name that is no setting, a value a setting does not take, an
+  `-d`, `-m`). A name that is no setting, a value a setting does not take, an
   object with nothing in it, JSON that can't be read or an export name that
   is no namespaced key stops the batch with exit 1 before anything is sent:
   `unknown setting `nulls` (one of export, include-nulls, fail-fast, ndjson,
@@ -1268,6 +1268,7 @@ cat parent.api | api -                # from stdin
 api -s parent.api                     # silent batch mode (see below)
 api -sp parent.api                    # preview the requests, confirm before sending
 api -sf parent.api                    # stop at the first failed request (see below)
+api -sm parent.api                    # ask for what a failed `PUT /assert` lacks (see below)
 api -t abc -s parent.api              # against a tenant, https://abc.app.heads.com (see below)
 api --export com.heads.seedID GET /users > users.json   # a response as seed data (see below)
 echo '{"name":"Ann"}' | api PUT /people/com.mi6.id=008  # a body from stdin
@@ -1413,6 +1414,98 @@ PUT /assert {"api/v1/people~count":{"is":3}}
   or 5xx where it otherwise exits 0. At the interactive prompt, `api -f` makes a
   pasted block or a `seed.api` run stop at the failing request and says
   `stopped at 409 (--fail-fast)`; the session stays open.
+
+### Setting what an assertion fails on (`-m`, `--param [FILE]`)
+
+Parameter mode answers a failed `PUT /assert` instead of only reporting it:
+the paths it fails on are given values, each is written with a `PUT`, and the
+assertion is sent again, until it holds.
+
+```sh
+api -sm seed.api                      # ask for the values at the terminal
+api -sm params.json seed.api          # write the file's values, ask for the rest
+api -sf --param params.json seed.api  # in CI: the file's values, then -f decides
+api -m params.json PUT /assert @asserts.json
+```
+
+- **It is for a `PUT /assert` that answers `409 failed assertion`**: on a
+  line of its own, in a chain, or as one request. The `assert` keyword and
+  any other `409` are as they are without `-m`.
+- **A parameters file is one JSON object of path: value**, written like a
+  body (comments allowed) and read like every `@file`, relative to the
+  working directory:
+
+  ```json
+  {
+    "api/v1/people/com.heads.foo=123/name": "Johnny"
+  }
+  ```
+
+  A path is the same however it is written (`api/v1/people/…`,
+  `/api/v1/people/…`, `/people/…`). A value is written only to a path an
+  assertion fails on, once, without asking. A path that holds is never
+  written to, and a `null` is no value: it would clear what is there.
+- **What the file has no value for is asked for at the terminal**, in a
+  form that is drawn on stderr and reads its keys from the terminal,
+  whatever stdin is:
+
+  ```
+  3 of 5 assertions failed
+    api/v1/people/com.heads.foo=123/name            Johnny
+  › api/v1/people/com.mi6.id=006/personalNumber
+    api/v1/root-organization/name                   System AB
+    api/v1/people~count                             not a path a value is written to
+
+    was null · is not null
+    ↑/↓ to move, tab for the next suggestion, enter to write 2 values, esc to give up
+  ```
+
+  - A row is a failed path. Under the rows stands what the server said of
+    the one the cursor is on: what it `was`, what was expected, and what
+    the last write to it was answered.
+  - **The server's `suggestion` is filled in** (for a failed `is`, that is
+    the value of `is`), and `tab` / `shift+tab` go through its `suggestions`
+    where there are several.
+  - **What is typed is JSON where it is JSON** (`42`, `true`, `{"a": 1}`,
+    `"42"`) and text otherwise (`Johnny`). `ctrl+u` empties the row.
+  - **Enter writes every row that has a value**, the filled-in suggestions
+    too, in the order of the form, and sends the assertion again. A row
+    left empty is not written. What still fails is asked for again.
+  - **Esc gives up**: the `409` stands, as without `-m` (the batch goes on,
+    or stops under `-f` with the body on stdout). `ctrl+c` ends the run.
+  - A path no value can be put at is listed and not asked for: one behind
+    an operator (`…~count`) or in a selector (`a ?? b`), and one the server
+    did not compare (its `message` is shown).
+- **A secret is not shown.** A path whose value the server masks
+  (`********`) has what it holds, what is expected of it and what is typed
+  drawn as the mask or as dots, and its write is logged as `PUT <path>
+  "********"`. The mask itself is never filled in or suggested.
+- **Every write is in the log**, as the request it is, and so is each
+  `PUT /assert` that follows:
+
+  ```
+  PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Johnny"}}
+  └─HTTP/1.1 409 Conflict 0.02s
+  PUT api/v1/people/com.heads.foo=123/name "Johnny"
+  └─HTTP/1.1 200 OK 0.01s
+  PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Johnny"}}
+  └─HTTP/1.1 200 OK 0.01s
+  ```
+
+- **A write that is refused does not end the run**, under `-f` neither: its
+  status is in the log, and the form says why on the path's row (`refused:
+  400 Bad Request: failed coercion: …`). A value that was written to a path
+  that still fails says `written, and it still fails`: the server does not
+  say beforehand that no write changes a value.
+- **Without a terminal nothing is asked.** The file's values are written,
+  the assertion is sent once more, and what it answers then is the answer.
+  `-m` without a file does nothing there.
+- **`-m` may stand in front of what is run.** A word behind it is the
+  parameters file only when it is named `.json`: `api -sm seed.api` runs
+  `seed.api`. `--param=<file>` is a file whatever its name.
+- It needs a file to run or a request: `api -m` alone is an error. The
+  interactive prompt has no parameter mode yet.
+- It is not a `set` setting: like `-p`, it is for the reader of a run.
 
 ### Exporting seed data (`--export <external-id>`)
 
@@ -1872,7 +1965,11 @@ Run it: `api -s workshop.api`.
 - **A `\` in a URI** → sent as `%5C`. It is not another way to write `/`, so the escaped quote in `~where(name="a \" b")` arrives as `%5C%22`.
 - **`-t abc.app.heads.com`, `-t https://abc.app.heads.com`** → `error: invalid value for -t: a tenant is one name …`. `-t` takes the name alone (`-t abc`); a host or a URL goes behind `-b`, or behind `-c` to choose the connection saved for it.
 - **`-t <token>`, `-t` in front of a request** → `-t` is a tenant. A bearer token is `--token` and has no short option; streaming is `--stream` and has none either.
-- **`-m`, `--assert`, `--no-streaming`, `API_STREAMING`, `--install-syntax`** → the names up to 3.4.4, now `-d`, `--asserts`, `--no-stream`, `API_STREAM` and `--install-editor`. The old options are `error: unexpected option …`; the old variable is not read, so set `API_STREAM`.
+- **`--assert`, `--no-streaming`, `API_STREAMING`, `--install-syntax`** → the names up to 3.4.4, now `--asserts`, `--no-stream`, `API_STREAM` and `--install-editor`. The old options are `error: unexpected option …`; the old variable is not read, so set `API_STREAM`.
+- **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
+- **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
+- **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
+- **Enter in the form of `-m` with suggestions filled in** → they are written. Empty a row (`ctrl+u`) to leave its path as it is.
 - **`-b` alone, expecting the default connection's key** → none is sent, and the request is answered `401`. Add `-k`, or `-c <name>` to lend that connection's credential to the other host.
 - **`"token_env": "<the token>"`** → rejected or reported as an unset variable. It takes the *name* of an environment variable, so the secret stays out of the file.
 - **`import dir cl { "path": "cl" }`** → `import alias … clashes`. An alias can't share its name with a file or directory next to the `.api` file; name the alias something else.
@@ -1917,6 +2014,7 @@ Run it: `api -s workshop.api`.
 - A file that only works with a setting should say so itself: `set { "fail-fast": true }` above its `PUT /assert` lines, `"include-nulls": true` in a file whose output is applied elsewhere. It then runs the same by hand as from a tool.
 - Add `-f` (`-sf`) so a failed request stops the batch: check the exit code, and on failure read the error body from the end of stdout (everything after the last `└─HTTP/1.1 …` line; it is usually several lines of JSON). Without it a batch exits 0 however many plain requests failed.
 - Open a file with a [describe block](#describe-block) (`title`, `description`, `docsLink`) so a tool or a person can tell what it does; read one with `api --describe file.api`, which sends nothing.
+- To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.
 - When someone asks for `.api` highlighting or completions in their editor, it is `api --install-editor <editor>`. Don't copy a grammar out of `editors/` by hand: the client holds the one that matches it.
