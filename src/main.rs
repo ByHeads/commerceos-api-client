@@ -14833,7 +14833,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
 }
 
 /// Ask the API what each value that is asked for is (`GET <path>~metadata`):
-/// its description stands in its box in the form, where the failed
+/// its description is what the form says of it, where the failed
 /// assertion had none, and its type says how what is typed is read. A text is taken as typed, and a secret is not
 /// shown. A path without metadata is asked for as it is.
 fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
@@ -15100,81 +15100,76 @@ fn markdown_as_text(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A terminal narrower than this gets the form without the sides of its
-/// boxes: there is no room for them and a value.
-const PARAM_BOX_MIN: usize = 12;
-
 /// The form as it is drawn: its lines, the line the cursor is on and the
 /// column behind what is typed there.
 ///
-/// The values of one record stand under its path, each in a box of its
-/// own: the member's name in the top edge, one line that says what the
-/// value is, and the line it is typed on.
+/// It is a list of the fields to fill in, one line each: the name of the
+/// field and its value, under the path of the record it is a field of. The
+/// field the cursor is on is marked, and under the list stands what there
+/// is to say of that field alone: what it is, what the server said of it,
+/// and the keys.
 ///
 /// ```text
 /// api/v1/people/com.heads.foo=123
-/// ┌─ name ─────────────────────────────────────────────┐
-/// │ The name of the agent                              │
-/// │ Johnny                                             │
-/// └────────────────────────────────────────────────────┘
+/// › name           Johnny
+///   gdprForgotten  true
+///
+///   The name of the agent
+///   was null · is "Johnny"
+///   ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip
 /// ```
 ///
-/// A path that takes no value is one dimmed line, with the reason. The box
-/// the cursor is in is drawn as the text is, the others dimmed. Under the
-/// boxes stands what the server said of the value the cursor is on, and
-/// the keys. No line is wider than the terminal, so none wraps: a path is
-/// cut in front, where it says least, and a value being typed keeps its
-/// end. No more lines are made than fit on the screen with the cursor's
-/// own, so none scrolls off: on a short terminal whole boxes give way, the
-/// ones furthest from the cursor first, and then the top of its own.
+/// A path that takes no value is one dimmed line, with the reason. No line
+/// is wider than the terminal, so none wraps: a path is cut in front, where
+/// it says least, and a value being typed keeps its end. No more lines are
+/// made than fit on the screen with the cursor's own, so none scrolls off:
+/// on a short terminal the fields furthest from the cursor give way.
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
     let width = width.max(2).saturating_sub(1);
-    let sides = width >= PARAM_BOX_MIN;
-    let inner = if sides { width - 4 } else { width };
-    // One line in a box: `│ text │`, the text padded to the box.
-    let framed = |text: &str, painted: String, edge: &dyn Fn(&str) -> String| {
-        if !sides {
-            return painted;
+    // A path of one segment is its own name, under no other.
+    let named = |row: &ParamRow| -> (Option<String>, String) {
+        match row.group_and_label() {
+            (path, "") => (None, path.to_string()),
+            (group, label) => (Some(group.to_string()), label.to_string()),
         }
-        format!("{}{}{}{}", edge("│ "), painted, " ".repeat(inner.saturating_sub(str_width(text))), edge(" │"))
     };
-    // What each value is drawn as: the path it stands under, its lines,
-    // the one that is typed on and the column behind the value.
-    let mut units: Vec<(Option<&str>, Vec<String>, usize, usize)> = Vec::new();
+    // `› name  value`: the names in one column, and the values in the next.
+    let longest = rows.iter().filter(|row| row.is_asked()).map(|row| str_width(&named(row).1)).max().unwrap_or(0);
+    let name_width = longest.min((width.saturating_sub(4) / 2).max(1));
+    let value_room = width.saturating_sub(4 + name_width);
+    // What each field is drawn as: the path it stands under, and its line.
+    let mut units: Vec<(Option<String>, String)> = Vec::new();
+    let mut column = 0;
     for (at, row) in rows.iter().enumerate() {
         if !row.is_asked() {
             let why = row.message.as_deref().unwrap_or(NOT_WRITTEN_TO);
             let line = fit_to_width(&format!("{}  {}", row.path, why), width);
-            units.push((None, vec![line.dimmed().to_string()], 0, 0));
+            units.push((None, line.dimmed().to_string()));
             continue;
         }
-        let edge = |text: &str| if at == chosen { text.to_string() } else { text.dimmed().to_string() };
-        // A path of one segment is its own name, under no other.
-        let (heading, name) = match row.group_and_label() {
-            (path, "") => (None, path),
-            (group, label) => (Some(group), label),
-        };
-        let title = fit_to_width(name, if sides { width - 6 } else { width });
-        let mut lines = vec![match sides {
-            true => format!("{}{}{}", edge("┌─ "), title.bold(), edge(&format!(" {}┐", "─".repeat(width - 5 - str_width(&title))))),
-            false => title.bold().to_string(),
-        }];
-        if let Some(description) = &row.description {
-            let text = fit_to_width(description, inner);
-            lines.push(framed(&text, text.dimmed().to_string(), &edge));
-        }
+        let (heading, name) = named(row);
+        let name = fit_to_width(&name, name_width);
+        let pad = " ".repeat(name_width.saturating_sub(str_width(&name)));
         let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
         // A column is left for the cursor behind what is typed.
-        let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), inner.saturating_sub(1));
-        let typed_on = lines.len();
-        let column = if sides { 2 } else { 0 } + str_width(&value);
-        lines.push(framed(&value, value.clone(), &edge));
-        if sides {
-            lines.push(edge(&format!("└{}┘", "─".repeat(width - 2))));
+        let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), value_room.saturating_sub(1));
+        let marker = if at == chosen { "›" } else { " " };
+        let plain = format!("{} {}{}  {}", marker, name, pad, value);
+        // On a terminal too narrow for a name and a value the line is cut.
+        let line = if str_width(&plain) > width {
+            fit_to_width(&plain, width)
+        } else if at == chosen {
+            format!("{} {}{}  {}", marker, name.bold(), pad, value)
+        } else {
+            plain.clone()
+        };
+        if at == chosen {
+            column = str_width(&plain).min(width);
         }
-        units.push((heading, lines, typed_on, column));
+        units.push((heading, line));
     }
 
+    // Under the list: what there is to say of the field the cursor is on.
     let room = width.saturating_sub(2);
     let row = &rows[chosen];
     let shown = |value: &Value| if row.secret && value.is_string() { MASKED_VALUES[0].to_string() } else { value.to_string() };
@@ -15202,19 +15197,26 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         filled,
         if filled == 1 { "value" } else { "values" }
     );
+    let mut under: Vec<String> = Vec::new();
+    // What the field is gives way first on a terminal with no room for it.
+    if let Some(description) = row.description.as_ref().filter(|_| height == 0 || height >= 5) {
+        under.push(format!("  {}", fit_to_width(description, room).dimmed()));
+    }
+    under.push(format!("  {}", about));
+    under.push(format!("  {}", fit_to_width(&hint, room).dimmed()));
 
-    // The values, the two lines under them, and the cursor's own row have
-    // to fit. A height of 0 is a terminal that gave none. The box that is
-    // typed in is there first; then the ones above it, nearest first, and
-    // the ones under it, for as long as each fits whole. A path is said
-    // once over the boxes that follow each other under it.
-    let fits = if height > 0 { height.saturating_sub(3).max(1) } else { usize::MAX };
+    // The list, the lines under it, and the cursor's own row have to fit.
+    // A height of 0 is a terminal that gave none. The field that is typed
+    // in is there first; then the ones above it, nearest first, and the
+    // ones under it. A path is said once over the fields that follow each
+    // other under it.
+    let fits = if height > 0 { height.saturating_sub(1 + under.len()).max(1) } else { usize::MAX };
     let cost = |first: usize, last: usize| -> usize {
-        let mut said: Option<&str> = None;
+        let mut said: Option<&String> = None;
         let mut total = 0;
-        for (heading, lines, _, _) in &units[first..=last] {
-            total += lines.len() + usize::from(heading.is_some() && *heading != said);
-            said = *heading;
+        for (heading, _) in &units[first..=last] {
+            total += 1 + usize::from(heading.is_some() && heading.as_ref() != said);
+            said = heading.as_ref();
         }
         total
     };
@@ -15226,24 +15228,25 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         last += 1;
     }
     let mut lines: Vec<String> = Vec::new();
-    let (mut line, mut column) = (0, 0);
-    let mut said: Option<&str> = None;
-    for (at, (heading, of_box, typed_on, behind)) in units.into_iter().enumerate().skip(first).take(last + 1 - first) {
-        if let Some(path) = heading.filter(|_| heading != said) {
+    let mut line = 0;
+    let mut said: Option<String> = None;
+    for (at, (heading, of_field)) in units.into_iter().enumerate().skip(first).take(last + 1 - first) {
+        if let Some(path) = heading.as_ref().filter(|_| heading != said) {
             lines.push(fit_tail_to_width(path, width));
         }
         said = heading;
         if at == chosen {
-            line = lines.len() + typed_on;
-            column = behind;
+            line = lines.len();
         }
-        lines.extend(of_box);
+        lines.push(of_field);
     }
-    // A box too high for the terminal keeps the line that is typed on.
+    // With room for one line only, it is the one that is typed on.
     let cut = lines.len().saturating_sub(fits).min(line);
     let mut lines: Vec<String> = lines.into_iter().skip(cut).take(fits).collect();
-    lines.push(format!("  {}", about));
-    lines.push(format!("  {}", fit_to_width(&hint, room).dimmed()));
+    if lines.len() < fits {
+        lines.push(String::new());
+    }
+    lines.extend(under);
     (lines, line - cut, column)
 }
 
@@ -39320,13 +39323,13 @@ PUT /flags/open true   > /tmp/f.json
         };
         let mut rows = failed_parameters(FAILED).unwrap();
         rows[0].description = Some("The name of the agent".to_string());
-        rows[1].description = Some("A text that is a good deal longer than the box it stands in is wide".to_string());
+        rows[1].description = Some("A text that is a good deal longer than the terminal it is shown in is wide".to_string());
         rows[1].note = Some(ParamNote::Refused("400 Bad Request".to_string()));
         rows[3].text = "s3cret".to_string();
         let (lines, line, column) = param_form_lines(&rows, 1, 51, 40);
         assert_eq!(lines, FORM_AT_51, "{lines:#?}");
-        // The cursor stands behind what is typed in the chosen box.
-        assert_eq!((line, column), (8, 3));
+        // The cursor stands behind what is typed on the chosen line.
+        assert_eq!((line, column), (3, str_width("› name    A")));
         // Nothing of a secret is in what is drawn.
         let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
         assert_eq!(lines[lines.len() - 2], "  was ******** · is ********");
@@ -39344,22 +39347,21 @@ PUT /flags/open true   > /tmp/f.json
                     assert!(height == 0 || lines.len() < height.max(4), "{size}");
                     assert!(column < width, "{size}");
                     assert!(lines.len() >= 3 && lines.last().unwrap().starts_with("  ↑"), "{size}");
-                    // The line the cursor is on holds what is typed there.
+                    // One line is marked, and it is the one the cursor is on.
+                    assert_eq!(lines.iter().position(|l| l.starts_with('›')), Some(line), "{size}");
+                    // It holds what is typed there, where there is room for a value.
                     let typed = if chosen == 3 { "•" } else { &rows[chosen].text[rows[chosen].text.len() - 1..] };
-                    assert!(lines[line].trim_end_matches([' ', '│']).ends_with(typed), "{size}");
-                    // A box that is drawn is whole, but for the top of the cursor's own.
-                    let (tops, bottoms) = (lines.iter().filter(|l| l.starts_with('┌')).count(), lines.iter().filter(|l| l.starts_with('└')).count());
-                    assert!(tops == bottoms || tops + 1 == bottoms, "{size}");
+                    assert!(width < 24 || lines[line].ends_with(typed), "{size}");
                 }
             }
         }
         // A value being typed keeps its end, and a path its end too.
         let (lines, _, _) = param_form_lines(&rows, 0, 21, 40);
-        assert_eq!(lines[..4], ["…1/people/com.x.id=1", "┌─ name ───────────┐", "│ The name of the… │", "│ …arrow terminal  │"], "{lines:#?}");
-        // On a short terminal the box that is typed in is there, under its
-        // path, and the second of two under one path has the path too.
-        let (lines, line, _) = param_form_lines(&rows, 6, 51, 8);
-        assert_eq!((lines[0].as_str(), lines[1].starts_with("┌─ kind ─"), lines.len(), line), ("api/v1/people/com.x.id=2", true, 6, 2), "{lines:#?}");
+        assert_eq!(lines[..2], ["…1/people/com.x.id=1", "› name    …terminal"], "{lines:#?}");
+        // On a short terminal the field that is typed in is there, under
+        // its path, and the second of two under one path has the path too.
+        let (lines, line, _) = param_form_lines(&rows, 6, 51, 5);
+        assert_eq!((lines[..2].to_vec(), lines.len(), line), (vec!["api/v1/people/com.x.id=2".to_string(), "› kind    y".to_string()], 4, 1), "{lines:#?}");
     }
 
     #[test]
@@ -39384,30 +39386,20 @@ PUT /flags/open true   > /tmp/f.json
             ]
         );
     }
-    const FORM_AT_51: [&str; 25] = [
+    const FORM_AT_51: [&str; 15] = [
         "api/v1/people/com.x.id=1",
-        "┌─ name ─────────────────────────────────────────┐",
-        "│ The name of the agent                          │",
-        "│ Johnny                                         │",
-        "└────────────────────────────────────────────────┘",
+        "  name    Johnny",
         "api/v1/org",
-        "┌─ name ─────────────────────────────────────────┐",
-        "│ A text that is a good deal longer than the bo… │",
-        "│ A                                              │",
-        "└────────────────────────────────────────────────┘",
+        "› name    A",
         "api/v1/people~count  not a path a value is writte…",
         "api/v1/clients/x",
-        "┌─ secret ───────────────────────────────────────┐",
-        "│ ••••••                                         │",
-        "└────────────────────────────────────────────────┘",
+        "  secret  ••••••",
         "api/v1/nowhere/x  The path could not be read.",
         "api/v1/people/com.x.id=2",
-        "┌─ name ─────────────────────────────────────────┐",
-        "│ Ann                                            │",
-        "└────────────────────────────────────────────────┘",
-        "┌─ kind ─────────────────────────────────────────┐",
-        "│ y                                              │",
-        "└────────────────────────────────────────────────┘",
+        "  name    Ann",
+        "  kind    y",
+        "",
+        "  A text that is a good deal longer than the term…",
         "  refused: 400 Bad Request · was \"System\" · is no…",
         "  ↑/↓ to move, tab for suggestions, enter to writ…",
     ];

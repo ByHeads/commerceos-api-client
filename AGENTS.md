@@ -1453,55 +1453,47 @@ api -m params.json PUT /assert @asserts.json
 
   ```
   api/v1/people/com.heads.foo=123
-  ┌─ name ───────────────────────────────────────────────────────────────┐
-  │ The name of the agent                                                │
-  │ Johnny                                                               │
-  └──────────────────────────────────────────────────────────────────────┘
-  ┌─ gdprForgotten ──────────────────────────────────────────────────────┐
-  │ Whether the person has requested to be forgotten under the GDPR rig… │
-  │ true                                                                 │
-  └──────────────────────────────────────────────────────────────────────┘
+  › name            Johnny
+    gdprForgotten   true
   api/v1/people/com.mi6.id=006
-  ┌─ personalNumber ─────────────────────────────────────────────────────┐
-  │ The personal identification number of the person                     │
-  │                                                                      │
-  └──────────────────────────────────────────────────────────────────────┘
+    personalNumber
   api/v1/people~count  not a path a value is written to
-    was null · is not null
+
+    The name of the agent
+    was null · is "Johnny"
     ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip
   ```
 
-  - **Each value is a box, under the path of its record.** The path is
-    said once, over the boxes of its members. A box has the member's name
-    in its top edge, one line that says what the value is, and the line
-    the value is typed on. The box the cursor is in is drawn as the text
-    is, the others dimmed.
-  - **What a value is comes from the failed assertion, or else from the
+  - **It is a list of fields, one line each**: the name of the field and
+    its value, under the path of the record it is a field of. The path is
+    said once, over its fields. `›` marks the field the cursor is on, and
+    what is typed goes there.
+  - **Under the list stands what there is to say of that one field**: what
+    it is, then what the server said of it (what it `was`, what was
+    expected, and what the last write to it was answered), then the keys.
+  - **What a field is comes from the failed assertion, or else from the
     API.** A `description` in a failure's entry of the `409` is what is
     shown (for an object, an object of descriptions by member). Where the
     assertion says nothing, it is the description `GET <path>~metadata`
-    answers. A value neither says anything of has a box without one.
+    answers. A field neither says anything of has no such line.
   - **A description is shown as plain text, on one line.** The API writes
     its descriptions in Markdown: a link is its text (`[GDPR](https://…)`
     is `GDPR`), and the marks of emphasis and of code are left out. What
     does not fit on the line is cut.
   - **A path that is to hold an object asks for its members.** For `"is":
     { "name": "Johnny", "gdprForgotten": true }` each member that is not as
-    expected is a box of its own, and they are written as one `PUT` of the
+    expected is a field of its own, and they are written as one `PUT` of the
     object to the path. A member that is as expected already is not asked
     for.
-  - Under the boxes stands what the server said of the value the cursor is
-    on: what it `was`, what was expected, and what the last write to it was
-    answered.
   - **The server's `suggestion` is filled in** (for a failed `is`, that is
     the value of `is`), and `tab` / `shift+tab` go through its `suggestions`
     where there are several.
   - **A text is taken as it is typed.** Where the value's type is a string,
     `42` is the text `"42"`. Any other value is JSON where what is typed is
     JSON (`42`, `true`, `{"a": 1}`) and text otherwise. `ctrl+u` empties
-    the box.
+    the field.
   - **Enter writes every value that is filled in**, the suggestions too, in
-    the order of the form, and sends the assertion again. A box left empty
+    the order of the form, and sends the assertion again. A field left empty
     is not written. What is still not as asserted is asked for again.
   - **Esc skips it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). `ctrl+c` ends the run.
@@ -1529,7 +1521,7 @@ api -m params.json PUT /assert @asserts.json
   ```
 
 - **A write that is refused does not end the run**, under `-f` neither: its
-  status is in the log, and the form says why under the boxes (`refused:
+  status is in the log, and the form says why under the list (`refused:
   400 Bad Request: failed coercion: …`). A value that was written and is
   asked for again says `written, and it is still not as asserted`: the
   server does not say beforehand that no write changes a value.
@@ -2005,7 +1997,7 @@ Run it: `api -s workshop.api`.
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
-- **Enter in the form of `-m` with suggestions filled in** → they are written. Empty a box (`ctrl+u`) to leave its value as it is.
+- **Enter in the form of `-m` with suggestions filled in** → they are written. Empty a field (`ctrl+u`) to leave its value as it is.
 - **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name. A value whose type is a string is the text that is typed.
 - **`-b` alone, expecting the default connection's key** → none is sent, and the request is answered `401`. Add `-k`, or `-c <name>` to lend that connection's credential to the other host.
 - **`"token_env": "<the token>"`** → rejected or reported as an unset variable. It takes the *name* of an environment variable, so the secret stays out of the file.
