@@ -14902,9 +14902,29 @@ fn param_writes(values: Vec<(&ParamRow, Value)>) -> Vec<ParamWrite> {
 ///
 /// A value of the parameters file is written without asking, once. What is
 /// left after that is asked for at the terminal, where there is one.
-fn answer_failed_assertion(config: &mut Config, method: &str, uri: &str, body: &str, answer: &str) -> Option<RequestOutcome> {
-    let mut rows = failed_parameters(answer)?;
-    let mut mode = config.param.take()?;
+///
+/// `said` is the status line of the `409`, which was held back. While the
+/// values are asked for, `Requires input:` stands in its place; it is
+/// printed when the form is gone, or at once where nothing is asked. A
+/// failed assertion is no error under `-m`: its status is not drawn as one.
+fn answer_failed_assertion(
+    config: &mut Config,
+    method: &str,
+    uri: &str,
+    body: &str,
+    answer: &str,
+    said: (reqwest::StatusCode, Duration),
+) -> Option<RequestOutcome> {
+    let say_held_status = |config: &Config| {
+        if !config.silent {
+            say_status(config, said.0, said.1, true);
+        }
+    };
+    let (Some(mut rows), Some(mut mode)) = (failed_parameters(answer), config.param.clone()) else {
+        say_held_status(config);
+        return None;
+    };
+    config.param = None;
     // A `PUT /assert` that failed for the first time starts afresh.
     if mode.round == 0 {
         mode.notes.clear();
@@ -14928,11 +14948,17 @@ fn answer_failed_assertion(config: &mut Config, method: &str, uri: &str, body: &
         }
     }
     let mut writes = param_writes(given.into_iter().map(|(at, value)| (&rows[at], value)).collect());
-    if writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer() {
+    let asks = writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer();
+    if !asks {
+        say_held_status(config);
+    } else {
         config.param = Some(mode);
         describe_parameters(config, &mut rows);
-        mode = config.param.take()?;
-        match ask_parameters(&mut rows) {
+        mode = config.param.take().unwrap_or_default();
+        let ended = ask_parameters(&mut rows, config.bulk_silent);
+        // The form stood where the status line goes.
+        say_held_status(config);
+        match ended {
             Ok(FormEnd::Write) => {
                 let typed = rows.iter().filter(|row| row.is_asked()).filter_map(|row| row.value().map(|value| (row, value)));
                 writes = param_writes(typed.collect());
@@ -15100,31 +15126,51 @@ fn markdown_as_text(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What the keys of the form do.
+const PARAM_KEYS: &str = "↑/↓ to move, tab for suggestions, enter to confirm, esc to skip";
+
+/// An expectation of an assertion, said of the value that is asked for.
+fn expectation_in_words(key: &str, value: &str) -> String {
+    match key {
+        "is" => format!("needs to be {}", value),
+        "is not" => format!("must not be {}", value),
+        "same as" => format!("needs to be the same as {}", value),
+        "not same as" => format!("must not be the same as {}", value),
+        other => format!("{} {}", other, value),
+    }
+}
+
 /// The form as it is drawn: its lines, the line the cursor is on and the
 /// column behind what is typed there.
 ///
-/// It is a list of the fields to fill in, one line each: the name of the
-/// field and its value, under the path of the record it is a field of. The
-/// field the cursor is on is marked, and under the list stands what there
-/// is to say of that field alone: what it is, what the server said of it,
-/// and the keys.
+/// It stands where the status line of the failed assertion would, as a
+/// tree under the request: the path of each record, and under it a line per
+/// field with its name and its value. Under the tree stands what there is
+/// to say of the field the cursor is on, which changes as the cursor moves:
+/// what the field is, then what it was and what it needs to be. The keys
+/// are the last line.
 ///
 /// ```text
-/// api/v1/people/com.heads.foo=123
-/// › name           Johnny
-///   gdprForgotten  true
+/// └─Requires input:
+/// └──api/v1/people/com.heads.foo=123
+///    └──name            Jahnny
+///    └──personalNumber
 ///
-///   The name of the agent
-///   was null · is "Johnny"
-///   ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip
+/// The name of the agent
+/// was "Johnny", needs to be "Jahnny"
+///
+/// ↑/↓ to move, tab for suggestions, enter to confirm, esc to skip
 /// ```
 ///
-/// A path that takes no value is one dimmed line, with the reason. No line
-/// is wider than the terminal, so none wraps: a path is cut in front, where
-/// it says least, and a value being typed keeps its end. No more lines are
-/// made than fit on the screen with the cursor's own, so none scrolls off:
-/// on a short terminal the fields furthest from the cursor give way.
-fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
+/// `in_log` is whether the run's log is a tree the form hangs in (silent
+/// batch mode). A path that takes no value is one dimmed line, with the
+/// reason. No line is wider than the terminal, so none wraps: a path is cut
+/// in front, where it says least, and a value being typed keeps its end. No
+/// more lines are made than fit on the screen with the cursor's own, so
+/// none scrolls off: on a short terminal the blank lines go first, then
+/// what is said of the field, then the fields furthest from the cursor.
+fn param_form_lines(rows: &[ParamRow], chosen: usize, in_log: bool, width: usize, height: usize) -> (Vec<String>, usize, usize) {
+    const BRANCH: &str = "└──";
     let width = width.max(2).saturating_sub(1);
     // A path of one segment is its own name, under no other.
     let named = |row: &ParamRow| -> (Option<String>, String) {
@@ -15133,17 +15179,17 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
             (group, label) => (Some(group.to_string()), label.to_string()),
         }
     };
-    // `› name  value`: the names in one column, and the values in the next.
+    // `   └──name  value`: the names in one column, and the values in the next.
     let longest = rows.iter().filter(|row| row.is_asked()).map(|row| str_width(&named(row).1)).max().unwrap_or(0);
-    let name_width = longest.min((width.saturating_sub(4) / 2).max(1));
-    let value_room = width.saturating_sub(4 + name_width);
+    let name_width = longest.min((width.saturating_sub(8) / 2).max(1));
+    let value_room = width.saturating_sub(8 + name_width);
     // What each field is drawn as: the path it stands under, and its line.
     let mut units: Vec<(Option<String>, String)> = Vec::new();
     let mut column = 0;
     for (at, row) in rows.iter().enumerate() {
         if !row.is_asked() {
             let why = row.message.as_deref().unwrap_or(NOT_WRITTEN_TO);
-            let line = fit_to_width(&format!("{}  {}", row.path, why), width);
+            let line = fit_to_width(&format!("{}{}  {}", BRANCH, row.path, why), width);
             units.push((None, line.dimmed().to_string()));
             continue;
         }
@@ -15153,15 +15199,14 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
         // A column is left for the cursor behind what is typed.
         let value = fit_tail_to_width(&collapse_newlines_for_log(&typed), value_room.saturating_sub(1));
-        let marker = if at == chosen { "›" } else { " " };
-        let plain = format!("{} {}{}  {}", marker, name, pad, value);
+        let plain = format!("   {}{}{}  {}", BRANCH, name, pad, value);
         // On a terminal too narrow for a name and a value the line is cut.
         let line = if str_width(&plain) > width {
             fit_to_width(&plain, width)
         } else if at == chosen {
-            format!("{} {}{}  {}", marker, name.bold(), pad, value)
+            format!("   {}{}{}  {}", BRANCH.dimmed(), name.bold(), pad, value)
         } else {
-            plain.clone()
+            format!("   {}{}{}  {}", BRANCH.dimmed(), name, pad, value)
         };
         if at == chosen {
             column = str_width(&plain).min(width);
@@ -15169,48 +15214,35 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         units.push((heading, line));
     }
 
-    // Under the list: what there is to say of the field the cursor is on.
-    let room = width.saturating_sub(2);
+    // Under the tree: what there is to say of the field the cursor is on.
     let row = &rows[chosen];
     let shown = |value: &Value| if row.secret && value.is_string() { MASKED_VALUES[0].to_string() } else { value.to_string() };
-    let mut about: Vec<String> = Vec::new();
+    let mut info: Vec<String> = Vec::new();
+    if let Some(description) = &row.description {
+        info.push(fit_to_width(description, width).dimmed().to_string());
+    }
     match &row.note {
-        Some(ParamNote::Refused(why)) => about.push(format!("refused: {}", why)),
-        Some(ParamNote::Written) => about.push("written, and it is still not as asserted".to_string()),
+        Some(ParamNote::Refused(why)) => info.push(fit_to_width(&format!("refused: {}", collapse_newlines_for_log(why)), width).red().to_string()),
+        Some(ParamNote::Written) => info.push(fit_to_width("written, and it is still not as asserted", width).dimmed().to_string()),
         None => {}
     }
-    if let Some(was) = &row.was {
-        about.push(format!("was {}", shown(was)));
-    }
-    about.extend(row.expected.iter().map(|(key, value)| format!("{} {}", key, shown(value))));
+    let mut needs: Vec<String> = row.was.iter().map(|was| format!("was {}", shown(was))).collect();
+    needs.extend(row.expected.iter().map(|(key, value)| expectation_in_words(key, &shown(value))));
+    let mut needs = collapse_newlines_for_log(&needs.join(", "));
     if let (Some(at), true) = (row.picked, row.suggestions.len() > 1) {
-        about.push(format!("suggestion {} of {}", at + 1, row.suggestions.len()));
+        needs.push_str(&format!(" (suggestion {} of {})", at + 1, row.suggestions.len()));
     }
-    let about = fit_to_width(&collapse_newlines_for_log(&about.join(" · ")), room);
-    let about = match row.note {
-        Some(ParamNote::Refused(_)) => about.red().to_string(),
-        _ => about.dimmed().to_string(),
+    if !needs.is_empty() {
+        info.push(fit_to_width(needs.trim_start(), width).dimmed().to_string());
+    }
+    let keys = fit_to_width(PARAM_KEYS, width).dimmed().to_string();
+    let title = fit_to_width(if in_log { "└─Requires input:" } else { "Requires input:" }, width);
+    let title = match title.strip_prefix("└─") {
+        Some(rest) => format!("{}{}", "└─".dimmed(), rest),
+        None => title,
     };
-    let filled = rows.iter().filter(|row| row.is_asked() && row.value().is_some()).count();
-    let hint = format!(
-        "↑/↓ to move, tab for suggestions, enter to write {} {}, esc to skip",
-        filled,
-        if filled == 1 { "value" } else { "values" }
-    );
-    let mut under: Vec<String> = Vec::new();
-    // What the field is gives way first on a terminal with no room for it.
-    if let Some(description) = row.description.as_ref().filter(|_| height == 0 || height >= 5) {
-        under.push(format!("  {}", fit_to_width(description, room).dimmed()));
-    }
-    under.push(format!("  {}", about));
-    under.push(format!("  {}", fit_to_width(&hint, room).dimmed()));
 
-    // The list, the lines under it, and the cursor's own row have to fit.
-    // A height of 0 is a terminal that gave none. The field that is typed
-    // in is there first; then the ones above it, nearest first, and the
-    // ones under it. A path is said once over the fields that follow each
-    // other under it.
-    let fits = if height > 0 { height.saturating_sub(1 + under.len()).max(1) } else { usize::MAX };
+    // A path is said once over the fields that follow each other under it.
     let cost = |first: usize, last: usize| -> usize {
         let mut said: Option<&String> = None;
         let mut total = 0;
@@ -15220,6 +15252,22 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         }
         total
     };
+    // All of it has to fit with the cursor's own row. A height of 0 is a
+    // terminal that gave none. What gives way, in this order: the blank
+    // lines, what is said of the field, the title, and then the fields
+    // furthest from the cursor.
+    let avail = if height > 0 { height.saturating_sub(1).max(2) } else { usize::MAX };
+    let total = |title: bool, tree: usize, info: usize, blanks: bool| {
+        usize::from(title) + tree + info + if blanks { 1 + usize::from(info > 0) } else { 0 } + 1
+    };
+    let blanks = avail == usize::MAX || total(true, cost(0, units.len() - 1), info.len(), true) <= avail;
+    // The field that is typed in keeps the path it stands under.
+    let own = cost(chosen, chosen);
+    while !info.is_empty() && total(true, own, info.len(), blanks) > avail {
+        info.remove(0);
+    }
+    let titled = total(true, own, info.len(), blanks) <= avail;
+    let fits = if avail == usize::MAX { usize::MAX } else { avail.saturating_sub(total(titled, 0, info.len(), blanks)).max(1) };
     let (mut first, mut last) = (chosen, chosen);
     while first > 0 && cost(first - 1, last) <= fits {
         first -= 1;
@@ -15227,33 +15275,46 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     while last + 1 < units.len() && cost(first, last + 1) <= fits {
         last += 1;
     }
-    let mut lines: Vec<String> = Vec::new();
+    let mut tree: Vec<String> = Vec::new();
     let mut line = 0;
     let mut said: Option<String> = None;
     for (at, (heading, of_field)) in units.into_iter().enumerate().skip(first).take(last + 1 - first) {
         if let Some(path) = heading.as_ref().filter(|_| heading != said) {
-            lines.push(fit_tail_to_width(path, width));
+            tree.push(format!("{}{}", BRANCH.dimmed(), fit_tail_to_width(path, width.saturating_sub(3))));
         }
         said = heading;
         if at == chosen {
-            line = lines.len();
+            line = tree.len();
         }
-        lines.push(of_field);
+        tree.push(of_field);
     }
     // With room for one line only, it is the one that is typed on.
-    let cut = lines.len().saturating_sub(fits).min(line);
-    let mut lines: Vec<String> = lines.into_iter().skip(cut).take(fits).collect();
-    if lines.len() < fits {
+    let cut = tree.len().saturating_sub(fits).min(line);
+    let mut lines: Vec<String> = Vec::new();
+    if titled {
+        lines.push(title);
+    }
+    let line = lines.len() + line - cut;
+    lines.extend(tree.into_iter().skip(cut).take(fits));
+    if blanks && !info.is_empty() {
         lines.push(String::new());
     }
-    lines.extend(under);
-    (lines, line - cut, column)
+    lines.extend(info);
+    if blanks {
+        lines.push(String::new());
+    }
+    lines.push(keys);
+    (lines, line, column)
 }
 
 /// Ask for the values, in a form on the terminal: drawn on stderr, with the
 /// keys read from the terminal whatever stdin is. It is taken away again
 /// when it ends, and the run's log goes on where it was.
-fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
+///
+/// Enter confirms the field the cursor is on, as it is filled in or left
+/// empty, and goes on to the next. On the last field it ends the form, and
+/// every field that has a value is written.
+fn ask_parameters(rows: &mut [ParamRow], in_log: bool) -> io::Result<FormEnd> {
     let asked: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked()).collect();
     // The cursor starts on the first field, filled in or not: a value that
     // was suggested is there to be confirmed, not to be passed over.
@@ -15268,7 +15329,7 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
     let mut above = 0u16;
     let end = loop {
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        let (lines, line, column) = param_form_lines(rows, chosen, width as usize, height as usize);
+        let (lines, line, column) = param_form_lines(rows, chosen, in_log, width as usize, height as usize);
         if above > 0 {
             queue!(screen, cursor::MoveUp(above))?;
         }
@@ -15296,7 +15357,9 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
                     KeyCode::Char('c') if ctrl => break Ok(FormEnd::Quit),
                     KeyCode::Esc => break Ok(FormEnd::GaveUp),
                     KeyCode::Enter => {
-                        if rows.iter().any(|row| row.is_asked() && row.value().is_some()) {
+                        if place + 1 < asked.len() {
+                            chosen = asked[place + 1];
+                        } else if rows.iter().any(|row| row.is_asked() && row.value().is_some()) {
                             break Ok(FormEnd::Write);
                         }
                     }
@@ -15338,6 +15401,21 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
         terminal::disable_raw_mode()?;
     }
     end
+}
+
+/// The status line of a response, where the run's log is: `└─HTTP/1.1 200 OK
+/// 0.02s` on stdout in silent batch mode, and `HTTP/1.1 200 OK 0.02s` on
+/// stderr otherwise, where the body follows straight under it. `expected`
+/// is a "no" that was asked for, which is not drawn as an error.
+fn say_status(config: &Config, status: reqwest::StatusCode, elapsed: Duration, expected: bool) {
+    // Coloured as the stream it is written to.
+    let _colour = (!config.bulk_silent).then(ForStderr::new);
+    let status_str = format_status(status, expected);
+    if config.bulk_silent {
+        outln!("{}HTTP/1.1 {} {}", "└─".dimmed(), status_str, format_latency(elapsed).dimmed());
+    } else {
+        errln!("HTTP/1.1 {} {}", status_str, format_latency(elapsed).dimmed());
+    }
 }
 
 /// Send one request and report what it means for a `&&` chain. Errors are
@@ -15455,37 +15533,20 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
         && !outfile_append
         && (outfile.is_some() || config.bulk_silent || config.raw || config.ndjson || !is_tty);
 
+    // Under `-m` a failed assertion is a question that was answered: what
+    // it lacks is asked for next, where its status line would stand, and the
+    // line is printed when that is done. See `answer_failed_assertion`.
+    let lacks = config.param.is_some()
+        && status.as_u16() == 409
+        && !config.quiet
+        && !config.check_only
+        && method.eq_ignore_ascii_case("PUT")
+        && is_assert_uri(&config.api_path, actual_uri);
+
     // Print status. A quiet poll only speaks up when the status is an
     // error, so the abort that follows has a reason next to it.
-    if !config.silent && (!config.quiet || status_is_error(status.as_u16())) {
-        ticker.interrupt(|| {
-            // Coloured as the stream it is written to.
-            let _colour = (!config.bulk_silent).then(ForStderr::new);
-            // Under `-m` a failed assertion is a question that was answered:
-            // what it lacks is asked for next. It is no error of the run.
-            let lacks = config.param.is_some()
-                && status.as_u16() == 409
-                && method.eq_ignore_ascii_case("PUT")
-                && is_assert_uri(&config.api_path, actual_uri);
-            let status_str = format_status(status, config.expect_falsy || lacks);
-            if config.bulk_silent {
-                // Bulk silent mode: print compact status to stdout with box-draw prefix
-                outln!(
-                    "{}HTTP/1.1 {} {}",
-                    "└─".dimmed(),
-                    status_str,
-                    format_latency(elapsed).dimmed()
-                );
-            } else {
-                errln!(
-                    "HTTP/1.1 {} {}",
-                    status_str,
-                    format_latency(elapsed).dimmed()
-                );
-                // The body follows straight under the status line; the
-                // "> outfile" line, when there is one, takes its place.
-            }
-        });
+    if !config.silent && !lacks && (!config.quiet || status_is_error(status.as_u16())) {
+        ticker.interrupt(|| say_status(config, status, elapsed, config.expect_falsy));
     }
 
     if stream_body {
@@ -15565,12 +15626,8 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
 
     // `-m`: a failed `PUT /assert` is answered by setting what it fails on,
     // and is then asked again. Its 409 stands when nothing was set.
-    if config.param.is_some()
-        && status.as_u16() == 409
-        && method.eq_ignore_ascii_case("PUT")
-        && is_assert_uri(&config.api_path, actual_uri)
-    {
-        if let Some(outcome) = answer_failed_assertion(config, method, uri, body, &body_text) {
+    if lacks {
+        if let Some(outcome) = answer_failed_assertion(config, method, uri, body, &body_text, (status, elapsed)) {
             return outcome;
         }
     }
@@ -39320,7 +39377,7 @@ PUT /flags/open true   > /tmp/f.json
     fn the_parameter_form_keeps_to_the_terminal() {
         // The lines without their colours, whatever the run colours.
         let param_form_lines = |rows: &[ParamRow], chosen: usize, width: usize, height: usize| {
-            let (lines, line, column) = param_form_lines(rows, chosen, width, height);
+            let (lines, line, column) = param_form_lines(rows, chosen, true, width, height);
             (lines.iter().map(|line| visible_text(line)).collect::<Vec<_>>(), line, column)
         };
         let mut rows = failed_parameters(FAILED).unwrap();
@@ -39331,39 +39388,49 @@ PUT /flags/open true   > /tmp/f.json
         let (lines, line, column) = param_form_lines(&rows, 1, 51, 40);
         assert_eq!(lines, FORM_AT_51, "{lines:#?}");
         // The cursor stands behind what is typed on the chosen line.
-        assert_eq!((line, column), (3, str_width("› name    A")));
+        assert_eq!((line, column), (4, str_width("   └──name    A")));
+        // Outside a log that is a tree, the title hangs under nothing.
+        let (plain, _, _) = super::param_form_lines(&rows, 0, false, 51, 40);
+        assert_eq!(plain[0], "Requires input:");
         // Nothing of a secret is in what is drawn.
         let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
-        assert_eq!(lines[lines.len() - 2], "  was ******** · is ********");
+        assert_eq!(lines[lines.len() - 3], "was ********, needs to be ********");
         assert!(!lines.join("\n").contains("hunter2") && !lines.join("\n").contains("s3cret"));
+        // What a field needs to be, in words.
+        let (lines, _, _) = param_form_lines(&rows, 0, 100, 40);
+        assert_eq!(lines[lines.len() - 4..lines.len() - 2], ["The name of the agent", "was null, needs to be \"Johnny\""]);
+        assert_eq!(expectation_in_words("is not", "null"), "must not be null");
+        assert_eq!(expectation_in_words("same as", "\"a/b\""), "needs to be the same as \"a/b\"");
+        assert_eq!(expectation_in_words("not same as", "\"a/b\""), "must not be the same as \"a/b\"");
 
         // At any size no line is as wide as the terminal, the form is lower
         // than it, and the line that is typed on and the keys are there.
         rows[0].text = "a value that is a good deal longer than a narrow terminal".to_string();
         for width in [200, 80, 40, 24, 13, 12, 10, 6] {
-            for height in [0, 50, 9, 8, 6, 5, 4, 2] {
+            for height in [0, 50, 12, 9, 8, 6, 5, 4, 2] {
                 for chosen in [0, 1, 3, 6] {
                     let (lines, line, column) = param_form_lines(&rows, chosen, width, height);
                     let size = format!("{width}x{height} at {chosen}: {lines:#?}");
                     assert!(lines.iter().all(|l| str_width(l) < width), "{size}");
                     assert!(height == 0 || lines.len() < height.max(4), "{size}");
                     assert!(column < width, "{size}");
-                    assert!(lines.len() >= 3 && lines.last().unwrap().starts_with("  ↑"), "{size}");
-                    // One line is marked, and it is the one the cursor is on.
-                    assert_eq!(lines.iter().position(|l| l.starts_with('›')), Some(line), "{size}");
-                    // It holds what is typed there, where there is room for a value.
+                    assert!(lines.len() >= 2 && lines.last().unwrap().starts_with("↑"), "{size}");
+                    // The line the cursor is on is a field's, and holds what
+                    // is typed there, where there is room for a value.
+                    assert!(lines[line].starts_with("   └"), "{size}");
                     let typed = if chosen == 3 { "•" } else { &rows[chosen].text[rows[chosen].text.len() - 1..] };
                     assert!(width < 24 || lines[line].ends_with(typed), "{size}");
                 }
             }
         }
         // A value being typed keeps its end, and a path its end too.
-        let (lines, _, _) = param_form_lines(&rows, 0, 21, 40);
-        assert_eq!(lines[..2], ["…1/people/com.x.id=1", "› name    …terminal"], "{lines:#?}");
+        let (lines, _, _) = param_form_lines(&rows, 0, 24, 40);
+        assert_eq!(lines[1..3], ["└──…1/people/com.x.id=1", "   └──name    …erminal"], "{lines:#?}");
         // On a short terminal the field that is typed in is there, under
         // its path, and the second of two under one path has the path too.
-        let (lines, line, _) = param_form_lines(&rows, 6, 51, 5);
-        assert_eq!((lines[..2].to_vec(), lines.len(), line), (vec!["api/v1/people/com.x.id=2".to_string(), "› kind    y".to_string()], 4, 1), "{lines:#?}");
+        let (lines, line, _) = param_form_lines(&rows, 6, 51, 6);
+        assert_eq!(lines, SHORT_FORM, "{lines:#?}");
+        assert_eq!(line, 2);
     }
 
     #[test]
@@ -39388,21 +39455,31 @@ PUT /flags/open true   > /tmp/f.json
             ]
         );
     }
-    const FORM_AT_51: [&str; 15] = [
-        "api/v1/people/com.x.id=1",
-        "  name    Johnny",
-        "api/v1/org",
-        "› name    A",
-        "api/v1/people~count  not a path a value is writte…",
-        "api/v1/clients/x",
-        "  secret  ••••••",
-        "api/v1/nowhere/x  The path could not be read.",
-        "api/v1/people/com.x.id=2",
-        "  name    Ann",
-        "  kind    y",
+    const FORM_AT_51: [&str; 18] = [
+        "└─Requires input:",
+        "└──api/v1/people/com.x.id=1",
+        "   └──name    Johnny",
+        "└──api/v1/org",
+        "   └──name    A",
+        "└──api/v1/people~count  not a path a value is wri…",
+        "└──api/v1/clients/x",
+        "   └──secret  ••••••",
+        "└──api/v1/nowhere/x  The path could not be read.",
+        "└──api/v1/people/com.x.id=2",
+        "   └──name    Ann",
+        "   └──kind    y",
         "",
-        "  A text that is a good deal longer than the term…",
-        "  refused: 400 Bad Request · was \"System\" · is no…",
-        "  ↑/↓ to move, tab for suggestions, enter to writ…",
+        "A text that is a good deal longer than the termin…",
+        "refused: 400 Bad Request",
+        "was \"System\", must not be \"System\" (suggestion 1 …",
+        "",
+        "↑/↓ to move, tab for suggestions, enter to confir…",
+    ];
+    const SHORT_FORM: [&str; 5] = [
+        "└─Requires input:",
+        "└──api/v1/people/com.x.id=2",
+        "   └──kind    y",
+        "was \"x\", needs to be \"y\"",
+        "↑/↓ to move, tab for suggestions, enter to confir…",
     ];
 }

@@ -1452,26 +1452,30 @@ api -m params.json PUT /assert @asserts.json
   whatever stdin is:
 
   ```
-  api/v1/people/com.heads.foo=123
-  › name            Johnny
-    gdprForgotten   true
-  api/v1/people/com.mi6.id=006
-    personalNumber
-  api/v1/people~count  not a path a value is written to
+  PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Jahnny"},…}
+  └─Requires input:
+  └──api/v1/people/com.heads.foo=123
+     └──name            Jahnny
+     └──personalNumber
 
-    The name of the agent
-    was null · is "Johnny"
-    ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip
+  The name of the agent
+  was "Johnny", needs to be "Jahnny"
+
+  ↑/↓ to move, tab for suggestions, enter to confirm, esc to skip
   ```
 
-  - **It is a list of fields, one line each**: the name of the field and
-    its value, under the path of the record it is a field of. The path is
-    said once, over its fields. `›` marks the field the cursor is on, and
-    what is typed goes there. The cursor starts on the first field, also
-    where a suggestion has filled it in: it is there to be confirmed.
-  - **Under the list stands what there is to say of that one field**: what
-    it is, then what the server said of it (what it `was`, what was
-    expected, and what the last write to it was answered), then the keys.
+  - **It stands where the assertion's status line would**, under its
+    request: `Requires input:`, and a tree of the records and their
+    fields, one line a field with its name and its value. The path of a
+    record is said once, over its fields. The status line (`└─HTTP/1.1 409
+    Conflict`) is printed when the form is gone.
+  - **The cursor stands in the field that is typed in**, whose name is
+    bold. It starts on the first field, also where a suggestion has filled
+    it in: it is there to be confirmed.
+  - **Under the tree stands what there is to say of that one field**, and
+    it changes as the cursor moves: what the field is, then what it was and
+    what it needs to be (`was "Johnny", needs to be "Jahnny"`, `was null,
+    must not be null`), and what the last write to it was answered.
   - **What a field is comes from the failed assertion, or else from the
     API.** A `description` in a failure's entry of the `409` is what is
     shown (for an object, an object of descriptions by member). Where the
@@ -1493,17 +1497,19 @@ api -m params.json PUT /assert @asserts.json
     `42` is the text `"42"`. Any other value is JSON where what is typed is
     JSON (`42`, `true`, `{"a": 1}`) and text otherwise. `ctrl+u` empties
     the field.
-  - **Enter writes every value that is filled in**, the suggestions too, in
-    the order of the form, and sends the assertion again. A field left empty
-    is not written. What is still not as asserted is asked for again.
+  - **Enter confirms a field and goes on to the next.** On the last field
+    it writes every value that is filled in, in the order of the form, and
+    the assertion is sent again. A field left empty is not written. What is
+    still not as asserted is asked for again.
   - **Esc skips it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). `ctrl+c` ends the run.
   - A path no value can be put at is one line, with the reason, and is not
     asked for: one behind an operator (`…~count`) or in a selector (`a ??
     b`), and one the server did not compare (its `message` is shown).
-- **A failed assertion is not an error under `-m`**: its `409` is printed
-  in orange, as an answer that was asked for, and what it lacks is asked
-  for next. A `400`, or any other status, is red as ever.
+- **A failed assertion is not an error under `-m`**: what it lacks is
+  asked for in the place of its status line, and its `409` is printed in
+  orange, as an answer that was asked for. A `400`, or any other status, is
+  red as ever.
 - **A secret is not shown.** A value the server masks (`********`), or
   whose type is a secret, has what is there, what is expected of it and
   what is typed drawn as the mask or as dots, and is the mask in the log
@@ -1522,7 +1528,7 @@ api -m params.json PUT /assert @asserts.json
   ```
 
 - **A write that is refused does not end the run**, under `-f` neither: its
-  status is in the log, and the form says why under the list (`refused:
+  status is in the log, and the form says why under the tree (`refused:
   400 Bad Request: failed coercion: …`). A value that was written and is
   asked for again says `written, and it is still not as asserted`: the
   server does not say beforehand that no write changes a value.
@@ -1998,7 +2004,7 @@ Run it: `api -s workshop.api`.
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
-- **Enter in the form of `-m` with suggestions filled in** → they are written. Empty a field (`ctrl+u`) to leave its value as it is.
+- **Enter through the form of `-m` with suggestions filled in** → they are written when the last field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
 - **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name. A value whose type is a string is the text that is typed.
 - **`-b` alone, expecting the default connection's key** → none is sent, and the request is answered `401`. Add `-k`, or `-c <name>` to lend that connection's credential to the other host.
 - **`"token_env": "<the token>"`** → rejected or reported as an unset variable. It takes the *name* of an environment variable, so the secret stays out of the file.

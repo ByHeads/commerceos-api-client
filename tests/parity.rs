@@ -13929,21 +13929,20 @@ fn open_param_form(server: &RecordingServer, dir: &Path, args: &[&str], cols: u1
     term
 }
 
-/// The lines of the form that is on the screen: what stands under the log,
-/// without the blanks at the end of a line and without its empty lines.
+/// The lines of the form that is on the screen, from its `Requires input:`
+/// down, without the blanks at the end of a line and without its empty lines.
 #[cfg(unix)]
 fn param_form(term: &pty::Prompt, cols: u16) -> Vec<String> {
     let rows = pty::rows(&term.screen, cols as usize);
-    let log = rows.iter().rposition(|row| row.contains("HTTP/1.1")).expect("a status line");
-    rows[log + 1..].iter().map(|row| row.trim_end().to_string()).filter(|row| !row.is_empty()).collect()
+    let top = rows.iter().rposition(|row| row.contains("Requires input:")).expect("a form");
+    rows[top..].iter().map(|row| row.trim_end().to_string()).filter(|row| !row.is_empty()).collect()
 }
 
 /// What is typed for the field `name`.
 #[cfg(unix)]
 fn param_typed(form: &[String], name: &str) -> String {
     let typed = |line: &String| {
-        let field = line.strip_prefix("› ").or_else(|| line.strip_prefix("  "))?;
-        let rest = field.strip_prefix(name)?;
+        let rest = line.strip_prefix("   └──")?.strip_prefix(name)?;
         (rest.is_empty() || rest.starts_with("  ")).then(|| rest.trim().to_string())
     };
     form.iter().find_map(typed).unwrap_or_else(|| panic!("no field {name}: {form:#?}"))
@@ -13973,14 +13972,19 @@ fn param_seen(term: &mut pty::Prompt, server: &RecordingServer, count: usize) {
     assert_eq!(server.seen(), count, "{}", term.screen);
 }
 
-/// At a terminal the values an assertion lacks are asked for in a form: a
-/// list of fields, one line each, under the path of their record. Under
-/// the list stands what the field the cursor is on is (`~metadata`) and
-/// what the server said of it. The suggestion of each is filled in, `tab`
-/// goes through several, a text is taken as typed and anything else as
-/// JSON, and enter writes the values and sends the assertion again. What
-/// is still not as asserted is asked for again, with what the write was
-/// answered.
+#[cfg(unix)]
+const PARAM_KEYS: &str = "↑/↓ to move, tab for suggestions, enter to confirm, esc to skip";
+
+/// At a terminal the values an assertion lacks are asked for in a form that
+/// stands where the status line of the assertion would: `Requires input:`,
+/// and under it a tree of the records and their fields. Under the tree
+/// stands what the field the cursor is on is (`~metadata`), what it was and
+/// what it needs to be, and that changes as the cursor moves. The
+/// suggestion of each is filled in, `tab` goes through several, a text is
+/// taken as typed and anything else as JSON. Enter confirms a field and
+/// goes on to the next; on the last it writes the values and the assertion
+/// is sent again. What is still not as asserted is asked for again, with
+/// what the write was answered.
 #[cfg(unix)]
 #[test]
 fn param_mode_asks_for_what_fails_in_a_form() {
@@ -13998,48 +14002,63 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(
         form,
         [
-            "api/v1/param/x",
-            "› name     Johnny",
-            "  age",
-            "  kind     one",
-            "api/v1/param/y",
-            "  refused",
-            "  bare",
-            "api/v1/param/list~count  not a path a value is written to",
-            "api/v1/param/unread  The path could not be read.",
-            "  The name of the thing",
-            "  was null · is \"Johnny\"",
-            "  ↑/↓ to move, tab for suggestions, enter to write 2 values, esc to skip",
+            "└─Requires input:",
+            "└──api/v1/param/x",
+            "   └──name     Johnny",
+            "   └──age",
+            "   └──kind     one",
+            "└──api/v1/param/y",
+            "   └──refused",
+            "   └──bare",
+            "└──api/v1/param/list~count  not a path a value is written to",
+            "└──api/v1/param/unread  The path could not be read.",
+            "The name of the thing",
+            "was null, needs to be \"Johnny\"",
+            PARAM_KEYS,
         ],
         "{}",
         term.screen
     );
+    // The form stands in the place of the assertion's status line, right
+    // under its request: no `409` is said while it is asked for.
+    let rows = pty::rows(&term.screen, 100);
+    let asked = rows.iter().position(|row| row.starts_with("PUT /assert {")).unwrap();
+    let top = rows.iter().position(|row| row.contains("Requires input:")).unwrap();
+    assert!(asked < top && rows[asked..top].iter().all(|row| !row.contains("HTTP/1.1")), "{rows:#?}");
+    assert!(rows[top - 1].ends_with("\"api/v1/param/unread\":{\"is\":1}}"), "{rows:#?}");
+    assert!(!pty::plain(&term.screen).contains("409"), "{}", term.screen);
     // The cursor starts on the first field, also where a suggestion has
     // filled it in: it is there to be confirmed. The name of the field the
     // cursor is on is bold, and what is said of it is dimmed.
     assert!(term.screen.contains("\x1b[1mname\x1b[0m"), "{:?}", term.screen);
     assert!(term.screen.contains("\x1b[2mThe name of the thing\x1b[0m"), "{:?}", term.screen);
-    // The 409 is an answer under `-m`, not an error: it is not red.
-    assert!(term.screen.contains("\x1b[38;5;208m409 Conflict") && !term.screen.contains("\x1b[31m409"), "{:?}", term.screen);
     // Nothing was written yet, and what was asked about the values is no
     // request of the run's log.
     assert_eq!(server.seen(), 1);
     assert!(!pty::plain(&term.screen).contains("metadata"), "{}", term.screen);
 
+    // Enter confirms the field and goes on to the next: nothing is written,
+    // and what stands under the tree is about the field the cursor is on.
+    term.send(b"\r");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert_eq!(form[form.len() - 3..form.len() - 1], ["The age of the thing", "was null, must not be null"], "{form:#?}");
+    assert_eq!(server.seen(), 1);
     // A number is a number. Down to the suggestions: tab goes through them
     // and round, shift+tab back. A text is the text that is typed, also
     // where it reads as a number.
-    term.send(b"\x1b[B");
     term.send(b"42");
     term.send(b"\x1b[B");
     term.send(b"\t");
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
     assert_eq!(param_typed(&form, "age"), "42", "{form:#?}");
-    assert_eq!(form[3], "› kind     two", "{form:#?}");
-    // What stands under the list is about the field the cursor is on.
-    assert_eq!(form[form.len() - 3], "  The kind of the thing", "{form:#?}");
-    assert_eq!(form[form.len() - 2], "  was null · is not \"x\" · suggestion 2 of 3", "{form:#?}");
+    assert_eq!(param_typed(&form, "kind"), "two", "{form:#?}");
+    assert_eq!(
+        form[form.len() - 3..form.len() - 1],
+        ["The kind of the thing", "was null, must not be \"x\" (suggestion 2 of 3)"],
+        "{form:#?}"
+    );
     term.send(b"\t");
     term.pump(Duration::from_millis(300));
     assert_eq!(param_typed(&param_form(&term, 100), "kind"), "3");
@@ -14054,18 +14073,26 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     term.paste("{\"given\": \"Jo\"}\n");
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
-    assert_eq!(form[form.len() - 3], "api/v1/param/unread  The path could not be read.", "{form:#?}");
+    assert_eq!(
+        form[form.len() - 3..form.len() - 1],
+        ["└──api/v1/param/unread  The path could not be read.", "was null, must not be null"],
+        "{form:#?}"
+    );
     term.send(b"\x1b[B");
     term.send(b"\x15true");
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
-    assert_eq!(form[1], "› name     true", "{form:#?}");
+    assert_eq!(param_typed(&form, "name"), "true", "{form:#?}");
     assert_eq!(param_typed(&form, "refused"), "bad name", "{form:#?}");
     assert_eq!(param_typed(&form, "bare"), "{\"given\": \"Jo\"}", "{form:#?}");
-    assert!(form.last().unwrap().contains("enter to write 5 values"), "{form:#?}");
 
-    // Enter: the values are written, in the order of the form, and the
-    // assertion is sent again.
+    // Enter through the fields: on the last one the values are written, in
+    // the order of the form, and the assertion is sent again.
+    for _ in 0..4 {
+        term.send(b"\r");
+        term.pump(Duration::from_millis(100));
+        assert_eq!(server.seen(), 1);
+    }
     term.send(b"\r");
     param_seen(&mut term, &server, 7);
     assert_eq!(
@@ -14080,18 +14107,23 @@ fn param_mode_asks_for_what_fails_in_a_form() {
             asserted,
         ]
     );
+    // The status of the assertion is said when the form is gone, and not
+    // as an error: a failed assertion is what `-m` is there to answer.
+    assert!(term.screen.contains("\x1b[38;5;208m409 Conflict") && !term.screen.contains("\x1b[31m409"), "{:?}", term.screen);
     // What is left is asked for again, and the refused value says why.
     let form = param_form(&term, 100);
     assert_eq!(
         form,
         [
-            "api/v1/param/y",
-            "› refused",
-            "api/v1/param/list~count  not a path a value is written to",
-            "api/v1/param/unread  The path could not be read.",
-            "  The refused of the thing",
-            "  refused: 400 Bad Request: failed coercion: Not a name · was null · is not null",
-            "  ↑/↓ to move, tab for suggestions, enter to write 0 values, esc to skip",
+            "└─Requires input:",
+            "└──api/v1/param/y",
+            "   └──refused",
+            "└──api/v1/param/list~count  not a path a value is written to",
+            "└──api/v1/param/unread  The path could not be read.",
+            "The refused of the thing",
+            "refused: 400 Bad Request: failed coercion: Not a name",
+            "was null, must not be null",
+            PARAM_KEYS,
         ],
         "{}",
         term.screen
@@ -14107,8 +14139,9 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(server.take(), ["GET /after"]);
     let rows = pty::rows(&term.screen, 100);
     let shown = rows.join("\n");
-    assert!(!shown.contains("to move") && !shown.contains('›'), "{shown}");
+    assert!(!shown.contains("to move") && !shown.contains("Requires input"), "{shown}");
     assert!(shown.contains("PUT api/v1/param/x/age 42") && shown.contains("GET /after"), "{shown}");
+    assert_eq!(shown.matches("└─HTTP/1.1 409 Conflict").count(), 2, "{shown}");
     assert!(term.is_cooked(), "the terminal was left raw");
 }
 
@@ -14127,21 +14160,21 @@ fn param_mode_asks_for_the_members_of_an_object() {
     assert_eq!(
         form,
         [
-            "api/v1/param/record",
-            "› name    Johnny",
-            "  flag    true",
-            "  secret  •••••••",
-            "  The name of the thing",
-            "  was null · is \"Johnny\"",
-            "  ↑/↓ to move, tab for suggestions, enter to write 3 values, esc to skip",
+            "└─Requires input:",
+            "└──api/v1/param/record",
+            "   └──name    Johnny",
+            "   └──flag    true",
+            "   └──secret  •••••••",
+            "The name of the thing",
+            "was null, needs to be \"Johnny\"",
+            PARAM_KEYS,
         ],
         "{}",
         term.screen
     );
     // A field that is emptied is not written: the others are, as one object.
-    term.send(b"\x15Jo");
-    term.send(b"\x1b[B");
-    term.send(b"\x15");
+    term.send(b"\x15Jo\r");
+    term.send(b"\x15\r");
     term.send(b"\r");
     // (The server tells what was written from its log: it is not taken yet.)
     param_seen(&mut term, &server, 3);
@@ -14149,7 +14182,11 @@ fn param_mode_asks_for_the_members_of_an_object() {
     let shown = pty::plain(&term.screen);
     assert!(shown.contains("PUT api/v1/param/record {\"name\":\"Jo\",\"secret\":\"********\"}"), "{shown}");
     let form = param_form(&term, 100);
-    assert_eq!(form[..3], ["api/v1/param/record", "› flag  true", "  The flag of the thing"], "{form:#?}");
+    assert_eq!(
+        form[..4],
+        ["└─Requires input:", "└──api/v1/param/record", "   └──flag  true", "The flag of the thing"],
+        "{form:#?}"
+    );
     term.send(b"\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(
@@ -14192,14 +14229,18 @@ fn param_mode_goes_on_when_the_assertion_holds() {
     // (The server tells what was written from its log: it is not taken yet.)
     assert_eq!(server.seen(), 3);
     let form = param_form(&term, 100);
-    assert_eq!(form[..3], ["api/v1/param/x", "› flag", "  The flag of the thing"], "{form:#?}");
+    assert_eq!(
+        form[..4],
+        ["└─Requires input:", "└──api/v1/param/x", "   └──flag", "The flag of the thing"],
+        "{form:#?}"
+    );
     term.send(b"true\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(
         server.take(),
         [asserted, "PUT /param/x/name \"John\"", asserted, "PUT /param/x/flag true", asserted, "GET /after"]
     );
-    let shown = pty::plain(&term.screen);
+    let shown = pty::rows(&term.screen, 100).join("\n");
     assert_eq!(shown.matches("└─HTTP/1.1 409 Conflict").count(), 2, "{shown}");
     assert!(shown.contains("└─HTTP/1.1 200 OK"), "{shown}");
 
@@ -14209,7 +14250,8 @@ fn param_mode_goes_on_when_the_assertion_holds() {
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(false), "{}", term.screen);
     assert_eq!(server.take(), [asserted]);
-    assert!(pty::plain(&term.screen).contains("\"@type\": \"failed assertion\""), "{}", term.screen);
+    let shown = pty::rows(&term.screen, 100).join("\n");
+    assert!(shown.contains("└─HTTP/1.1 409 Conflict") && shown.contains("\"@type\": \"failed assertion\""), "{shown}");
 
     // Ctrl+c leaves the client, with the terminal as it was.
     let server = RecordingServer::start();
@@ -14231,16 +14273,23 @@ fn param_mode_shows_nothing_of_a_secret() {
     let d = dir.path();
     let asserted = r#"PUT /assert {"api/v1/param/x/secret":{"is":"hunter2"}}"#;
     std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    // Outside silent batch mode the log is no tree for the form to hang in.
     let mut term = open_param_form(&server, d, &["-m", "p.api"], 100, 30);
     let form = param_form(&term, 100);
     assert_eq!(
-        form[..4],
-        ["api/v1/param/x", "› secret  •••••••", "  The secret of the thing", "  was ******** · is ********"],
+        form[..5],
+        [
+            "Requires input:",
+            "└──api/v1/param/x",
+            "   └──secret  •••••••",
+            "The secret of the thing",
+            "was ********, needs to be ********"
+        ],
         "{form:#?}"
     );
     term.send(b"\x15s3");
     term.pump(Duration::from_millis(300));
-    assert_eq!(param_form(&term, 100)[1], "› secret  ••");
+    assert_eq!(param_form(&term, 100)[2], "   └──secret  ••");
     term.send(b"\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(server.take(), [asserted, "PUT /param/x/secret \"s3\"", asserted]);
@@ -14249,7 +14298,7 @@ fn param_mode_shows_nothing_of_a_secret() {
     assert!(!shown.contains("s3") && !term.screen.contains("hunter2\x1b"), "{shown}");
 }
 
-/// What a failed assertion says its value is stands under the list, in the
+/// What a failed assertion says its value is stands under the tree, in the
 /// place of what the API says of the path. Either is shown as plain text,
 /// whatever Markdown it is written in.
 #[cfg(unix)]
@@ -14262,13 +14311,13 @@ fn param_mode_shows_what_the_assertion_says_of_a_value() {
     let mut term = open_param_form(&server, dir.path(), &["-sm", "p.api"], 100, 30);
     let form = param_form(&term, 100);
     assert_eq!(
-        form[..5],
-        ["api/v1/param/x", "› told", "  name", "  marked", "  Why the told is asked for"],
+        form[..6],
+        ["└─Requires input:", "└──api/v1/param/x", "   └──told", "   └──name", "   └──marked", "Why the told is asked for"],
         "{}",
         term.screen
     );
     // It is said of the field the cursor is on.
-    for said in ["  The name of the thing", "  A marked text, with code"] {
+    for said in ["The name of the thing", "A marked text, with code"] {
         term.send(b"\x1b[B");
         term.pump(Duration::from_millis(300));
         let form = param_form(&term, 100);
@@ -14300,20 +14349,20 @@ fn param_mode_fits_its_form_to_the_terminal() {
         let size = format!("{cols}x{rows}: {form:#?}");
         assert!(form.iter().all(|line| line.chars().count() < cols as usize), "{size}");
         assert!(form.len() < rows as usize, "{size}");
-        // What is typed is on the one marked line, under its path, with its
-        // end in sight.
-        let marked: Vec<usize> = (0..form.len()).filter(|at| form[*at].starts_with('›')).collect();
-        assert_eq!(marked.len(), 1, "{size}");
-        assert!(form[marked[0]].starts_with("› name  ") && form[marked[0]].ends_with("has for it"), "{size}");
-        assert!(form[marked[0] - 1].ends_with("number-9"), "{size}");
-        assert!(form.last().unwrap().starts_with("  ↑/↓ to move"), "{size}");
+        // What is typed is on one line, under its path, with its end in sight.
+        let typed: Vec<usize> = (0..form.len()).filter(|at| form[*at].ends_with("has for it")).collect();
+        assert_eq!(typed.len(), 1, "{size}");
+        assert!(form[typed[0]].starts_with("   └──name  "), "{size}");
+        assert!(form[typed[0] - 1].starts_with("└──") && form[typed[0] - 1].ends_with("number-9"), "{size}");
+        assert!(form.last().unwrap().starts_with("↑/↓ to move"), "{size}");
         // Every line of the screen is one of the log or one of the form:
         // nothing of an earlier frame was left behind.
         let all = pty::rows(&term.screen, cols as usize);
         assert_eq!(all.iter().filter(|row| row.contains("↑/↓ to move")).count(), 1, "{size}\n{all:#?}");
+        assert_eq!(all.iter().filter(|row| row.contains("Requires input")).count(), 1, "{size}\n{all:#?}");
         term.send(b"\x1b");
         assert_eq!(param_run_ended(&mut term), Some(true), "{size}");
         let after = pty::rows(&term.screen, cols as usize).join("\n");
-        assert!(!after.contains("to move") && !after.contains('›'), "{size}\n{after}");
+        assert!(!after.contains("to move") && !after.contains("Requires input"), "{size}\n{after}");
     }
 }
