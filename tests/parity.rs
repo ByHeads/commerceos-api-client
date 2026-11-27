@@ -14002,7 +14002,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(
         form,
         [
-            "└─Requires input:",
+            "└──Requires input:",
             "└──api/v1/param/x",
             "   └──name     Johnny",
             "   └──age",
@@ -14040,6 +14040,8 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         term.screen
     );
     assert!(term.screen.contains(&format!("\x1b[2m{PARAM_KEYS}\x1b[0m")), "{:?}", term.screen);
+    // The title is orange, as the status of an answer that was asked for.
+    assert!(term.screen.contains("\x1b[2m└──\x1b[0m\x1b[38;5;208mRequires input:\x1b[0m"), "{:?}", term.screen);
     // Nothing was written yet, and what was asked about the values is no
     // request of the run's log.
     assert_eq!(server.seen(), 1);
@@ -14123,7 +14125,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(
         form,
         [
-            "└─Requires input:",
+            "└──Requires input:",
             "└──api/v1/param/y",
             "   └──refused",
             "└──api/v1/param/list~count  not a path a value is written to",
@@ -14168,7 +14170,7 @@ fn param_mode_asks_for_the_members_of_an_object() {
     assert_eq!(
         form,
         [
-            "└─Requires input:",
+            "└──Requires input:",
             "└──api/v1/param/record",
             "   └──name    Johnny",
             "   └──flag    true",
@@ -14192,7 +14194,7 @@ fn param_mode_asks_for_the_members_of_an_object() {
     let form = param_form(&term, 100);
     assert_eq!(
         form[..4],
-        ["└─Requires input:", "└──api/v1/param/record", "   └──flag  true", "The flag of the thing"],
+        ["└──Requires input:", "└──api/v1/param/record", "   └──flag  true", "The flag of the thing"],
         "{form:#?}"
     );
     term.send(b"\r");
@@ -14239,7 +14241,7 @@ fn param_mode_goes_on_when_the_assertion_holds() {
     let form = param_form(&term, 100);
     assert_eq!(
         form[..4],
-        ["└─Requires input:", "└──api/v1/param/x", "   └──flag", "The flag of the thing"],
+        ["└──Requires input:", "└──api/v1/param/x", "   └──flag", "The flag of the thing"],
         "{form:#?}"
     );
     term.send(b"true\r");
@@ -14322,7 +14324,7 @@ fn param_mode_shows_what_the_assertion_says_of_a_value() {
     let form = param_form(&term, 100);
     assert_eq!(
         form[..6],
-        ["└─Requires input:", "└──api/v1/param/x", "   └──told", "   └──name", "   └──marked", "Why the told is asked for"],
+        ["└──Requires input:", "└──api/v1/param/x", "   └──told", "   └──name", "   └──marked", "Why the told is asked for"],
         "{}",
         term.screen
     );

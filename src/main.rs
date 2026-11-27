@@ -15215,7 +15215,7 @@ fn expectation_words(key: &str) -> &str {
 /// in the colours of the JSON it is. The keys are the last line, dimmed.
 ///
 /// ```text
-/// └─Requires input:
+/// └──Requires input:
 /// └──api/v1/people/com.heads.foo=123
 ///    └──name            Jahnny
 ///    └──personalNumber
@@ -15314,10 +15314,13 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, in_log: bool, width: usize
         info.push(fit_painted(&needs, width, coloured));
     }
     let keys = fit_to_width(PARAM_KEYS, width).dimmed().to_string();
-    let title = fit_to_width(if in_log { "└─Requires input:" } else { "Requires input:" }, width);
-    let title = match title.strip_prefix("└─") {
-        Some(rest) => format!("{}{}", "└─".dimmed(), rest),
-        None => title,
+    // The title hangs in the log as the paths under it do, and is orange,
+    // as the status of an answer that was asked for is.
+    let branch = if in_log { BRANCH } else { "" };
+    let title = fit_to_width("Requires input:", width.saturating_sub(str_width(branch)));
+    let title = match coloured {
+        true => format!("{}{}{}\x1b[0m", branch.dimmed(), ORANGE_FG, title),
+        false => format!("{}{}", branch, title),
     };
 
     // A path is said once over the fields that follow each other under it.
@@ -39573,7 +39576,7 @@ PUT /flags/open true   > /tmp/f.json
         );
     }
     const FORM_AT_51: [&str; 18] = [
-        "└─Requires input:",
+        "└──Requires input:",
         "└──api/v1/people/com.x.id=1",
         "   └──name    Johnny",
         "└──api/v1/org",
@@ -39593,7 +39596,7 @@ PUT /flags/open true   > /tmp/f.json
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];
     const SHORT_FORM: [&str; 5] = [
-        "└─Requires input:",
+        "└──Requires input:",
         "└──api/v1/people/com.x.id=2",
         "   └──kind    y",
         "was \"x\", needs to be \"y\"",

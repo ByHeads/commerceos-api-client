@@ -1453,7 +1453,7 @@ api -m params.json PUT /assert @asserts.json
 
   ```
   PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Jahnny"},…}
-  └─Requires input:
+  └──Requires input:
   └──api/v1/people/com.heads.foo=123
      └──name            Jahnny
      └──personalNumber
@@ -1465,7 +1465,7 @@ api -m params.json PUT /assert @asserts.json
   ```
 
   - **It stands where the assertion's status line would**, under its
-    request: `Requires input:`, and a tree of the records and their
+    request: `Requires input:`, in orange, and a tree of the records and their
     fields, one line a field with its name and its value. The path of a
     record is said once, over its fields. The status line (`└─HTTP/1.1 409
     Conflict`) is printed when the form is gone.
