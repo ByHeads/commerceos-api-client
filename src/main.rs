@@ -15105,7 +15105,7 @@ fn param_writes(values: Vec<(&ParamRow, Value)>) -> Vec<ParamWrite> {
 /// left after that is asked for at the terminal, where there is one.
 ///
 /// `said` is the status line of the `409`, which was held back. While the
-/// values are asked for, the form (`Requires input`) stands in its place; it is
+/// values are asked for, the form stands in its place; it is
 /// printed when the form is gone, or at once where nothing is asked. A
 /// failed assertion is no error under `-m`: its status is not drawn as one.
 fn answer_failed_assertion(
@@ -15353,12 +15353,10 @@ fn expectation_words(key: &str) -> &str {
 /// in the colours of the JSON it is. The keys are the last line, dimmed.
 ///
 /// ```text
-/// ┌─ Requires input ──────────────────────────────────────────┐
-/// │ Add the missing values                                    │
-/// │ └──api/v1/people/com.heads.foo=123                        │
-/// │    └──name            Jahnny                              │
-/// │    └──personalNumber                                      │
-/// └───────────────────────────────────────────────────────────┘
+/// ─── Add the missing values ────────────────────────────────────
+/// api/v1/people/com.heads.foo=123
+///   └──name            Jahnny
+///   └──personalNumber
 ///
 /// The name of the agent
 /// was "Johnny", needs to be "Jahnny"
@@ -15366,13 +15364,13 @@ fn expectation_words(key: &str) -> &str {
 /// ↑/↓ to move, tab for suggestions, enter to confirm, esc to skip
 /// ```
 ///
-/// The tree stands in a box, whose border has the title, in orange. A path
-/// that takes no value is one dimmed line, with the reason. No line is
-/// wider than the terminal, so none wraps: a path is cut in front, where it
-/// says least, and a value being typed keeps its end. No more lines are
-/// made than fit on the screen with the cursor's own, so none scrolls off:
-/// on a short terminal the blank lines go first, then the box, then what is
-/// said of the field, then the fields furthest from the cursor.
+/// The title stands in a rule, in orange. A path that takes no value is one
+/// dimmed line, with the reason. No line is wider than the terminal, so
+/// none wraps: a path is cut in front, where it says least, and a value
+/// being typed keeps its end. No more lines are made than fit on the screen
+/// with the cursor's own, so none scrolls off: on a short terminal the
+/// blank lines go first, then what is said of the field, then the title,
+/// then the fields furthest from the cursor.
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
     const BRANCH: &str = "└──";
     let width = width.max(2).saturating_sub(1);
@@ -15387,20 +15385,20 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     // The path each field stands under: what the lines of the tree are
     // counted from, before they are drawn.
     let headings: Vec<Option<String>> = rows.iter().map(|row| if row.is_asked() { named(row).0 } else { None }).collect();
-    // `   └──name  value`: the names in one column, and the values in the
+    // `  └──name  value`: the names in one column, and the values in the
     // next. The field the cursor is on is drawn as the text is, its name
     // bold, and a value that is an array or an object in the colours of the
     // JSON it is. The other fields are faded, so that the one stands out.
     let longest = rows.iter().filter(|row| row.is_asked()).map(|row| str_width(&named(row).1)).max().unwrap_or(0);
     let fields = |width: usize| -> (Vec<String>, usize) {
-        let name_width = longest.min((width.saturating_sub(8) / 2).max(1));
-        let value_room = width.saturating_sub(8 + name_width);
+        let name_width = longest.min((width.saturating_sub(7) / 2).max(1));
+        let value_room = width.saturating_sub(7 + name_width);
         let mut units: Vec<String> = Vec::new();
         let mut column = 0;
         for (at, row) in rows.iter().enumerate() {
             if !row.is_asked() {
                 let why = row.message.as_deref().unwrap_or(NOT_WRITTEN_TO);
-                let line = fit_to_width(&format!("{}{}  {}", BRANCH, row.path, why), width);
+                let line = fit_to_width(&format!("{}  {}", row.path, why), width);
                 units.push(line.dimmed().to_string());
                 continue;
             }
@@ -15411,7 +15409,7 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
             // A column is left for the cursor behind what is typed.
             let room = value_room.saturating_sub(1);
             let value = fit_tail_to_width(&typed, room);
-            let plain = format!("   {}{}{}  {}", BRANCH, name, pad, value);
+            let plain = format!("  {}{}{}  {}", BRANCH, name, pad, value);
             // On a terminal too narrow for a name and a value the line is cut.
             let line = if str_width(&plain) > width {
                 fit_to_width(&plain, width)
@@ -15420,9 +15418,9 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
                 let chosen = row.picked.and_then(|at| row.suggestions.get(at));
                 let is_json = !row.secret && typed.starts_with(['{', '[']) && (!row.textual || chosen.is_some_and(|of| !of.is_string()));
                 let parts = if is_json { json_painted(&typed) } else { vec![(typed, None)] };
-                format!("   {}{}{}  {}", BRANCH.dimmed(), name.bold(), pad, fit_painted_tail(&parts, room, coloured))
+                format!("  {}{}{}  {}", BRANCH.dimmed(), name.bold(), pad, fit_painted_tail(&parts, room, coloured))
             } else if coloured {
-                format!("   {}{}{}{}  {}\x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
+                format!("  {}{}{}{}  {}\x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
             } else {
                 plain.clone()
             };
@@ -15506,21 +15504,20 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     };
     // All of it has to fit with the cursor's own row. A height of 0 is a
     // terminal that gave none. What gives way, in this order: the blank
-    // lines, the box, what is said of the field, and then the fields
+    // lines, what is said of the field, the title, and then the fields
     // furthest from the cursor.
     let avail = if height > 0 { height.saturating_sub(1).max(2) } else { usize::MAX };
-    // The box is its two borders and the line that says what to do.
-    let total = |boxed: bool, tree: usize, info: usize, blanks: bool| {
-        3 * usize::from(boxed) + tree + info + if blanks { 1 + usize::from(info > 0) } else { 0 } + 1
+    let total = |title: bool, tree: usize, info: usize, blanks: bool| {
+        usize::from(title) + tree + info + if blanks { 1 + usize::from(info > 0) } else { 0 } + 1
     };
     let blanks = avail == usize::MAX || total(true, cost(0, headings.len() - 1), info.len(), true) <= avail;
     // The field that is typed in keeps the path it stands under.
     let own = cost(chosen, chosen);
-    let boxed = width >= PARAM_BOX_AT_LEAST && total(true, own, info.len(), blanks) <= avail;
-    while !info.is_empty() && total(boxed, own, info.len(), blanks) > avail {
+    while !info.is_empty() && total(true, own, info.len(), blanks) > avail {
         info.remove(0);
     }
-    let fits = if avail == usize::MAX { usize::MAX } else { avail.saturating_sub(total(boxed, 0, info.len(), blanks)).max(1) };
+    let titled = total(true, own, info.len(), blanks) <= avail;
+    let fits = if avail == usize::MAX { usize::MAX } else { avail.saturating_sub(total(titled, 0, info.len(), blanks)).max(1) };
     let (mut first, mut last) = (chosen, chosen);
     while first > 0 && cost(first - 1, last) <= fits {
         first -= 1;
@@ -15528,15 +15525,13 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     while last + 1 < headings.len() && cost(first, last + 1) <= fits {
         last += 1;
     }
-    // In the box a line has the room between its borders.
-    let inner = if boxed { width - 4 } else { width };
-    let (units, column) = fields(inner);
+    let (units, column) = fields(width);
     let mut tree: Vec<String> = Vec::new();
     let mut line = 0;
     let mut said: Option<String> = None;
     for (at, (heading, of_field)) in headings.into_iter().zip(units).enumerate().skip(first).take(last + 1 - first) {
         if let Some(path) = heading.as_ref().filter(|_| heading != said) {
-            tree.push(format!("{}{}", BRANCH.dimmed(), fit_tail_to_width(path, inner.saturating_sub(3))));
+            tree.push(fit_tail_to_width(path, width));
         }
         said = heading;
         if at == chosen {
@@ -15549,31 +15544,21 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     let line = line - cut;
     let tree: Vec<String> = tree.into_iter().skip(cut).take(fits).collect();
     let mut lines: Vec<String> = Vec::new();
-    let (mut line, mut column) = (line, column);
-    if boxed {
-        // The box is as wide as what it holds, with the column for the
-        // cursor, and at least as wide as the line of the keys under it.
-        let mut held = vec![PARAM_BOX_SAYS.to_string()];
-        held.extend(tree);
+    if titled {
+        // The title stands in a rule, which is as wide as what is under it:
+        // the tree, with the column for the cursor, and the line of the keys.
         let wide = |text: &String| str_width(&visible_text(text));
-        let needed = held.iter().map(wide).max().unwrap_or(0).max(column + 1);
-        let room = needed.max(str_width(PARAM_KEYS).saturating_sub(4)).min(inner);
-        let title = PARAM_BOX_TITLE;
-        let rule = "─".repeat((room + 2).saturating_sub(str_width(title) + 3));
+        let under = tree.iter().map(wide).max().unwrap_or(0).max(column + 1).max(str_width(PARAM_KEYS));
+        let title = fit_to_width(PARAM_TITLE, width.saturating_sub(4));
+        let rule = "─".repeat(under.min(width).saturating_sub(str_width(&title) + 5));
+        let rule = if rule.is_empty() { rule } else { format!(" {}", rule) };
         lines.push(match coloured {
-            true => format!("{}{}{}\x1b[0m{}", "┌─ ".dimmed(), ORANGE_FG, title, format!(" {}┐", rule).dimmed()),
-            false => format!("┌─ {} {}┐", title, rule),
+            true => format!("{}{}{}\x1b[0m{}", "─── ".dimmed(), ORANGE_FG, title, rule.dimmed()),
+            false => format!("─── {}{}", title, rule),
         });
-        for text in held {
-            let pad = " ".repeat(room.saturating_sub(wide(&text)));
-            lines.push(format!("{}{}{}{}", "│ ".dimmed(), text, pad, " │".dimmed()));
-        }
-        lines.push(format!("└{}┘", "─".repeat(room + 2)).dimmed().to_string());
-        line += 2;
-        column += 2;
-    } else {
-        lines.extend(tree);
     }
+    let line = lines.len() + line;
+    lines.extend(tree);
     if blanks && !info.is_empty() {
         lines.push(String::new());
     }
@@ -15585,11 +15570,8 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     (lines, line, column)
 }
 
-/// The title in the border of the form's box, and what its first line says.
-const PARAM_BOX_TITLE: &str = "Requires input";
-const PARAM_BOX_SAYS: &str = "Add the missing values";
-/// The narrowest terminal the form has a box on.
-const PARAM_BOX_AT_LEAST: usize = 30;
+/// What the rule over the form says.
+const PARAM_TITLE: &str = "Add the missing values";
 /// What a field the cursor is not on is drawn in: between the text and the
 /// dimmed lines of the tree.
 const FADED_FG: &str = "\x1b[38;5;248m";
@@ -39828,18 +39810,18 @@ PUT /flags/open true   > /tmp/f.json
         let (lines, line, column) = param_form_lines(&rows, 1, 51, 40);
         assert_eq!(lines, FORM_AT_51, "{lines:#?}");
         // The cursor stands behind what is typed on the chosen line.
-        assert_eq!((line, column), (5, str_width("│    └──name    A")));
+        assert_eq!((line, column), (4, str_width("  └──name    A")));
         // The field the cursor is on is drawn as the text is, an array in
         // the colours of the JSON it is. The other fields are faded.
         let mut listed = rows.clone();
         listed[0].text = "[\"a\", 1]".to_string();
         let drawn = |chosen: usize| super::param_form_lines(&listed, chosen, 100, 40).0;
         if colored::control::SHOULD_COLORIZE.should_colorize() {
-            assert!(drawn(0)[3].contains("\x1b[38;5;245m[\x1b[0m\x1b[38;5;114m\"a\"\x1b[0m, \x1b[38;5;179m1\x1b[0m\x1b[38;5;245m]\x1b[0m"), "{:?}", drawn(0)[3]);
-            assert!(drawn(1)[3].contains("\x1b[38;5;248mname    [\"a\", 1]\x1b[0m"), "{:?}", drawn(1)[3]);
-            assert!(drawn(1)[5].contains("\x1b[1mname\x1b[0m    A"), "{:?}", drawn(1)[5]);
-            // The title in the border is orange.
-            assert!(drawn(0)[0].contains("\x1b[38;5;208mRequires input\x1b[0m"), "{:?}", drawn(0)[0]);
+            assert!(drawn(0)[2].contains("\x1b[38;5;245m[\x1b[0m\x1b[38;5;114m\"a\"\x1b[0m, \x1b[38;5;179m1\x1b[0m\x1b[38;5;245m]\x1b[0m"), "{:?}", drawn(0)[2]);
+            assert!(drawn(1)[2].contains("\x1b[38;5;248mname    [\"a\", 1]\x1b[0m"), "{:?}", drawn(1)[2]);
+            assert!(drawn(1)[4].contains("\x1b[1mname\x1b[0m    A"), "{:?}", drawn(1)[4]);
+            // The title in the rule is orange.
+            assert!(drawn(0)[0].contains("\x1b[38;5;208mAdd the missing values\x1b[0m"), "{:?}", drawn(0)[0]);
         }
         // Nothing of a secret is in what is drawn.
         let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
@@ -39873,8 +39855,8 @@ PUT /flags/open true   > /tmp/f.json
                     assert!(lines.len() >= 2 && lines.last().unwrap().starts_with("↑"), "{size}");
                     // The line the cursor is on is a field's, and holds what
                     // is typed there, where there is room for a value.
-                    let typed_on = lines[line].trim_start_matches("│ ").trim_end_matches('│').trim_end();
-                    assert!(typed_on.starts_with("   └"), "{size}");
+                    let typed_on = &lines[line];
+                    assert!(typed_on.starts_with("  └"), "{size}");
                     let typed = if chosen == 3 { "•" } else { &rows[chosen].text[rows[chosen].text.len() - 1..] };
                     assert!(width < 24 || typed_on.ends_with(typed), "{size}");
                 }
@@ -39882,22 +39864,21 @@ PUT /flags/open true   > /tmp/f.json
         }
         // A value being typed keeps its end, and a path its end too.
         let (lines, _, _) = param_form_lines(&rows, 0, 24, 40);
-        // A terminal that narrow has the tree without its box.
-        assert_eq!(lines[0..2], ["└──…1/people/com.x.id=1", "   └──name    …erminal"], "{lines:#?}");
-        let (lines, _, column) = param_form_lines(&rows, 0, 34, 40);
         assert_eq!(
-            lines[0..4],
-            [
-                "┌─ Requires input ──────────────┐",
-                "│ Add the missing values        │",
-                "│ └──api/v1/people/com.x.id=1   │",
-                "│    └──name    …rrow terminal  │",
-            ],
+            lines[0..3],
+            ["─── Add the missing va…", "…i/v1/people/com.x.id=1", "  └──name    …terminal"],
             "{lines:#?}"
         );
-        assert_eq!(column, str_width("│    └──name    …rrow terminal"));
-        // On a short terminal the box gives way to the fields: the one that
-        // is typed in is there, under its path.
+        // The rule is as wide as what is under it, and no wider than the
+        // terminal.
+        let (lines, _, _) = param_form_lines(&rows[..1], 0, 200, 40);
+        assert_eq!(str_width(&lines[0]), str_width(&lines[2]) + 1, "{lines:#?}");
+        let mut short = rows[..1].to_vec();
+        short[0].text = "x".to_string();
+        let (lines, _, _) = param_form_lines(&short, 0, 200, 40);
+        assert_eq!(str_width(&lines[0]), str_width(lines.last().unwrap()), "{lines:#?}");
+        // On a short terminal the title gives way to the fields: the one
+        // that is typed in is there, under its path.
         let (lines, line, _) = param_form_lines(&rows, 6, 51, 6);
         assert_eq!(lines, SHORT_FORM, "{lines:#?}");
         assert_eq!(line, 2);
@@ -39925,21 +39906,19 @@ PUT /flags/open true   > /tmp/f.json
             ]
         );
     }
-    const FORM_AT_51: [&str; 20] = [
-        "┌─ Requires input ───────────────────────────────┐",
-        "│ Add the missing values                         │",
-        "│ └──api/v1/people/com.x.id=1                    │",
-        "│    └──name    Johnny                           │",
-        "│ └──api/v1/org                                  │",
-        "│    └──name    A                                │",
-        "│ └──api/v1/people~count  not a path a value is… │",
-        "│ └──api/v1/clients/x                            │",
-        "│    └──secret  ••••••                           │",
-        "│ └──api/v1/nowhere/x  The path could not be re… │",
-        "│ └──api/v1/people/com.x.id=2                    │",
-        "│    └──name    Ann                              │",
-        "│    └──kind    y                                │",
-        "└────────────────────────────────────────────────┘",
+    const FORM_AT_51: [&str; 18] = [
+        "─── Add the missing values ───────────────────────",
+        "api/v1/people/com.x.id=1",
+        "  └──name    Johnny",
+        "api/v1/org",
+        "  └──name    A",
+        "api/v1/people~count  not a path a value is writte…",
+        "api/v1/clients/x",
+        "  └──secret  ••••••",
+        "api/v1/nowhere/x  The path could not be read.",
+        "api/v1/people/com.x.id=2",
+        "  └──name    Ann",
+        "  └──kind    y",
         "",
         "A text that is a good deal longer than the termin…",
         "refused: 400 Bad Request",
@@ -39948,9 +39927,9 @@ PUT /flags/open true   > /tmp/f.json
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];
     const SHORT_FORM: [&str; 5] = [
-        "└──api/v1/people/com.x.id=2",
-        "   └──name    Ann",
-        "   └──kind    y",
+        "─── Add the missing values ───────────────────────",
+        "api/v1/people/com.x.id=2",
+        "  └──kind    y",
         "was \"x\", needs to be \"y\"",
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];

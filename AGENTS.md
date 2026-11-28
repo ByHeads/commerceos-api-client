@@ -1492,12 +1492,10 @@ api -m params.json PUT /assert @asserts.json
 
   ```
   PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Jahnny"},…}
-  ┌─ Requires input ───────────────────────────────────────────┐
-  │ Add the missing values                                     │
-  │ └──api/v1/people/com.heads.foo=123                         │
-  │    └──name            Jahnny                               │
-  │    └──personalNumber                                       │
-  └────────────────────────────────────────────────────────────┘
+  ─── Add the missing values ────────────────────────────────────
+  api/v1/people/com.heads.foo=123
+    └──name            Jahnny
+    └──personalNumber
 
   The name of the agent
   was "Johnny", needs to be "Jahnny"
@@ -1506,10 +1504,10 @@ api -m params.json PUT /assert @asserts.json
   ```
 
   - **It stands where the assertion's status line would**, under its
-    request: a box with `Requires input` in its border, in orange, and in
-    it a tree of the records and their fields, one line a field with its
-    name and its value. The path of a record is said once, over its fields.
-    A terminal too small for the box has the tree alone. The status line (`└─HTTP/1.1 409
+    request: a rule with `Add the missing values` in it, in orange, and
+    under it a tree of the records and their fields, one line a field with
+    its name and its value. The path of a record is said once, over its
+    fields. The status line (`└─HTTP/1.1 409
     Conflict`) is printed when the form is gone.
   - **The cursor stands in the field that is typed in**, whose name is
     bold; the other fields are faded. It starts on the first field, also where a suggestion has filled
