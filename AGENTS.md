@@ -1494,8 +1494,8 @@ api -m params.json PUT /assert @asserts.json
   PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Jahnny"},…}
   ─── Add the missing values ────────────────────────────────────
   api/v1/people/com.heads.foo=123
-    └──name            "Jahnny"
-    └──personalNumber
+    └──name:           "Jahnny"
+    └──personalNumber:
 
   The name of the agent
   was "Johnny", needs to be "Jahnny"
@@ -1543,8 +1543,9 @@ api -m params.json PUT /assert @asserts.json
     alternatives of an `"is in": [ … ]`, and, where the assertion does not
     say what the value is to be, the values its type takes: `true` and
     `false` for a boolean, the literals of an enum. What an `is not` or an
-    `is not in` rules out is not offered. Of several alternatives none is
-    filled in; the one there is to choose is. The line under the tree says
+    `is not in` rules out is not offered. The first of what the assertion
+    offers is filled in, to be confirmed or gone on from with `tab`; of the
+    values of a type none is, where there are several. The line under the tree says
     them: `needs to be "Ann", "Bob" or "Cy"`, `must not be null, can be
     true or false`. Anything else can still be typed.
   - **A directive in the assertion is read by the server**, so the form

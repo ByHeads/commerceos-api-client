@@ -13991,8 +13991,8 @@ fn param_form(term: &pty::Prompt, cols: u16) -> Vec<String> {
 #[cfg(unix)]
 fn param_typed(form: &[String], name: &str) -> String {
     let typed = |line: &String| {
-        let rest = line.strip_prefix("  └──")?.strip_prefix(name)?;
-        (rest.is_empty() || rest.starts_with("  ")).then(|| rest.trim().to_string())
+        let rest = line.strip_prefix("  └──")?.strip_prefix(name)?.strip_prefix(':')?;
+        (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim().to_string())
     };
     form.iter().find_map(typed).unwrap_or_else(|| panic!("no field {name}: {form:#?}"))
 }
@@ -14054,12 +14054,12 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         [
             "Add the missing values",
             "api/v1/param/x",
-            "  └──name     \"Johnny\"",
-            "  └──age",
-            "  └──kind     \"one\"",
+            "  └──name:    \"Johnny\"",
+            "  └──age:",
+            "  └──kind:    \"one\"",
             "api/v1/param/y",
-            "  └──refused",
-            "  └──bare",
+            "  └──refused:",
+            "  └──bare:",
             "api/v1/param/list~count  not a path a value is written to",
             "api/v1/param/unread  The path could not be read.",
             "The name of the thing",
@@ -14098,9 +14098,9 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert!(term.screen.contains("\r\napi/v1/param/x\r\n  \x1b[2m└──\x1b[0m\x1b[1mname\x1b[0m"), "{:?}", term.screen);
     // The fields the cursor is not on are faded.
     assert!(term.screen.contains("\x1b[38;5;248mage"), "{:?}", term.screen);
-    assert!(term.screen.contains("\x1b[38;5;248mkind     \"one\"\x1b[0m"), "{:?}", term.screen);
+    assert!(term.screen.contains("\x1b[38;5;248mkind:    \"one\"\x1b[0m"), "{:?}", term.screen);
     // A text is in the quotes of the string it is, in a string's colour.
-    assert!(term.screen.contains("\x1b[1mname\x1b[0m     \x1b[38;5;114m\"Johnny\"\x1b[0m"), "{:?}", term.screen);
+    assert!(term.screen.contains("\x1b[1mname\x1b[0m:    \x1b[38;5;114m\"Johnny\"\x1b[0m"), "{:?}", term.screen);
     assert!(!term.screen.contains("\x1b[38;5;248mname"), "{:?}", term.screen);
     // Nothing was written yet, and what was asked about the values is no
     // request of the run's log.
@@ -14187,7 +14187,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         [
             "Add the missing values",
             "api/v1/param/y",
-            "  └──refused  \"\"",
+            "  └──refused: \"\"",
             "api/v1/param/list~count  not a path a value is written to",
             "api/v1/param/unread  The path could not be read.",
             "The refused of the thing",
@@ -14232,9 +14232,9 @@ fn param_mode_asks_for_the_members_of_an_object() {
         [
             "Add the missing values",
             "api/v1/param/record",
-            "  └──name    \"Johnny\"",
-            "  └──flag    true",
-            "  └──secret  •••••••",
+            "  └──name:   \"Johnny\"",
+            "  └──flag:   true",
+            "  └──secret: •••••••",
             "The name of the thing",
             "was null, needs to be \"Johnny\"",
             PARAM_KEYS,
@@ -14254,7 +14254,7 @@ fn param_mode_asks_for_the_members_of_an_object() {
     let form = param_form(&term, 100);
     assert_eq!(
         form[..4],
-        ["Add the missing values", "api/v1/param/record", "  └──flag  true", "The flag of the thing"],
+        ["Add the missing values", "api/v1/param/record", "  └──flag: true", "The flag of the thing"],
         "{form:#?}"
     );
     term.send(b"\r");
@@ -14300,8 +14300,8 @@ fn param_mode_draws_an_array_as_the_json_it_is() {
         [
             "Add the missing values",
             "api/v1/param/x",
-            "  └──name  [\"Jahnny\", \"Bahnny\", {\"n\": 1}]",
-            "  └──age",
+            "  └──name: [\"Jahnny\", \"Bahnny\", {\"n\": 1}]",
+            "  └──age:",
             "The name of the thing",
             "was null, needs to be [\"Jahnny\", \"Bahnny\", {\"n\": 1}]",
             PARAM_KEYS,
@@ -14315,7 +14315,7 @@ fn param_mode_draws_an_array_as_the_json_it_is() {
     // On another field it is faded, as every field the cursor is not on.
     term.send(b"\x1b[B");
     term.pump(Duration::from_millis(300));
-    assert!(term.screen.contains("\x1b[38;5;248mname  [\"Jahnny\", \"Bahnny\", {\"n\": 1}]\x1b[0m"), "{:?}", term.screen);
+    assert!(term.screen.contains("\x1b[38;5;248mname: [\"Jahnny\", \"Bahnny\", {\"n\": 1}]\x1b[0m"), "{:?}", term.screen);
     term.send(b"7\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(server.take(), [asserted, "PUT /param/x/name [\"Jahnny\",\"Bahnny\",{\"n\":1}]", "PUT /param/x/age 7", asserted]);
@@ -14341,7 +14341,7 @@ fn param_mode_goes_on_when_the_assertion_holds() {
     let form = param_form(&term, 100);
     assert_eq!(
         form[..4],
-        ["Add the missing values", "api/v1/param/x", "  └──flag", "The flag of the thing"],
+        ["Add the missing values", "api/v1/param/x", "  └──flag:", "The flag of the thing"],
         "{form:#?}"
     );
     term.send(b"true\r");
@@ -14391,7 +14391,7 @@ fn param_mode_shows_nothing_of_a_secret() {
         [
             "Add the missing values",
             "api/v1/param/x",
-            "  └──secret  •••••••",
+            "  └──secret: •••••••",
             "The secret of the thing",
             "was ********, needs to be ********"
         ],
@@ -14399,7 +14399,7 @@ fn param_mode_shows_nothing_of_a_secret() {
     );
     term.send(b"\x15s3");
     term.pump(Duration::from_millis(300));
-    assert_eq!(param_form(&term, 100)[2], "  └──secret  ••");
+    assert_eq!(param_form(&term, 100)[2], "  └──secret: ••");
     // Nothing of a secret is coloured as a value is: its kind is not shown.
     assert!(term.screen.contains("\r\nwas ********, needs to be ********\r\n"), "{:?}", term.screen);
     term.send(b"\r");
@@ -14424,7 +14424,7 @@ fn param_mode_shows_what_the_assertion_says_of_a_value() {
     let form = param_form(&term, 100);
     assert_eq!(
         form[..6],
-        ["Add the missing values", "api/v1/param/x", "  └──told    \"\"", "  └──name", "  └──marked", "Why the told is asked for"],
+        ["Add the missing values", "api/v1/param/x", "  └──told:   \"\"", "  └──name:", "  └──marked:", "Why the told is asked for"],
         "{}",
         term.screen
     );
@@ -14460,11 +14460,11 @@ fn param_mode_offers_the_alternatives_of_a_value() {
         [
             "Add the missing values",
             "api/v1/param/x",
-            "  └──name      \"\"",
-            "  └──flag",
-            "  └──status",
+            "  └──name:     \"Ann\"",
+            "  └──flag:",
+            "  └──status:",
             // The one value the type has left is filled in.
-            "  └──lastflag  false",
+            "  └──lastflag: false",
             "The name of the thing",
             "was null, needs to be \"Ann\", \"Bob\" or \"Cy\"",
             PARAM_KEYS,
@@ -14484,7 +14484,8 @@ fn param_mode_offers_the_alternatives_of_a_value() {
     // alternatives there are is not counted out.
     let said = "was null, needs to be \"Ann\", \"Bob\" or \"Cy\"".to_string();
     let typed: Vec<(&str, &str)> = typed.iter().map(|(typed, about)| (typed.as_str(), about.as_str())).collect();
-    assert_eq!(typed, ["\"Ann\"", "\"Bob\"", "\"Cy\"", "\"Ann\"", "\"Cy\""].map(|typed| (typed, said.as_str())));
+    // The first is filled in already, and tab goes on from it.
+    assert_eq!(typed, ["\"Bob\"", "\"Cy\"", "\"Ann\"", "\"Bob\"", "\"Ann\""].map(|typed| (typed, said.as_str())));
     // A boolean is `true` or `false`, and what is typed in its place stands.
     term.send(b"\r");
     term.pump(Duration::from_millis(250));
@@ -14512,7 +14513,7 @@ fn param_mode_offers_the_alternatives_of_a_value() {
         server.take(),
         [
             asserted,
-            "PUT /param/x/name \"Cy\"",
+            "PUT /param/x/name \"Ann\"",
             "PUT /param/x/flag false",
             "PUT /param/x/status \"Inactive\"",
             "PUT /param/x/lastflag false",
@@ -14547,11 +14548,11 @@ fn param_mode_reads_what_the_directives_of_an_assertion_answered() {
         [
             "Add the missing values",
             "api/v1/param/x",
-            "  └──chain  \"\"",
-            "  └──name   \"pbx\"",
-            "  └──label  \"7-eleven\"",
+            "  └──chain: \"7-eleven\"",
+            "  └──name:  \"pbx\"",
+            "  └──label: \"7-eleven\"",
             // The one alternative an `@if` left is filled in.
-            "  └──kind   \"x\"",
+            "  └──kind:  \"x\"",
             "api/v1/param/x/stale  this server did not read the `@resolveValue` of the assertion",
             "The chain of the thing",
             "was null, needs to be \"7-eleven\", \"pressbyran\" or \"pbx\"",
@@ -14560,8 +14561,9 @@ fn param_mode_reads_what_the_directives_of_an_assertion_answered() {
         "{}",
         term.screen
     );
-    // Tab goes through the list the selector answered.
-    term.send(b"\t\t");
+    // Tab goes through the list the selector answered, from the first,
+    // which is filled in.
+    term.send(b"\t");
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
     assert_eq!(param_typed(&form, "chain"), "\"pressbyran\"", "{form:#?}");
@@ -14624,7 +14626,7 @@ fn param_mode_fits_its_form_to_the_terminal() {
         // What is typed is on one line, under its path, with its end in sight.
         let typed: Vec<usize> = (0..form.len()).filter(|at| form[*at].ends_with("has for it\"")).collect();
         assert_eq!(typed.len(), 1, "{size}");
-        assert!(form[typed[0]].starts_with("  └──name  "), "{size}");
+        assert!(form[typed[0]].starts_with("  └──name: "), "{size}");
         assert!(!form[typed[0] - 1].starts_with(' ') && form[typed[0] - 1].ends_with("number-9"), "{size}");
         assert!(form.last().unwrap().starts_with("↑/↓ to move"), "{size}");
         // Every line of the screen is one of the log or one of the form:

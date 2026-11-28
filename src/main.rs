@@ -14976,7 +14976,6 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             text: String::new(),
         };
         row.offer(suggested);
-        let suggested = row.suggestions.len();
         // The alternatives of an `is in` are what the value can be.
         let alternatives: Vec<Value> = row
             .expected
@@ -14986,9 +14985,10 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             .flatten()
             .collect();
         row.offer(alternatives);
-        // What the server suggests is filled in, and so is the one value
-        // there is to choose. Of several alternatives none is chosen.
-        if suggested > 0 || row.suggestions.len() == 1 {
+        // The first of what the assertion offers is filled in, to be
+        // confirmed or gone on from with tab: what the server suggests, and
+        // else the first alternative of an `is in`.
+        if !row.suggestions.is_empty() {
             row.pick(0);
         }
         row
@@ -15404,8 +15404,8 @@ fn expectation_words(key: &str) -> &str {
 /// ```text
 /// ─── Add the missing values ────────────────────────────────────
 /// api/v1/people/com.heads.foo=123
-///   └──name            Jahnny
-///   └──personalNumber
+///   └──name:           "Jahnny"
+///   └──personalNumber:
 ///
 /// The name of the agent
 /// was "Johnny", needs to be "Jahnny"
@@ -15437,7 +15437,7 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     // The path each field stands under: what the lines of the tree are
     // counted from, before they are drawn.
     let headings: Vec<Option<String>> = rows.iter().map(|row| if row.is_asked() { named(row).0 } else { None }).collect();
-    // `  └──name  value`: the names in one column, and the values in the
+    // `  └──name: value`: the names in one column, and the values in the
     // next. The field the cursor is on is drawn as the text is, its name
     // bold, and a value that is an array or an object in the colours of the
     // JSON it is. The other fields are faded, so that the one stands out.
@@ -15468,7 +15468,7 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
             let room = value_room.saturating_sub(1 + 2 * usize::from(quoted));
             let cut = fit_tail_to_width(&typed, room);
             let value = if quoted { format!("\"{}\"", cut) } else { cut };
-            let plain = format!("  {}{}{}  {}", BRANCH, name, pad, value);
+            let plain = format!("  {}{}:{} {}", BRANCH, name, pad, value);
             // On a terminal too narrow for a name and a value the line is cut.
             let line = if str_width(&plain) > width {
                 fit_to_width(&plain, width)
@@ -15482,9 +15482,9 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
                     (_, true) => json_painted(typed.trim_start()),
                     _ => vec![(value.clone(), None)],
                 };
-                format!("  {}{}{}  {}", BRANCH.dimmed(), name.bold(), pad, fit_painted_tail(&parts, room + 2, coloured))
+                format!("  {}{}:{} {}", BRANCH.dimmed(), name.bold(), pad, fit_painted_tail(&parts, room + 2, coloured))
             } else if coloured {
-                format!("  {}{}{}{}  {}\x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
+                format!("  {}{}{}:{} {}\x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
             } else {
                 plain.clone()
             };
@@ -39585,8 +39585,9 @@ PUT /flags/open true   > /tmp/f.json
             "a/x/open":{"was":null,"expected":{"is not":null}},
             "a/x/none":{"was":null,"expected":{"is in":[]}}}}"#;
         let mut rows = failed_parameters(asked).unwrap();
-        // Of several alternatives none is filled in: tab goes through them.
-        assert_eq!((rows[0].suggestions.clone(), rows[0].picked, rows[0].text.as_str()), (vec![json!("Ann"), json!("Bob")], None, ""));
+        // The first of several alternatives is filled in, and tab goes on
+        // through them.
+        assert_eq!((rows[0].suggestions.clone(), rows[0].picked, rows[0].text.as_str()), (vec![json!("Ann"), json!("Bob")], Some(0), "Ann"));
         // The one there is to choose is filled in, as the value of an `is` is.
         assert_eq!((rows[1].suggestions.clone(), rows[1].picked, rows[1].text.as_str()), (vec![json!("Only")], Some(0), "Only"));
         // What the server suggests comes first and is filled in. What the
@@ -39638,7 +39639,7 @@ PUT /flags/open true   > /tmp/f.json
         assert!(rows.iter().all(|row| row.is_asked() && row.message.is_none()));
         let chains = vec![json!("7-eleven"), json!("pressbyran"), json!("pbx")];
         // The list a selector answered is what the value can be.
-        assert_eq!((rows[0].suggestions.clone(), rows[0].picked), (chains.clone(), None));
+        assert_eq!((rows[0].suggestions.clone(), rows[0].picked, rows[0].text.as_str()), (chains.clone(), Some(0), "7-eleven"));
         assert_eq!((rows[1].text.as_str(), rows[1].picked), ("Förnwall", Some(0)));
         // An object: the member that is not as the directive answered.
         assert_eq!((rows[2].value_path(), rows[2].text.as_str()), ("api/v1/key-value-stores/s/cfg/chain".to_string(), "pbx"));
@@ -39933,7 +39934,7 @@ PUT /flags/open true   > /tmp/f.json
         let (lines, line, column) = param_form_lines(&rows, 1, 51, 40);
         assert_eq!(lines, FORM_AT_51, "{lines:#?}");
         // The cursor stands behind what is typed on the chosen line.
-        assert_eq!((line, column), (4, str_width("  └──name    A")));
+        assert_eq!((line, column), (4, str_width("  └──name:   A")));
         // The field the cursor is on is drawn as the text is, an array in
         // the colours of the JSON it is. The other fields are faded.
         let mut listed = rows.clone();
@@ -39954,11 +39955,11 @@ PUT /flags/open true   > /tmp/f.json
         texts[1].textual = true;
         texts[1].text = String::new();
         let (lines, _, column) = param_form_lines(&texts, 0, 100, 40);
-        assert_eq!((lines[2].as_str(), lines[4].trim_end()), ("  └──name    \"Johnny\"", "  └──name"), "{lines:#?}");
-        assert_eq!(column, str_width("  └──name    \"Johnny"));
+        assert_eq!((lines[2].as_str(), lines[4].trim_end()), ("  └──name:   \"Johnny\"", "  └──name:"), "{lines:#?}");
+        assert_eq!(column, str_width("  └──name:   \"Johnny"));
         let (lines, _, column) = param_form_lines(&texts, 1, 100, 40);
-        assert_eq!(lines[2..5], ["  └──name    \"Johnny\"", "api/v1/org", "  └──name    \"\""], "{lines:#?}");
-        assert_eq!(column, str_width("  └──name    \""));
+        assert_eq!(lines[2..5], ["  └──name:   \"Johnny\"", "api/v1/org", "  └──name:   \"\""], "{lines:#?}");
+        assert_eq!(column, str_width("  └──name:   \""));
         if colored::control::SHOULD_COLORIZE.should_colorize() {
             let drawn = super::param_form_lines(&texts, 0, 100, 40).0;
             assert!(drawn[2].ends_with("\x1b[38;5;114m\"Johnny\"\x1b[0m"), "{:?}", drawn[2]);
@@ -40017,7 +40018,7 @@ PUT /flags/open true   > /tmp/f.json
         let (lines, _, _) = param_form_lines(&rows, 0, 24, 40);
         assert_eq!(
             lines[0..3],
-            ["─── Add the missing val…", "…i/v1/people/com.x.id=1", "  └──name    …terminal"],
+            ["─── Add the missing val…", "…i/v1/people/com.x.id=1", "  └──name:   …terminal"],
             "{lines:#?}"
         );
         // The rule is as wide as the terminal, whatever is under it.
@@ -40055,16 +40056,16 @@ PUT /flags/open true   > /tmp/f.json
     const FORM_AT_51: [&str; 18] = [
         "─── Add the missing values ────────────────────────",
         "api/v1/people/com.x.id=1",
-        "  └──name    Johnny",
+        "  └──name:   Johnny",
         "api/v1/org",
-        "  └──name    A",
+        "  └──name:   A",
         "api/v1/people~count  not a path a value is writte…",
         "api/v1/clients/x",
-        "  └──secret  ••••••",
+        "  └──secret: ••••••",
         "api/v1/nowhere/x  The path could not be read.",
         "api/v1/people/com.x.id=2",
-        "  └──name    Ann",
-        "  └──kind    y",
+        "  └──name:   Ann",
+        "  └──kind:   y",
         "",
         "A text that is a good deal longer than the termin…",
         "refused: 400 Bad Request",
@@ -40075,7 +40076,7 @@ PUT /flags/open true   > /tmp/f.json
     const SHORT_FORM: [&str; 5] = [
         "─── Add the missing values ────────────────────────",
         "api/v1/people/com.x.id=2",
-        "  └──kind    y",
+        "  └──kind:   y",
         "was \"x\", needs to be \"y\"",
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];
