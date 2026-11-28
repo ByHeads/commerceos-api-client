@@ -2537,7 +2537,10 @@ fn param_mode_sets_what_an_assertion_of_a_local_cos_fails_on() {
     let (code, stdout) = run(&["-sf", "-m", "params.json", "p.api"]);
     assert_eq!(code, Some(0), "{stdout}");
     let statuses: Vec<&str> = stdout.lines().filter_map(|line| line.strip_prefix("└─HTTP/1.1 ")).map(|line| &line[..3]).collect();
-    assert_eq!(statuses, ["409", "200", "200", "200", "200"], "{stdout}");
+    // The two writes, the assertion with the answer that stands, the read:
+    // the `409` the assertion got first is not in the log.
+    assert_eq!(statuses, ["200", "200", "200", "200"], "{stdout}");
+    assert_eq!(stdout.matches("PUT /assert ").count(), 1, "{stdout}");
     assert!(stdout.contains(&format!("PUT {person}/givenName \"Ann\"")), "{stdout}");
     assert!(stdout.contains(&format!("PUT {person}/familyName \"Lee\"")), "{stdout}");
     assert!(!stdout.contains("nickname\" ") && !stdout.contains("never"), "{stdout}");

@@ -13843,10 +13843,20 @@ fn param_mode_writes_the_values_of_its_file_and_asserts_again() {
         "{}",
         ran.stdout
     );
-    // The log has every request with its status.
+    // The log has every write with its status. The assertion is logged
+    // once, behind them, with the answer that stands: the `200` it got when
+    // it held, not the `409` it got first.
     assert!(ran.stdout.contains("PUT api/v1/param/a \"Ann\"\n└─HTTP/1.1 200 OK"), "{}", ran.stdout);
-    assert_eq!(ran.stdout.matches("└─HTTP/1.1 409 Conflict").count(), 1, "{}", ran.stdout);
-    assert_eq!(ran.stdout.matches("PUT /assert ").count(), 2, "{}", ran.stdout);
+    assert_eq!(ran.stdout.matches("409").count(), 0, "{}", ran.stdout);
+    assert_eq!(ran.stdout.matches("PUT /assert ").count(), 1, "{}", ran.stdout);
+    let logged: Vec<&str> = ran.stdout.lines().filter(|line| !line.starts_with('└') && !line.starts_with('[')).collect();
+    assert_eq!(
+        logged,
+        ["PUT /param/held 1", "PUT api/v1/param/a \"Ann\"", "PUT api/v1/param/b {\"n\":1}", assert_a_b, "GET /after"],
+        "{}",
+        ran.stdout
+    );
+    assert!(ran.stdout.contains(&format!("{assert_a_b}\n└─HTTP/1.1 200 OK")), "{}", ran.stdout);
 
     // A file that leaves a path out: its value is written, the assertion
     // still fails, and without a terminal that 409 is the answer. Nothing is
@@ -13856,7 +13866,12 @@ fn param_mode_writes_the_values_of_its_file_and_asserts_again() {
     let ran = run_in(&server, d, &["-s", "--param", "one.json", "p.api"]);
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     assert_eq!(ran.sent, ["PUT /param/held 1", assert_a_b, "PUT /param/a \"Ann\"", assert_a_b, "GET /after"]);
-    assert_eq!(ran.stdout.matches("└─HTTP/1.1 409 Conflict").count(), 2, "{}", ran.stdout);
+    // That one `409` is in the log, under the assertion, behind the write.
+    assert_eq!(ran.stdout.matches("└─HTTP/1.1 409 Conflict").count(), 1, "{}", ran.stdout);
+    assert_eq!(ran.stdout.matches("PUT /assert ").count(), 1, "{}", ran.stdout);
+    assert!(ran.stdout.contains(&format!("{assert_a_b}\n└─HTTP/1.1 409 Conflict")), "{}", ran.stdout);
+    let (writes, assertion) = (ran.stdout.find("PUT api/v1/param/a").unwrap(), ran.stdout.find("PUT /assert ").unwrap());
+    assert!(writes < assertion, "{}", ran.stdout);
 
     // Under `-f` that second 409 ends the run, with its body last on stdout.
     let server = RecordingServer::start();
@@ -14069,14 +14084,13 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         "{}",
         term.screen
     );
-    // The form stands in the place of the assertion's status line, right
-    // under its request: no `409` is said while it is asked for.
+    // While it is asked for, only the form is there: neither the request
+    // of the assertion nor its `409` is in the log.
     let rows = pty::rows(&term.screen, 100);
-    let asked = rows.iter().position(|row| row.starts_with("PUT /assert {")).unwrap();
     let top = rows.iter().position(|row| row.contains("Add the missing values")).unwrap();
-    assert!(asked < top && rows[asked..top].iter().all(|row| !row.contains("HTTP/1.1")), "{rows:#?}");
-    assert!(rows[top - 1].ends_with("\"api/v1/param/unread\":{\"is\":1}}"), "{rows:#?}");
-    assert!(!pty::plain(&term.screen).contains("409"), "{}", term.screen);
+    assert!(rows[top - 1].starts_with("[http://"), "{rows:#?}");
+    let said = pty::plain(&term.screen);
+    assert!(!said.contains("409") && !said.contains("PUT /assert"), "{}", term.screen);
     // The cursor starts on the first field, also where a suggestion has
     // filled it in: it is there to be confirmed. The name of the field the
     // cursor is on is bold, and what is said of it is dimmed.
@@ -14177,9 +14191,11 @@ fn param_mode_asks_for_what_fails_in_a_form() {
             asserted,
         ]
     );
-    // The status of the assertion is said when the form is gone, and not
-    // as an error: a failed assertion is what `-m` is there to answer.
-    assert!(term.screen.contains("\x1b[38;5;208m409 Conflict") && !term.screen.contains("\x1b[31m409"), "{:?}", term.screen);
+    // The assertion still fails, and is asked about again: it is not in
+    // the log yet, and neither is a `409`. The writes are.
+    let said = pty::plain(&term.screen);
+    assert!(!said.contains("409") && !said.contains("PUT /assert"), "{}", term.screen);
+    assert!(said.contains("PUT api/v1/param/x/age 42"), "{}", term.screen);
     // What is left is asked for again, and the refused value says why.
     let form = param_form(&term, 100);
     assert_eq!(
@@ -14211,7 +14227,14 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     let shown = rows.join("\n");
     assert!(!shown.contains("to move") && !shown.contains("Add the missing values"), "{shown}");
     assert!(shown.contains("PUT api/v1/param/x/age 42") && shown.contains("GET /after"), "{shown}");
-    assert_eq!(shown.matches("└─HTTP/1.1 409 Conflict").count(), 2, "{shown}");
+    // The assertion is logged once, with the `409` that stands, behind the
+    // writes and in front of what the batch goes on with. It is said as an
+    // answer that was asked for, not as an error.
+    assert_eq!(shown.matches("└─HTTP/1.1 409 Conflict").count(), 1, "{shown}");
+    assert_eq!(shown.matches("PUT /assert {").count(), 1, "{shown}");
+    let at = |what: &str| shown.find(what).unwrap_or_else(|| panic!("no {what}: {shown}"));
+    assert!(at("PUT api/v1/param/y/bare") < at("PUT /assert {") && at("PUT /assert {") < at("└─HTTP/1.1 409") && at("└─HTTP/1.1 409") < at("GET /after"), "{shown}");
+    assert!(term.screen.contains("\x1b[38;5;208m409 Conflict") && !term.screen.contains("\x1b[31m409"), "{:?}", term.screen);
     assert!(term.is_cooked(), "the terminal was left raw");
 }
 
@@ -14381,9 +14404,16 @@ fn param_mode_goes_on_when_the_assertion_holds() {
         server.take(),
         [asserted, "PUT /param/x/name \"John\"", asserted, "PUT /param/x/flag true", asserted, "GET /after"]
     );
+    // The assertion is logged when it holds, once, with its `200`.
     let shown = pty::rows(&term.screen, 100).join("\n");
-    assert_eq!(shown.matches("└─HTTP/1.1 409 Conflict").count(), 2, "{shown}");
-    assert!(shown.contains("└─HTTP/1.1 200 OK"), "{shown}");
+    assert_eq!(shown.matches("409").count(), 0, "{shown}");
+    assert_eq!(shown.matches("PUT /assert {").count(), 1, "{shown}");
+    let rows = pty::rows(&term.screen, 100);
+    let asserted_at = rows.iter().position(|row| row.starts_with("PUT /assert {")).unwrap();
+    assert!(rows[asserted_at - 1].starts_with("└─HTTP/1.1 200 OK"), "{rows:#?}");
+    let after = rows.iter().position(|row| row.starts_with("GET /after")).unwrap();
+    assert!(rows[after - 1].starts_with("└─HTTP/1.1 200 OK") && asserted_at < after, "{rows:#?}");
+    assert!(rows[asserted_at..after].iter().all(|row| !row.contains("PUT api/")), "{rows:#?}");
 
     // Left under `-f`: exit 1, the body of the 409 on stdout, nothing more sent.
     let server = RecordingServer::start();

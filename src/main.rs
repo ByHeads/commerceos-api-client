@@ -809,6 +809,10 @@ struct Config {
     /// Status and body of the last response taken in `quiet`/`check_only`
     /// mode, so the caller can say *why* a check failed.
     last_response: Option<(u16, String)>,
+    /// The request line of a `PUT /assert` under `-m` that is not in the log
+    /// yet: it is printed with the answer that stands, when what the
+    /// assertion lacked was asked for. See `answer_failed_assertion`.
+    held_line: Option<String>,
     /// A "no" is an acceptable answer to this request: it's an `assert not`,
     /// or a chain segment with something after it. A 404 then prints orange
     /// rather than red — see `status_tone`.
@@ -887,6 +891,7 @@ impl Default for Config {
             quiet: false,
             check_only: false,
             last_response: None,
+            held_line: None,
             expect_falsy: false,
             fail_fast: false,
             param: None,
@@ -14088,9 +14093,19 @@ fn run_bulk_request(config: &mut Config, request: &str) -> Option<RequestOutcome
     if config.bulk_silent {
         // The line as the preview shows it: the body compacted, the outfile
         // last. Unstyled, like the TUI log.
-        outln!("{}", format_request_preview(&method, &uri, &body));
+        let line = format_request_preview(&method, &uri, &body);
+        // Under `-m` a `PUT /assert` is logged with the answer that stands:
+        // while what it lacks is asked for, only the form is there.
+        if config.param.is_some() && method.eq_ignore_ascii_case("PUT") && is_assert_uri(&config.api_path, &uri) {
+            config.held_line = Some(line);
+        } else {
+            outln!("{}", line);
+        }
     }
-    Some(run_non_interactive(config, &method, &uri, &body))
+    let outcome = run_non_interactive(config, &method, &uri, &body);
+    // A request that ended without a status to stand over.
+    say_held_line(config);
+    Some(outcome)
 }
 
 /// Report that a falsy condition cut a chain short, so a skipped write is never
@@ -15251,10 +15266,12 @@ fn param_writes(values: Vec<(&ParamRow, Value)>) -> Vec<ParamWrite> {
 /// A value of the parameters file is written without asking, once. What is
 /// left after that is asked for at the terminal, where there is one.
 ///
-/// `said` is the status line of the `409`, which was held back. While the
-/// values are asked for, the form stands in its place; it is
-/// printed when the form is gone, or at once where nothing is asked. A
-/// failed assertion is no error under `-m`: its status is not drawn as one.
+/// `said` is the status line of the `409`, which was held back, as the
+/// request line is in a batch (`Config::held_line`). While the values are
+/// asked for, only the form is there. The request is logged with the answer
+/// that stands: the `200` of the assertion that holds, or the `409` where
+/// nothing more is set. A failed assertion is no error under `-m`: its status
+/// is not drawn as one.
 fn answer_failed_assertion(
     config: &mut Config,
     method: &str,
@@ -15263,13 +15280,18 @@ fn answer_failed_assertion(
     answer: &str,
     said: (reqwest::StatusCode, Duration),
 ) -> Option<RequestOutcome> {
-    let say_held_status = |config: &Config| {
+    // Not the line of a request that is sent while this one is answered.
+    let held = config.held_line.take();
+    let say_what_stands = |config: &Config| {
+        if let Some(line) = &held {
+            say_request_line(config, line);
+        }
         if !config.silent {
             say_status(config, said.0, said.1, true);
         }
     };
     let (Some(mut rows), Some(mut mode)) = (failed_parameters(answer), config.param.clone()) else {
-        say_held_status(config);
+        say_what_stands(config);
         return None;
     };
     config.param = None;
@@ -15297,16 +15319,11 @@ fn answer_failed_assertion(
     }
     let mut writes = param_writes(given.into_iter().map(|(at, value)| (&rows[at], value)).collect());
     let asks = writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer();
-    if !asks {
-        say_held_status(config);
-    } else {
+    if asks {
         config.param = Some(mode);
         describe_parameters(config, &mut rows);
         mode = config.param.take().unwrap_or_default();
-        let ended = ask_parameters(&mut rows);
-        // The form stood where the status line goes.
-        say_held_status(config);
-        match ended {
+        match ask_parameters(&mut rows) {
             Ok(FormEnd::Write) => {
                 let typed = rows.iter().filter(|row| row.is_asked()).filter_map(|row| row.value().map(|value| (row, value)));
                 writes = param_writes(typed.collect());
@@ -15316,7 +15333,9 @@ fn answer_failed_assertion(
             Err(e) => errln!("warning: could not ask for the parameters: {}", e),
         }
     }
+    // Nothing is set: the `409` is the answer.
     if writes.is_empty() {
+        say_what_stands(config);
         config.param = Some(mode);
         return None;
     }
@@ -15327,8 +15346,9 @@ fn answer_failed_assertion(
         }
     }
 
-    // The assertion again, logged as the request it is.
-    say_request_line(config, &format_request_preview(method, uri, body));
+    // The assertion again. It is logged with what it answers now, or not
+    // yet, where that is asked about once more.
+    config.held_line = Some(held.unwrap_or_else(|| format_request_preview(method, uri, body)));
     mode.round += 1;
     let round = mode.round;
     config.param = Some(mode);
@@ -15337,6 +15357,14 @@ fn answer_failed_assertion(
         mode.round = round - 1;
     }
     Some(outcome)
+}
+
+/// The request line that was held back, where no status came to stand under
+/// it: it is said before the run says why.
+fn say_held_line(config: &mut Config) {
+    if let Some(line) = config.held_line.take() {
+        say_request_line(config, &line);
+    }
 }
 
 /// A request line of parameter mode, where the run's log is: stdout in
@@ -15946,6 +15974,7 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
         }
         Err(e) => {
             ticker.stop();
+            say_held_line(config);
             errln!();
             if e.is_timeout() {
                 errln!(
@@ -15980,8 +16009,8 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
         && (outfile.is_some() || config.bulk_silent || config.raw || config.ndjson || !is_tty);
 
     // Under `-m` a failed assertion is a question that was answered: what
-    // it lacks is asked for next, where its status line would stand, and the
-    // line is printed when that is done. See `answer_failed_assertion`.
+    // it lacks is asked for next, and the request is logged with the answer
+    // that stands when that is done. See `answer_failed_assertion`.
     let lacks = config.param.is_some()
         && status.as_u16() == 409
         && !config.quiet
@@ -15991,6 +16020,12 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
 
     // Print status. A quiet poll only speaks up when the status is an
     // error, so the abort that follows has a reason next to it.
+    if !lacks {
+        // The request line that was held back stands over its status.
+        if let Some(line) = config.held_line.take() {
+            ticker.interrupt(|| say_request_line(config, &line));
+        }
+    }
     if !config.silent && !lacks && (!config.quiet || status_is_error(status.as_u16())) {
         ticker.interrupt(|| say_status(config, status, elapsed, config.expect_falsy));
     }

@@ -1491,7 +1491,6 @@ api -m params.json PUT /assert @asserts.json
   whatever stdin is:
 
   ```
-  PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Jahnny"},…}
   ─── Add the missing values ────────────────────────────────────
   api/v1/people/com.heads.foo=123
     └──name:           "Jahnny"
@@ -1503,12 +1502,12 @@ api -m params.json PUT /assert @asserts.json
   ↑/↓ to move, tab for suggestions, enter to confirm, esc to skip
   ```
 
-  - **It stands where the assertion's status line would**, under its
-    request: a rule as wide as the terminal with `Add the missing values`
-    in it, and under it a tree of the records and their fields, one line a field with
-    its name and its value. The path of a record is said once, over its
-    fields. The status line (`└─HTTP/1.1 409
-    Conflict`) is printed when the form is gone.
+  - **While it is asked for, only the form is there**: a rule as wide as
+    the terminal with `Add the missing values` in it, and under it a tree
+    of the records and their fields, one line a field with its name and its
+    value. The path of a record is said once, over its fields. The request
+    of the assertion and its `409` are not in the log: the request is
+    logged when the form is gone, with the answer that stands (below).
   - **The cursor stands in the field that is typed in**, whose name is
     bold; the other fields are faded. It starts on the first field, also where a suggestion has filled
     it in: it is there to be confirmed.
@@ -1584,21 +1583,22 @@ api -m params.json PUT /assert @asserts.json
   - A path no value can be put at is one line, with the reason, and is not
     asked for: one behind an operator (`…~count`) or in a selector (`a ??
     b`), and one the server did not compare (its `message` is shown).
-- **A failed assertion is not an error under `-m`**: what it lacks is
-  asked for in the place of its status line, and its `409` is printed in
-  orange, as an answer that was asked for. A `400`, or any other status, is
-  red as ever.
+- **A `PUT /assert` is logged once, with the answer that stands.** Under
+  `-m` its request line is held back until that is known: the `200` of the
+  assertion that holds, also where it failed first and was sent again, or
+  the `409` where nothing more was set (the form was left with esc, or
+  there is no terminal and the file has no value for it). A `409` it got on
+  the way is not in the log. One that stands is printed in orange, as an
+  answer that was asked for; a `400`, or any other status, is red as ever.
 - **A secret is not shown.** A value the server masks (`********`), or
   whose type is a secret, has what is there, what is expected of it and
   what is typed drawn as the mask or as dots, and is the mask in the log
   of its write (`PUT <path> "********"`). The mask itself is never filled
   in or suggested.
-- **Every write is in the log**, as the request it is, and so is each
-  `PUT /assert` that follows:
+- **Every write is in the log**, as the request it is, in front of the
+  assertion it was written for:
 
   ```
-  PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Johnny"}}
-  └─HTTP/1.1 409 Conflict 0.02s
   PUT api/v1/people/com.heads.foo=123/name "Johnny"
   └─HTTP/1.1 200 OK 0.01s
   PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Johnny"}}
