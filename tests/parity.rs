@@ -14281,6 +14281,37 @@ fn param_mode_asks_for_the_members_of_an_object() {
     }
 }
 
+/// A field is edited as a line of an editor is: the arrows walk the cursor
+/// through a value that was filled in, and what is typed goes in where it
+/// stands.
+#[cfg(unix)]
+#[test]
+fn param_mode_edits_a_value_where_the_cursor_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/x/name":{"is not":null,"suggest":"Johnny"}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let server = RecordingServer::start();
+    let mut term = open_param_form(&server, d, &["-sm", "p.api"], 100, 30);
+    assert_eq!(param_typed(&param_form(&term, 100), "name"), "\"Johnny\"");
+    // Two to the left and a letter; to the start and a letter; to the end
+    // and a letter.
+    term.send(b"\x1b[D\x1b[DX");
+    term.send(b"\x1b[HY");
+    term.send(b"\x1b[FZ");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_typed(&param_form(&term, 100), "name"), "\"YJohnXnyZ\"", "{}", term.screen);
+    // One to the left and a backspace; two characters, a word back, and
+    // delete takes out the one behind the cursor.
+    term.send(b"\x1b[D\x7f");
+    term.send(b" a\x1bb\x1b[3~");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_typed(&param_form(&term, 100), "name"), "\"YJohnXn Z\"", "{}", term.screen);
+    term.send(b"\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(server.take()[1], "PUT /param/x/name \"YJohnXn Z\"");
+}
+
 /// A value that is an array or an object is written on one line as by hand,
 /// a blank behind each comma and colon, in the form's field and in what is
 /// said of it, and in the colours of the JSON it is. A list that is

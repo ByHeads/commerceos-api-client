@@ -14804,6 +14804,9 @@ struct ParamRow {
     note: Option<ParamNote>,
     /// The value as it is typed.
     text: String,
+    /// Where in `text` the cursor stands, as a byte of it. None is its end,
+    /// which is where it stands in a value that was filled in.
+    caret: Option<usize>,
 }
 
 /// The directives of a write envelope. In an assertion they stand where a
@@ -14918,7 +14921,101 @@ impl ParamRow {
     fn pick(&mut self, at: usize) {
         self.text = value_as_typed(&self.suggestions[at], self.secret || self.textual);
         self.picked = Some(at);
+        self.caret = None;
     }
+
+    /// Where the cursor stands in `text`, as a byte of it.
+    fn caret_at(&self) -> usize {
+        let mut at = self.caret.map_or(self.text.len(), |at| at.min(self.text.len()));
+        while !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+
+    /// The start of the word in front of `from`, and the end of the one
+    /// behind it: where alt+left and alt+right take the cursor.
+    fn word_start(&self, from: usize) -> usize {
+        let before = self.text[..from].trim_end_matches(|c: char| !c.is_alphanumeric());
+        before.char_indices().rev().find(|(_, c)| !c.is_alphanumeric()).map_or(0, |(at, c)| at + c.len_utf8())
+    }
+
+    fn word_end(&self, from: usize) -> usize {
+        let behind = &self.text[from..];
+        let skipped = behind.len() - behind.trim_start_matches(|c: char| !c.is_alphanumeric()).len();
+        let word = behind[skipped..].find(|c: char| !c.is_alphanumeric()).unwrap_or(behind.len() - skipped);
+        from + skipped + word
+    }
+
+    /// Put `typed` in where the cursor stands, and the cursor behind it.
+    fn insert(&mut self, typed: &str) {
+        let at = self.caret_at();
+        self.text.insert_str(at, typed);
+        self.caret = Some(at + typed.len());
+        self.picked = None;
+    }
+
+    /// Take out the bytes `from..to` of what is typed, and put the cursor
+    /// where they stood.
+    fn cut(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.text.replace_range(from..to, "");
+            self.picked = None;
+        }
+        self.caret = Some(from);
+    }
+
+    /// A key of the field as an editor reads it: the cursor is moved through
+    /// what is typed, and text is put in and taken out where it stands.
+    /// False for a key that is not the field's.
+    fn edit(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let by_word = ctrl || modifiers.contains(KeyModifiers::ALT);
+        let at = self.caret_at();
+        let before = || self.text[..at].chars().next_back().map_or(at, |c| at - c.len_utf8());
+        let behind = || self.text[at..].chars().next().map_or(at, |c| at + c.len_utf8());
+        match code {
+            KeyCode::Left if by_word => self.caret = Some(self.word_start(at)),
+            KeyCode::Right if by_word => self.caret = Some(self.word_end(at)),
+            // What a terminal sends for alt+left and alt+right.
+            KeyCode::Char('b') if modifiers == KeyModifiers::ALT => self.caret = Some(self.word_start(at)),
+            KeyCode::Char('f') if modifiers == KeyModifiers::ALT => self.caret = Some(self.word_end(at)),
+            KeyCode::Left => self.caret = Some(before()),
+            KeyCode::Right => self.caret = Some(behind()),
+            KeyCode::Home => self.caret = Some(0),
+            KeyCode::End => self.caret = None,
+            KeyCode::Char('a') if ctrl => self.caret = Some(0),
+            KeyCode::Char('e') if ctrl => self.caret = None,
+            KeyCode::Backspace if by_word => self.cut(self.word_start(at), at),
+            KeyCode::Char('w') if ctrl => self.cut(self.word_start(at), at),
+            KeyCode::Backspace => self.cut(before(), at),
+            KeyCode::Delete if by_word => self.cut(at, self.word_end(at)),
+            KeyCode::Char('d') if modifiers == KeyModifiers::ALT => self.cut(at, self.word_end(at)),
+            KeyCode::Delete => self.cut(at, behind()),
+            KeyCode::Char('k') if ctrl => self.cut(at, self.text.len()),
+            KeyCode::Char('u') if ctrl => self.cut(0, self.text.len()),
+            KeyCode::Char(c) if !ctrl && !modifiers.contains(KeyModifiers::ALT) => self.insert(c.encode_utf8(&mut [0; 4])),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// What of `text` is shown in `room` columns with the cursor at byte `caret`
+/// of it, and the column the cursor stands in. A text that fits is shown
+/// whole. Of one that does not, the part around the cursor is: its end where
+/// the cursor is at the end, as a value being typed is shown.
+fn shown_around_caret(text: &str, caret: usize, room: usize) -> (String, usize) {
+    let (before, behind) = text.split_at(caret.min(text.len()));
+    if str_width(text) <= room {
+        return (text.to_string(), str_width(before));
+    }
+    // What is behind the cursor has up to half of the room.
+    let for_behind = str_width(behind).min(room / 2);
+    let shown_before = fit_tail_to_width(before, room - for_behind);
+    let shown_behind = fit_to_width(behind, room - str_width(&shown_before));
+    let column = str_width(&shown_before);
+    (shown_before + &shown_behind, column)
 }
 
 /// `value` as it is typed for `ParamRow::value` to read the same value from.
@@ -14974,6 +15071,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             description,
             note: None,
             text: String::new(),
+            caret: None,
         };
         row.offer(suggested);
         // The alternatives of an `is in` are what the value can be.
@@ -15464,11 +15562,17 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
             // list, and an empty field that is not typed in has nothing.
             let suggested = row.picked.and_then(|at| row.suggestions.get(at));
             let quoted = row.textual && !row.secret && !suggested.is_some_and(|of| !of.is_string()) && (at == chosen || !typed.is_empty());
-            // A column is left for the cursor behind what is typed.
+            // A column is left for the cursor behind what is typed. Of a
+            // value too long for the line, the part the cursor is in is shown.
             let room = value_room.saturating_sub(1 + 2 * usize::from(quoted));
-            let cut = fit_tail_to_width(&typed, room);
+            let caret_chars = row.text[..row.caret_at()].chars().count();
+            let caret = typed.char_indices().nth(caret_chars).map_or(typed.len(), |(byte, _)| byte);
+            let caret = if at == chosen { caret } else { typed.len() };
+            let (cut, caret_column) = shown_around_caret(&typed, caret, room);
+            let fits = cut == typed;
             let value = if quoted { format!("\"{}\"", cut) } else { cut };
-            let plain = format!("  {}{}:{} {}", BRANCH, name, pad, value);
+            let lead = format!("  {}{}:{} ", BRANCH, name, pad);
+            let plain = format!("{}{}", lead, value);
             // On a terminal too narrow for a name and a value the line is cut.
             let line = if str_width(&plain) > width {
                 fit_to_width(&plain, width)
@@ -15476,21 +15580,22 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
                 // What is typed has the colours of the JSON it is, where it
                 // is JSON: a number, `true`, an array. A text has those of
                 // a string.
-                let is_json = !row.secret && !quoted && serde_json::from_str::<Value>(typed.trim()).is_ok();
+                let is_json = !row.secret && !quoted && fits && serde_json::from_str::<Value>(typed.trim()).is_ok();
                 let parts = match (quoted, is_json) {
                     (true, _) => vec![(value.clone(), Some(body_colour(BodyPiece::Text)))],
-                    (_, true) => json_painted(typed.trim_start()),
+                    (_, true) => json_painted(&typed),
                     _ => vec![(value.clone(), None)],
                 };
-                format!("  {}{}:{} {}", BRANCH.dimmed(), name.bold(), pad, fit_painted_tail(&parts, room + 2, coloured))
+                format!("  {}{}:{} {}", BRANCH.dimmed(), name.bold(), pad, fit_painted(&parts, room + 2, coloured))
             } else if coloured {
                 format!("  {}{}{}:{} {}\x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
             } else {
                 plain.clone()
             };
             if at == chosen {
-                // In a text the cursor stands in front of the closing quote.
-                column = (str_width(&plain) - usize::from(quoted)).min(width);
+                // In a text the cursor stands behind the opening quote, and
+                // at its end in front of the closing one.
+                column = (str_width(&lead) + usize::from(quoted) + caret_column).min(width);
             }
             units.push(line);
         }
@@ -15691,10 +15796,10 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
         match event::read() {
             Err(e) => break Err(e),
             Ok(Event::Paste(text)) => {
-                row.text.extend(text.chars().filter(|c| !c.is_control()));
-                row.picked = None;
+                let pasted: String = text.chars().filter(|c| !c.is_control()).collect();
+                row.insert(&pasted);
             }
-            Ok(Event::Key(key)) if key.kind == event::KeyEventKind::Press => {
+            Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let place = asked.iter().position(|at| *at == chosen).unwrap_or(0);
                 match key.code {
@@ -15718,19 +15823,11 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
                         let next = row.picked.map_or(count - 1, |at| (at + count - 1) % count);
                         row.pick(next);
                     }
-                    KeyCode::Backspace => {
-                        row.text.pop();
-                        row.picked = None;
+                    // Any other key is the field's, which is edited as a
+                    // line of an editor is.
+                    code => {
+                        row.edit(code, key.modifiers);
                     }
-                    KeyCode::Char('u') if ctrl => {
-                        row.text.clear();
-                        row.picked = None;
-                    }
-                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                        row.text.push(c);
-                        row.picked = None;
-                    }
-                    _ => {}
                 }
             }
             Ok(_) => {}
@@ -39695,6 +39792,91 @@ PUT /flags/open true   > /tmp/f.json
         let mut row = rows[0].clone();
         row.text = " 42 ".to_string();
         assert_eq!(row.value(), Some(json!(" 42 ")));
+    }
+
+    #[test]
+    fn a_field_of_the_parameter_form_is_edited_as_a_line_of_an_editor() {
+        let mut row = failed_parameters(FAILED).unwrap().remove(0);
+        row.textual = true;
+        row.suggestions = vec![json!("Martin Törnwall"), json!("Anna Wester")];
+        row.pick(0);
+        let none = KeyModifiers::NONE;
+        let mut keys = |row: &mut ParamRow, keys: &[(KeyCode, KeyModifiers)]| {
+            for (code, modifiers) in keys {
+                assert!(row.edit(*code, *modifiers), "{code:?}");
+            }
+            (row.text.clone(), row.caret_at())
+        };
+        // A value that was filled in has the cursor at its end.
+        assert_eq!(row.caret_at(), "Martin Törnwall".len());
+        // Left and right walk through it, a character at a time, also one
+        // of several bytes, and stop at its ends.
+        let left = (KeyCode::Left, none);
+        let right = (KeyCode::Right, none);
+        assert_eq!(keys(&mut row, &[left; 6]).1, "Martin Tö".len());
+        assert_eq!(keys(&mut row, &[left]).1, "Martin T".len());
+        assert_eq!(keys(&mut row, &[right, right]).1, "Martin Tör".len());
+        // Moving the cursor leaves the suggestion what it is.
+        assert_eq!(row.picked, Some(0));
+        // What is typed goes in where the cursor stands, and backspace and
+        // delete take out what is in front of it and behind it.
+        assert_eq!(keys(&mut row, &[(KeyCode::Char('x'), none)]), ("Martin Törxnwall".to_string(), "Martin Törx".len()));
+        assert_eq!(row.picked, None);
+        assert_eq!(keys(&mut row, &[(KeyCode::Backspace, none), (KeyCode::Backspace, none)]).0, "Martin Tönwall");
+        assert_eq!(keys(&mut row, &[(KeyCode::Delete, none)]), ("Martin Töwall".to_string(), "Martin Tö".len()));
+        // Home and end, and ctrl+a and ctrl+e.
+        assert_eq!(keys(&mut row, &[(KeyCode::Home, none)]).1, 0);
+        assert_eq!(keys(&mut row, &[left, (KeyCode::Backspace, none)]), ("Martin Töwall".to_string(), 0));
+        assert_eq!(keys(&mut row, &[(KeyCode::End, none)]).1, "Martin Töwall".len());
+        assert_eq!(keys(&mut row, &[right, (KeyCode::Delete, none)]).1, "Martin Töwall".len());
+        assert_eq!(keys(&mut row, &[(KeyCode::Char('a'), KeyModifiers::CONTROL)]).1, 0);
+        assert_eq!(keys(&mut row, &[(KeyCode::Char('e'), KeyModifiers::CONTROL)]).1, "Martin Töwall".len());
+        // By the word, with alt or ctrl.
+        let alt = KeyModifiers::ALT;
+        assert_eq!(keys(&mut row, &[(KeyCode::Left, alt)]).1, "Martin ".len());
+        assert_eq!(keys(&mut row, &[(KeyCode::Char('b'), alt)]).1, 0);
+        assert_eq!(keys(&mut row, &[(KeyCode::Right, KeyModifiers::CONTROL)]).1, "Martin".len());
+        assert_eq!(keys(&mut row, &[(KeyCode::Char('f'), alt)]).1, "Martin Töwall".len());
+        assert_eq!(keys(&mut row, &[(KeyCode::Char('w'), KeyModifiers::CONTROL)]), ("Martin ".to_string(), "Martin ".len()));
+        assert_eq!(keys(&mut row, &[(KeyCode::Home, none), (KeyCode::Delete, alt)]), (" ".to_string(), 0));
+        // Ctrl+k takes out what is behind the cursor, ctrl+u all of it.
+        row.pick(1);
+        assert_eq!(keys(&mut row, &[(KeyCode::Left, alt), (KeyCode::Char('k'), KeyModifiers::CONTROL)]).0, "Anna ");
+        assert_eq!(keys(&mut row, &[(KeyCode::Char('u'), KeyModifiers::CONTROL)]), (String::new(), 0));
+        // A paste goes in where the cursor stands.
+        row.insert("ac");
+        row.edit(KeyCode::Left, none);
+        row.insert("b");
+        assert_eq!((row.text.as_str(), row.caret_at()), ("abc", 2));
+        // A key that is not the field's is not taken.
+        assert!(!row.edit(KeyCode::F(5), none) && !row.edit(KeyCode::Char('x'), KeyModifiers::CONTROL));
+
+        // The cursor is drawn where it stands: behind the opening quote of
+        // a text, and in front of the closing one at its end.
+        let mut rows = failed_parameters(FAILED).unwrap();
+        rows[0].textual = true;
+        rows[0].text = "Johnny".to_string();
+        let column = |rows: &[ParamRow]| param_form_lines(rows, 0, 100, 40).2;
+        assert_eq!(column(&rows), str_width("  └──name:   \"Johnny"));
+        rows[0].caret = Some(2);
+        assert_eq!(column(&rows), str_width("  └──name:   \"Jo"));
+        rows[0].caret = Some(0);
+        assert_eq!(column(&rows), str_width("  └──name:   \""));
+
+        // Of a value too long for its line the part the cursor is in is
+        // shown: its end, its start, or what is around the cursor.
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        assert_eq!(shown_around_caret(long, long.len(), 10), ("…rstuvwxyz".to_string(), 10));
+        assert_eq!(shown_around_caret(long, 0, 10), ("abcdefghi…".to_string(), 0));
+        assert_eq!(shown_around_caret(long, 13, 10), ("…jklmnopq…".to_string(), 5));
+        assert_eq!(shown_around_caret(long, 25, 10), ("…qrstuvwxyz".chars().take(1).chain("rstuvwxyz".chars()).collect::<String>(), 9));
+        assert_eq!(shown_around_caret("short", 2, 10), ("short".to_string(), 2));
+        for caret in 0..=long.len() {
+            for room in 1..30 {
+                let (shown, column) = shown_around_caret(long, caret, room);
+                assert!(str_width(&shown) <= room.max(1) && column <= str_width(&shown), "{caret} {room}: {shown}");
+            }
+        }
     }
 
     #[test]

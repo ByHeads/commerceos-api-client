@@ -1564,6 +1564,13 @@ api -m params.json PUT /assert @asserts.json
     an empty field is still not written. Any other value is JSON where what
     is typed is JSON (`42`, `true`, `{"a": 1}`), in the colours of that
     JSON, and text otherwise. `ctrl+u` empties the field.
+  - **A field is edited as a line of an editor is.** `←`/`→` walk the
+    cursor through what is there, a value that was filled in too, and what
+    is typed or pasted goes in where it stands. `home`/`end` (`ctrl+a`,
+    `ctrl+e`) go to its ends, `alt+←`/`alt+→` (or `ctrl`) go by the word,
+    `backspace` and `delete` take out a character, `ctrl+w` the word in
+    front, `ctrl+k` what is behind the cursor and `ctrl+u` all of it. Of a
+    value too long for its line the part the cursor is in is shown.
   - **An array or an object is on one line**, a blank behind each comma
     and colon (`["Ann", "Bob"]`), in the colours of the JSON it is. One
     that is suggested and confirmed is written as the value it is, also
