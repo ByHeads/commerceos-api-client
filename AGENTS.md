@@ -1607,7 +1607,8 @@ api -m params.json PUT /assert @asserts.json
   `-m` without a file does nothing there.
 - **`-m` may stand in front of what is run.** A word behind it is the
   parameters file only when it is named `.json`: `api -sm seed.api` runs
-  `seed.api`. `--param=<file>` is a file whatever its name.
+  `seed.api`. `--param=<file>` is a file whatever its name. Among other
+  short options it stands anywhere: `-smf`, `-sfm` and `-msf` are the same.
 - It needs a file to run or a request: `api -m` alone is an error. The
   interactive prompt has no parameter mode yet.
 - It is not a `set` setting: like `-p`, it is for the reader of a run.

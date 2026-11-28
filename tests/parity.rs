@@ -13900,8 +13900,16 @@ fn param_mode_is_given_as_an_option_with_or_without_a_file() {
         assert_eq!(ran.sent, [assert_a, "GET /after"], "{args:?}");
     }
     // With `-f` the 409 ends the run as it does without `-m`.
-    let ran = run_in(&server, d, &["-sfm", "p.api"]);
-    assert_eq!((ran.code, ran.sent.len()), (Some(1), 1), "{}", ran.stderr);
+    // An option behind `-m` in one group is an option, not its file.
+    for args in [&["-sfm", "p.api"][..], &["-smf", "p.api"], &["-mfs", "p.api"]] {
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, args);
+        assert_eq!((ran.code, ran.sent.len()), (Some(1), 1), "{args:?}: {}", ran.stderr);
+    }
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-smf", "a.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.sent, answered);
 
     // A `.json` file behind it is the parameters file, and `--param=` a file
     // whatever its name.

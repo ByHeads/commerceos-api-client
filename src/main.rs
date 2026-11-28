@@ -5059,10 +5059,57 @@ impl Drop for ClipboardGuard {
     }
 }
 
+/// The words of the command line, with a `-m` that stands among other short
+/// options taken out of them: `-smf` is `-sf -m`.
+///
+/// `-m` may have a file behind it, so to clap whatever follows it in a group
+/// is that file: `-smf seed.api` would be `-s` with the parameters file `f`.
+/// What follows is options where every letter of it is one, up to the first
+/// that takes a value (`-smk KEY`), and a file otherwise (`-mparams.json`).
+/// Nothing behind a `--` is an option.
+fn ungroup_param_option(words: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    const SWITCHES: &str = "vsrixapfdmh";
+    const WITH_VALUE: &str = "btkc";
+    let mut out = Vec::with_capacity(words.len() + 1);
+    let mut options = true;
+    for (at, word) in words.into_iter().enumerate() {
+        let group = word.to_str().filter(|text| options && at > 0 && text.len() > 2 && text.starts_with('-') && !text.starts_with("--"));
+        options &= word != "--";
+        let Some(group) = group else {
+            out.push(word);
+            continue;
+        };
+        let letters = &group[1..];
+        // The `-m` that is no value of an option in front of it.
+        let before = letters.find(|c| WITH_VALUE.contains(c) || c == 'm');
+        let Some(place) = before.filter(|place| letters[*place..].starts_with('m')) else {
+            out.push(word);
+            continue;
+        };
+        let rest = &letters[place + 1..];
+        let named = rest.find(|c| WITH_VALUE.contains(c)).map_or(rest, |end| &rest[..end]);
+        let are_options = !rest.is_empty() && named.chars().all(|c| SWITCHES.contains(c));
+        if !are_options {
+            out.push(word);
+            continue;
+        }
+        // `-m` goes behind the group, where its file can follow it. Where
+        // the group ends in an option that takes the next word, it goes in
+        // front, and has no file.
+        let others: std::ffi::OsString = format!("-{}{}", &letters[..place], rest).into();
+        if named.len() < rest.len() {
+            out.extend(["-m".into(), others]);
+        } else {
+            out.extend([others, "-m".into()]);
+        }
+    }
+    out
+}
+
 fn main() {
     install_panic_hook();
     let _clipboard = ClipboardGuard;
-    let mut args = match Args::try_parse() {
+    let mut args = match Args::try_parse_from(ungroup_param_option(std::env::args_os().collect())) {
         Ok(args) => args,
         Err(e) => {
             // Help and version are "success" errors in clap — print them normally
@@ -39624,6 +39671,31 @@ PUT /flags/open true   > /tmp/f.json
         let mut row = rows[0].clone();
         row.text = " 42 ".to_string();
         assert_eq!(row.value(), Some(json!(" 42 ")));
+    }
+
+    #[test]
+    fn a_param_option_among_other_short_options_takes_none_of_them_for_its_file() {
+        let ungrouped = |words: &[&str]| -> Vec<String> {
+            let words = std::iter::once("api").chain(words.iter().copied()).map(Into::into).collect();
+            ungroup_param_option(words).into_iter().skip(1).map(|word| word.into_string().unwrap()).collect()
+        };
+        // The options behind `-m` in its group are options.
+        assert_eq!(ungrouped(&["-smf", "seed.api"]), ["-sf", "-m", "seed.api"]);
+        assert_eq!(ungrouped(&["-mf", "seed.api"]), ["-f", "-m", "seed.api"]);
+        // A parameters file behind the group is still the file of `-m`.
+        assert_eq!(ungrouped(&["-mfs", "a.json", "seed.api"]), ["-fs", "-m", "a.json", "seed.api"]);
+        // One that takes a value keeps it, written behind it or as the next word.
+        assert_eq!(ungrouped(&["-smk", "KEY", "x.api"]), ["-m", "-sk", "KEY", "x.api"]);
+        assert_eq!(ungrouped(&["-smfkmykey"]), ["-m", "-sfkmykey"]);
+        // As it was: `-m` last in its group, alone, and with its file.
+        for words in [&["-sfm", "seed.api"][..], &["-m", "seed.api"], &["-sm", "a.json"], &["-mparams.json"], &["-smp.json"], &["--param", "f"]] {
+            assert_eq!(ungrouped(words), words, "{words:?}");
+        }
+        // An `m` that is the value of an option in front of it, or of a word
+        // that is no option, is no `-m`.
+        for words in [&["-kmf"][..], &["-cmf", "x.api"], &["--", "-smf"], &["PUT", "/x", "-smf-"]] {
+            assert_eq!(ungrouped(words), words, "{words:?}");
+        }
     }
 
     #[test]
