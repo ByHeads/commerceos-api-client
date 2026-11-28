@@ -15633,6 +15633,15 @@ const PARAM_TITLE: &str = "Add the missing values";
 /// dimmed lines of the tree.
 const FADED_FG: &str = "\x1b[38;5;248m";
 
+/// The rows that stand above the cursor when a terminal is `width` columns
+/// wide and has folded what was drawn for a wider one: lines of `widths`
+/// columns each, the cursor on `line` of them, at `column`.
+fn rows_above_when_folded(widths: &[usize], line: usize, column: usize, width: usize) -> usize {
+    let width = width.max(1);
+    let folded = |columns: &usize| columns.div_ceil(width).max(1);
+    widths.iter().take(line).map(folded).sum::<usize>() + column / width
+}
+
 /// Ask for the values, in a form on the terminal: drawn on stderr, with the
 /// keys read from the terminal whatever stdin is. It is taken away again
 /// when it ends, and the run's log goes on where it was.
@@ -15651,11 +15660,20 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
     terminal::enable_raw_mode()?;
     let _ = execute!(screen, EnableBracketedPaste);
 
-    // How many lines of the form stand above the cursor.
+    // How many lines of the form stand above the cursor, and what was
+    // drawn: how wide each line is, and the terminal it was drawn for.
     let mut above = 0u16;
+    let mut drawn: (Vec<usize>, usize, usize, u16) = (Vec::new(), 0, 0, 0);
     let end = loop {
         let (width, height) = terminal::size().unwrap_or((80, 24));
         let (lines, line, column) = param_form_lines(rows, chosen, width as usize, height as usize);
+        // A terminal that was made narrower has folded the lines that no
+        // longer fit, the rule first of all: the form is higher than it was
+        // drawn.
+        if width < drawn.3 {
+            above = rows_above_when_folded(&drawn.0, drawn.1, drawn.2, width as usize) as u16;
+        }
+        drawn = (lines.iter().map(|line| str_width(&visible_text(line))).collect(), line, column, width);
         if above > 0 {
             queue!(screen, cursor::MoveUp(above))?;
         }
@@ -15719,6 +15737,11 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
         }
     };
 
+    // As it stands now, where the terminal changed while the form was left.
+    let width = terminal::size().map_or(drawn.3, |(width, _)| width);
+    if width < drawn.3 {
+        above = rows_above_when_folded(&drawn.0, drawn.1, drawn.2, width as usize) as u16;
+    }
     if above > 0 {
         let _ = queue!(screen, cursor::MoveUp(above));
     }
@@ -39671,6 +39694,24 @@ PUT /flags/open true   > /tmp/f.json
         let mut row = rows[0].clone();
         row.text = " 42 ".to_string();
         assert_eq!(row.value(), Some(json!(" 42 ")));
+    }
+
+    #[test]
+    fn a_form_in_a_terminal_made_narrower_is_as_high_as_its_folded_lines() {
+        // A rule of 100 columns, a path, two fields and the keys, the
+        // cursor on the first field.
+        let widths = [100, 31, 12, 20, 0, 63];
+        assert_eq!(rows_above_when_folded(&widths, 2, 12, 100), 2);
+        // At 80 columns the rule is two rows, at 40 three.
+        assert_eq!(rows_above_when_folded(&widths, 2, 12, 80), 3);
+        assert_eq!(rows_above_when_folded(&widths, 2, 12, 40), 4);
+        // Narrower than the path, and than where the cursor stands.
+        assert_eq!(rows_above_when_folded(&widths, 2, 12, 30), 4 + 2);
+        assert_eq!(rows_above_when_folded(&widths, 2, 12, 10), 10 + 4 + 1);
+        // An empty line is a row, and a width of nothing is not divided by.
+        assert_eq!(rows_above_when_folded(&widths, 5, 0, 50), 2 + 1 + 1 + 1 + 1);
+        assert_eq!(rows_above_when_folded(&widths, 1, 0, 0), 100);
+        assert_eq!(rows_above_when_folded(&[], 0, 0, 80), 0);
     }
 
     #[test]
