@@ -1492,10 +1492,12 @@ api -m params.json PUT /assert @asserts.json
 
   ```
   PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Jahnny"},…}
-  └──Requires input:
-  └──api/v1/people/com.heads.foo=123
-     └──name            Jahnny
-     └──personalNumber
+  ┌─ Requires input ───────────────────────────────────────────┐
+  │ Add the missing values                                     │
+  │ └──api/v1/people/com.heads.foo=123                         │
+  │    └──name            Jahnny                               │
+  │    └──personalNumber                                       │
+  └────────────────────────────────────────────────────────────┘
 
   The name of the agent
   was "Johnny", needs to be "Jahnny"
@@ -1504,12 +1506,13 @@ api -m params.json PUT /assert @asserts.json
   ```
 
   - **It stands where the assertion's status line would**, under its
-    request: `Requires input:`, in orange, and a tree of the records and their
-    fields, one line a field with its name and its value. The path of a
-    record is said once, over its fields. The status line (`└─HTTP/1.1 409
+    request: a box with `Requires input` in its border, in orange, and in
+    it a tree of the records and their fields, one line a field with its
+    name and its value. The path of a record is said once, over its fields.
+    A terminal too small for the box has the tree alone. The status line (`└─HTTP/1.1 409
     Conflict`) is printed when the form is gone.
   - **The cursor stands in the field that is typed in**, whose name is
-    bold. It starts on the first field, also where a suggestion has filled
+    bold; the other fields are faded. It starts on the first field, also where a suggestion has filled
     it in: it is there to be confirmed.
   - **Under the tree stands what there is to say of that one field**, and
     it changes as the cursor moves: what the field is, then what it was and
@@ -1558,6 +1561,10 @@ api -m params.json PUT /assert @asserts.json
     `42` is the text `"42"`. Any other value is JSON where what is typed is
     JSON (`42`, `true`, `{"a": 1}`) and text otherwise. `ctrl+u` empties
     the field.
+  - **An array or an object is on one line**, a blank behind each comma
+    and colon (`["Ann", "Bob"]`), in the colours of the JSON it is. One
+    that is suggested and confirmed is written as the value it is, also
+    where the type is a string.
   - **Enter confirms a field and goes on to the next.** On the last field
     it writes every value that is filled in, in the order of the form, and
     the assertion is sent again. A field left empty is not written. What is

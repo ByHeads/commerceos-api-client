@@ -13963,13 +13963,35 @@ fn open_param_form(server: &RecordingServer, dir: &Path, args: &[&str], cols: u1
     term
 }
 
-/// The lines of the form that is on the screen, from its `Requires input:`
-/// down, without the blanks at the end of a line and without its empty lines.
+/// The lines of the form that is on the screen, from the top of its box
+/// down, without the blanks at the end of a line and without its empty
+/// lines. What stands in the box is given without the box: its top border
+/// as the title in it, its lines without their borders, and its bottom
+/// border not at all.
 #[cfg(unix)]
 fn param_form(term: &pty::Prompt, cols: u16) -> Vec<String> {
     let rows = pty::rows(&term.screen, cols as usize);
-    let top = rows.iter().rposition(|row| row.contains("Requires input:")).expect("a form");
-    rows[top..].iter().map(|row| row.trim_end().to_string()).filter(|row| !row.is_empty()).collect()
+    // A terminal too small for the box has the tree alone.
+    let of_tree = |row: &String| row.starts_with("└──") || row.starts_with("   └──");
+    let top = rows.iter().rposition(|row| row.starts_with("┌─ Requires input ")).unwrap_or_else(|| {
+        let mut top = rows.iter().rposition(of_tree).expect("a form");
+        while top > 0 && of_tree(&rows[top - 1]) {
+            top -= 1;
+        }
+        top
+    });
+    let unboxed = |row: &String| -> Option<String> {
+        let row = row.trim_end();
+        if row.starts_with('┌') {
+            return Some(row.trim_end_matches('┐').trim_end_matches('─').trim_end().to_string());
+        }
+        if row.starts_with('└') && row.ends_with('┘') {
+            return None;
+        }
+        let held = row.strip_prefix("│ ").and_then(|row| row.strip_suffix('│')).unwrap_or(row);
+        Some(held.trim_end().to_string())
+    };
+    rows[top..].iter().filter_map(unboxed).filter(|row| !row.is_empty()).collect()
 }
 
 /// What is typed for the field `name`.
@@ -14010,8 +14032,8 @@ fn param_seen(term: &mut pty::Prompt, server: &RecordingServer, count: usize) {
 const PARAM_KEYS: &str = "↑/↓ to move, tab for suggestions, enter to confirm, esc to skip";
 
 /// At a terminal the values an assertion lacks are asked for in a form that
-/// stands where the status line of the assertion would: `Requires input:`,
-/// and under it a tree of the records and their fields. Under the tree
+/// stands where the status line of the assertion would: a box with the
+/// title `Requires input`, and in it a tree of the records and their fields. Under the tree
 /// stands what the field the cursor is on is (`~metadata`), what it was and
 /// what it needs to be, and that changes as the cursor moves. The
 /// suggestion of each is filled in, `tab` goes through several, a text is
@@ -14036,7 +14058,8 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(
         form,
         [
-            "└──Requires input:",
+            "┌─ Requires input",
+            "Add the missing values",
             "└──api/v1/param/x",
             "   └──name     Johnny",
             "   └──age",
@@ -14057,7 +14080,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     // under its request: no `409` is said while it is asked for.
     let rows = pty::rows(&term.screen, 100);
     let asked = rows.iter().position(|row| row.starts_with("PUT /assert {")).unwrap();
-    let top = rows.iter().position(|row| row.contains("Requires input:")).unwrap();
+    let top = rows.iter().position(|row| row.contains("Requires input")).unwrap();
     assert!(asked < top && rows[asked..top].iter().all(|row| !row.contains("HTTP/1.1")), "{rows:#?}");
     assert!(rows[top - 1].ends_with("\"api/v1/param/unread\":{\"is\":1}}"), "{rows:#?}");
     assert!(!pty::plain(&term.screen).contains("409"), "{}", term.screen);
@@ -14074,8 +14097,14 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         term.screen
     );
     assert!(term.screen.contains(&format!("\x1b[2m{PARAM_KEYS}\x1b[0m")), "{:?}", term.screen);
-    // The title is orange, as the status of an answer that was asked for.
-    assert!(term.screen.contains("\x1b[2m└──\x1b[0m\x1b[38;5;208mRequires input:\x1b[0m"), "{:?}", term.screen);
+    // The title stands in the border of the box and is orange, as the
+    // status of an answer that was asked for. The border is dimmed.
+    assert!(term.screen.contains("\x1b[2m┌─ \x1b[0m\x1b[38;5;208mRequires input\x1b[0m\x1b[2m ─"), "{:?}", term.screen);
+    assert!(term.screen.contains("\x1b[2m│ \x1b[0mAdd the missing values"), "{:?}", term.screen);
+    // The fields the cursor is not on are faded.
+    assert!(term.screen.contains("\x1b[38;5;248mage"), "{:?}", term.screen);
+    assert!(term.screen.contains("\x1b[38;5;248mkind     one\x1b[0m"), "{:?}", term.screen);
+    assert!(!term.screen.contains("\x1b[38;5;248mname"), "{:?}", term.screen);
     // Nothing was written yet, and what was asked about the values is no
     // request of the run's log.
     assert_eq!(server.seen(), 1);
@@ -14159,7 +14188,8 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(
         form,
         [
-            "└──Requires input:",
+            "┌─ Requires input",
+            "Add the missing values",
             "└──api/v1/param/y",
             "   └──refused",
             "└──api/v1/param/list~count  not a path a value is written to",
@@ -14204,7 +14234,8 @@ fn param_mode_asks_for_the_members_of_an_object() {
     assert_eq!(
         form,
         [
-            "└──Requires input:",
+            "┌─ Requires input",
+            "Add the missing values",
             "└──api/v1/param/record",
             "   └──name    Johnny",
             "   └──flag    true",
@@ -14227,8 +14258,9 @@ fn param_mode_asks_for_the_members_of_an_object() {
     assert!(shown.contains("PUT api/v1/param/record {\"name\":\"Jo\",\"secret\":\"********\"}"), "{shown}");
     let form = param_form(&term, 100);
     assert_eq!(
-        form[..4],
-        ["└──Requires input:", "└──api/v1/param/record", "   └──flag  true", "The flag of the thing"],
+        form[..5],
+        ["┌─ Requires input",
+            "Add the missing values", "└──api/v1/param/record", "   └──flag  true", "The flag of the thing"],
         "{form:#?}"
     );
     term.send(b"\r");
@@ -14255,6 +14287,47 @@ fn param_mode_asks_for_the_members_of_an_object() {
     }
 }
 
+/// A value that is an array or an object is written on one line as by hand,
+/// a blank behind each comma and colon, in the form's field and in what is
+/// said of it, and in the colours of the JSON it is. A list that is
+/// suggested for a text is written as the list it is.
+#[cfg(unix)]
+#[test]
+fn param_mode_draws_an_array_as_the_json_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/x/name":{"is":["Jahnny","Bahnny",{"n":1}]},"api/v1/param/x/age":{"is not":null}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let server = RecordingServer::start();
+    let mut term = open_param_form(&server, d, &["-sm", "p.api"], 100, 30);
+    let form = param_form(&term, 100);
+    assert_eq!(
+        form,
+        [
+            "┌─ Requires input",
+            "Add the missing values",
+            "└──api/v1/param/x",
+            "   └──name  [\"Jahnny\", \"Bahnny\", {\"n\": 1}]",
+            "   └──age",
+            "The name of the thing",
+            "was null, needs to be [\"Jahnny\", \"Bahnny\", {\"n\": 1}]",
+            PARAM_KEYS,
+        ],
+        "{}",
+        term.screen
+    );
+    let (bracket, text, r) = ("\x1b[38;5;245m", "\x1b[38;5;114m", "\x1b[0m");
+    let painted = format!("{bracket}[{r}{text}\"Jahnny\"{r}, {text}\"Bahnny\"{r}, {bracket}{{{r}");
+    assert_eq!(term.screen.matches(&painted).count(), 2, "{:?}", term.screen);
+    // On another field it is faded, as every field the cursor is not on.
+    term.send(b"\x1b[B");
+    term.pump(Duration::from_millis(300));
+    assert!(term.screen.contains("\x1b[38;5;248mname  [\"Jahnny\", \"Bahnny\", {\"n\": 1}]\x1b[0m"), "{:?}", term.screen);
+    term.send(b"7\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(server.take(), [asserted, "PUT /param/x/name [\"Jahnny\",\"Bahnny\",{\"n\":1}]", "PUT /param/x/age 7", asserted]);
+}
+
 /// A form that is answered until the assertion holds: the run goes on, and
 /// under `-f` a form that is left ends it with the 409.
 #[cfg(unix)]
@@ -14274,8 +14347,9 @@ fn param_mode_goes_on_when_the_assertion_holds() {
     assert_eq!(server.seen(), 3);
     let form = param_form(&term, 100);
     assert_eq!(
-        form[..4],
-        ["└──Requires input:", "└──api/v1/param/x", "   └──flag", "The flag of the thing"],
+        form[..5],
+        ["┌─ Requires input",
+            "Add the missing values", "└──api/v1/param/x", "   └──flag", "The flag of the thing"],
         "{form:#?}"
     );
     term.send(b"true\r");
@@ -14317,13 +14391,14 @@ fn param_mode_shows_nothing_of_a_secret() {
     let d = dir.path();
     let asserted = r#"PUT /assert {"api/v1/param/x/secret":{"is":"hunter2"}}"#;
     std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
-    // Outside silent batch mode the log is no tree for the form to hang in.
+    // Outside silent batch mode the form is the same box.
     let mut term = open_param_form(&server, d, &["-m", "p.api"], 100, 30);
     let form = param_form(&term, 100);
     assert_eq!(
-        form[..5],
+        form[..6],
         [
-            "Requires input:",
+            "┌─ Requires input",
+            "Add the missing values",
             "└──api/v1/param/x",
             "   └──secret  •••••••",
             "The secret of the thing",
@@ -14333,7 +14408,7 @@ fn param_mode_shows_nothing_of_a_secret() {
     );
     term.send(b"\x15s3");
     term.pump(Duration::from_millis(300));
-    assert_eq!(param_form(&term, 100)[2], "   └──secret  ••");
+    assert_eq!(param_form(&term, 100)[3], "   └──secret  ••");
     // Nothing of a secret is coloured as a value is: its kind is not shown.
     assert!(term.screen.contains("\r\nwas ********, needs to be ********\r\n"), "{:?}", term.screen);
     term.send(b"\r");
@@ -14357,8 +14432,9 @@ fn param_mode_shows_what_the_assertion_says_of_a_value() {
     let mut term = open_param_form(&server, dir.path(), &["-sm", "p.api"], 100, 30);
     let form = param_form(&term, 100);
     assert_eq!(
-        form[..6],
-        ["└──Requires input:", "└──api/v1/param/x", "   └──told", "   └──name", "   └──marked", "Why the told is asked for"],
+        form[..7],
+        ["┌─ Requires input",
+            "Add the missing values", "└──api/v1/param/x", "   └──told", "   └──name", "   └──marked", "Why the told is asked for"],
         "{}",
         term.screen
     );
@@ -14392,7 +14468,8 @@ fn param_mode_offers_the_alternatives_of_a_value() {
     assert_eq!(
         form,
         [
-            "└──Requires input:",
+            "┌─ Requires input",
+            "Add the missing values",
             "└──api/v1/param/x",
             "   └──name",
             "   └──flag",
@@ -14480,7 +14557,8 @@ fn param_mode_reads_what_the_directives_of_an_assertion_answered() {
     assert_eq!(
         form,
         [
-            "└──Requires input:",
+            "┌─ Requires input",
+            "Add the missing values",
             "└──api/v1/param/x",
             "   └──chain",
             "   └──name   pbx",
@@ -14564,7 +14642,10 @@ fn param_mode_fits_its_form_to_the_terminal() {
         // nothing of an earlier frame was left behind.
         let all = pty::rows(&term.screen, cols as usize);
         assert_eq!(all.iter().filter(|row| row.contains("↑/↓ to move")).count(), 1, "{size}\n{all:#?}");
-        assert_eq!(all.iter().filter(|row| row.contains("Requires input")).count(), 1, "{size}\n{all:#?}");
+        let boxed = usize::from(form[0].starts_with('┌'));
+        assert_eq!(boxed, usize::from(rows > 8), "{size}");
+        assert_eq!(all.iter().filter(|row| row.contains("Requires input")).count(), boxed, "{size}\n{all:#?}");
+        assert_eq!(all.iter().filter(|row| row.starts_with('└') && row.ends_with('┘')).count(), boxed, "{size}\n{all:#?}");
         term.send(b"\x1b");
         assert_eq!(param_run_ended(&mut term), Some(true), "{size}");
         let after = pty::rows(&term.screen, cols as usize).join("\n");
