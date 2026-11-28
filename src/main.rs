@@ -15017,7 +15017,9 @@ fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
         }
         let kind = text("type").unwrap_or("").to_ascii_lowercase();
         row.secret |= kind.contains("secret");
-        row.textual = kind.contains("string");
+        // A text, or one of a few: the literals of an enum are strings.
+        let literals = type_alternatives(text("type").unwrap_or(""));
+        row.textual = kind.contains("string") || literals.first().is_some_and(Value::is_string);
         // A type of a few values offers them, where the assertion does not
         // say what the value is to be.
         let chosen_for_it = row.expected.iter().any(|(key, _)| key == "is" || key == "is in");
@@ -15409,26 +15411,39 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
             let pad = " ".repeat(name_width.saturating_sub(str_width(&name)));
             let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
             let typed = collapse_newlines_for_log(&typed);
+            // A text is drawn in the quotes of the string it is written as.
+            // They are not typed and can't be left out: the type says what
+            // the value is. A list that was suggested for a text is the
+            // list, and an empty field that is not typed in has nothing.
+            let suggested = row.picked.and_then(|at| row.suggestions.get(at));
+            let quoted = row.textual && !row.secret && !suggested.is_some_and(|of| !of.is_string()) && (at == chosen || !typed.is_empty());
             // A column is left for the cursor behind what is typed.
-            let room = value_room.saturating_sub(1);
-            let value = fit_tail_to_width(&typed, room);
+            let room = value_room.saturating_sub(1 + 2 * usize::from(quoted));
+            let cut = fit_tail_to_width(&typed, room);
+            let value = if quoted { format!("\"{}\"", cut) } else { cut };
             let plain = format!("  {}{}{}  {}", BRANCH, name, pad, value);
             // On a terminal too narrow for a name and a value the line is cut.
             let line = if str_width(&plain) > width {
                 fit_to_width(&plain, width)
             } else if at == chosen {
-                // Not a text that starts with a bracket: only what is JSON.
-                let chosen = row.picked.and_then(|at| row.suggestions.get(at));
-                let is_json = !row.secret && typed.starts_with(['{', '[']) && (!row.textual || chosen.is_some_and(|of| !of.is_string()));
-                let parts = if is_json { json_painted(&typed) } else { vec![(typed, None)] };
-                format!("  {}{}{}  {}", BRANCH.dimmed(), name.bold(), pad, fit_painted_tail(&parts, room, coloured))
+                // What is typed has the colours of the JSON it is, where it
+                // is JSON: a number, `true`, an array. A text has those of
+                // a string.
+                let is_json = !row.secret && !quoted && serde_json::from_str::<Value>(typed.trim()).is_ok();
+                let parts = match (quoted, is_json) {
+                    (true, _) => vec![(value.clone(), Some(body_colour(BodyPiece::Text)))],
+                    (_, true) => json_painted(typed.trim_start()),
+                    _ => vec![(value.clone(), None)],
+                };
+                format!("  {}{}{}  {}", BRANCH.dimmed(), name.bold(), pad, fit_painted_tail(&parts, room + 2, coloured))
             } else if coloured {
                 format!("  {}{}{}{}  {}\x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
             } else {
                 plain.clone()
             };
             if at == chosen {
-                column = str_width(&plain).min(width);
+                // In a text the cursor stands in front of the closing quote.
+                column = (str_width(&plain) - usize::from(quoted)).min(width);
             }
             units.push(line);
         }
@@ -15486,9 +15501,6 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         let lead = if needs.is_empty() { "" } else { ", " };
         needs.push((format!("{}{} ", lead, words), None));
         needs.extend(of);
-    }
-    if let (Some(at), true) = (row.picked, row.suggestions.len() > 1) {
-        needs.push((format!(" (suggestion {} of {})", at + 1, row.suggestions.len()), None));
     }
     if !needs.is_empty() {
         info.push(fit_painted(&needs, width, coloured));
@@ -39521,7 +39533,7 @@ PUT /flags/open true   > /tmp/f.json
         };
         assert_eq!(about(&rows, 0), "was null, needs to be \"Ann\" or \"Bob\"");
         assert_eq!(about(&rows, 1), "was null, needs to be \"Only\"");
-        assert_eq!(about(&rows, 2), "needs to be \"X\", \"Y\", null or \"X\", must not be \"Y\" or \"Cy\" (suggestion 1 of 2)");
+        assert_eq!(about(&rows, 2), "needs to be \"X\", \"Y\", null or \"X\", must not be \"Y\" or \"Cy\"");
         assert_eq!(about(&rows, 3), "must not be false");
         assert_eq!(about(&rows, 5), "was null, needs to be nothing");
         // The alternatives have the colours of the JSON they are.
@@ -39568,7 +39580,7 @@ PUT /flags/open true   > /tmp/f.json
             visible_text(&lines[lines.len() - 3])
         };
         assert_eq!(about(0), "was \"ica\", needs to be \"7-eleven\", \"pressbyran\" or \"pbx\"");
-        assert_eq!(about(3), "must not be null (suggestion 1 of 3)");
+        assert_eq!(about(3), "must not be null");
 
         // A directive that is still in a failure was not read: it is no
         // value to fill in or to write, and its path is not asked for.
@@ -39821,6 +39833,28 @@ PUT /flags/open true   > /tmp/f.json
             // The title is drawn as the text is, in a rule that is dimmed.
             assert!(drawn(0)[0].starts_with("\x1b[2m─── \x1b[0mAdd the missing values\x1b[2m ─"), "{:?}", drawn(0)[0]);
         }
+        // A text stands in the quotes of the string it is, which are not
+        // typed, in the colour of a string, and the cursor in front of the
+        // closing one. A field that is empty and not typed in has none.
+        let mut texts = rows.clone();
+        texts[0].textual = true;
+        texts[1].textual = true;
+        texts[1].text = String::new();
+        let (lines, _, column) = param_form_lines(&texts, 0, 100, 40);
+        assert_eq!((lines[2].as_str(), lines[4].trim_end()), ("  └──name    \"Johnny\"", "  └──name"), "{lines:#?}");
+        assert_eq!(column, str_width("  └──name    \"Johnny"));
+        let (lines, _, column) = param_form_lines(&texts, 1, 100, 40);
+        assert_eq!(lines[2..5], ["  └──name    \"Johnny\"", "api/v1/org", "  └──name    \"\""], "{lines:#?}");
+        assert_eq!(column, str_width("  └──name    \""));
+        if colored::control::SHOULD_COLORIZE.should_colorize() {
+            let drawn = super::param_form_lines(&texts, 0, 100, 40).0;
+            assert!(drawn[2].ends_with("\x1b[38;5;114m\"Johnny\"\x1b[0m"), "{:?}", drawn[2]);
+            // A number that is typed is drawn as one.
+            texts[0].textual = false;
+            texts[0].text = "42".to_string();
+            let drawn = super::param_form_lines(&texts, 0, 100, 40).0;
+            assert!(drawn[2].ends_with("\x1b[38;5;179m42\x1b[0m"), "{:?}", drawn[2]);
+        }
         // Nothing of a secret is in what is drawn.
         let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
         assert_eq!(lines[lines.len() - 3], "was ********, needs to be ********");
@@ -39830,11 +39864,11 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!(lines[lines.len() - 4..lines.len() - 2], ["The name of the agent", "was null, needs to be \"Johnny\""]);
         // What it was is left out where it is what it must not be.
         let (lines, _, _) = param_form_lines(&rows, 1, 100, 40);
-        assert_eq!(lines[lines.len() - 3], "must not be \"System\" (suggestion 1 of 3)");
+        assert_eq!(lines[lines.len() - 3], "must not be \"System\"");
         let mut differs = rows.clone();
         differs[1].was = Some(json!("Other"));
         let (lines, _, _) = param_form_lines(&differs, 1, 100, 40);
-        assert_eq!(lines[lines.len() - 3], "was \"Other\", must not be \"System\" (suggestion 1 of 3)");
+        assert_eq!(lines[lines.len() - 3], "was \"Other\", must not be \"System\"");
         assert_eq!(expectation_words("is not"), "must not be");
         assert_eq!(expectation_words("same as"), "needs to be the same as");
         assert_eq!(expectation_words("not same as"), "must not be the same as");
@@ -39921,7 +39955,7 @@ PUT /flags/open true   > /tmp/f.json
         "",
         "A text that is a good deal longer than the termin…",
         "refused: 400 Bad Request",
-        "must not be \"System\" (suggestion 1 of 3)",
+        "must not be \"System\"",
         "",
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];

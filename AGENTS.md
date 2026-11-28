@@ -1494,7 +1494,7 @@ api -m params.json PUT /assert @asserts.json
   PUT /assert {"api/v1/people/com.heads.foo=123/name":{"is":"Jahnny"},…}
   ─── Add the missing values ────────────────────────────────────
   api/v1/people/com.heads.foo=123
-    └──name            Jahnny
+    └──name            "Jahnny"
     └──personalNumber
 
   The name of the agent
@@ -1555,10 +1555,14 @@ api -m params.json PUT /assert @asserts.json
     comes from a server that does not read them in an assertion: its path
     is listed with `this server did not read the `@resolveValue` of the
     assertion`, and is not asked for or written to.
-  - **A text is taken as it is typed.** Where the value's type is a string,
-    `42` is the text `"42"`. Any other value is JSON where what is typed is
-    JSON (`42`, `true`, `{"a": 1}`) and text otherwise. `ctrl+u` empties
-    the field.
+  - **A text is taken as it is typed, and stands in quotes.** Where the
+    value's type is a string, or an enum of strings, `42` is the text
+    `"42"`. The quotes are drawn around what is typed, in the colour of a
+    string: they are not typed and can't be left out, since the type says
+    what the value is. A field that is empty and not typed in has none, and
+    an empty field is still not written. Any other value is JSON where what
+    is typed is JSON (`42`, `true`, `{"a": 1}`), in the colours of that
+    JSON, and text otherwise. `ctrl+u` empties the field.
   - **An array or an object is on one line**, a blank behind each comma
     and colon (`["Ann", "Bob"]`), in the colours of the JSON it is. One
     that is suggested and confirmed is written as the value it is, also
@@ -2073,7 +2077,7 @@ Run it: `api -s workshop.api`.
 - **Enter through the form of `-m` with suggestions filled in** → they are written when the last field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
 - **`"@resolveValue"` beside `is`, on the assertion** → `400`: a directive stands where a value does, `"is": { "@resolveValue": "…" }`. And `{ "@resolveValue": "5" }` addresses nothing: a number is `{ "@value": 5 }`.
 - **A path in the form of `-m` that says `this server did not read the `@resolveValue` of the assertion`** → the server is from before directives were read in an assertion, and sent the directive back as written. The client does not write it. Run against a server that reads them.
-- **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name. A value whose type is a string is the text that is typed.
+- **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name, and it shows as `""Ann""`. A value whose type is a string is the text that is typed, and the form draws the quotes around it.
 - **`-b` alone, expecting the default connection's key** → none is sent, and the request is answered `401`. Add `-k`, or `-c <name>` to lend that connection's credential to the other host.
 - **`"token_env": "<the token>"`** → rejected or reported as an unset variable. It takes the *name* of an environment variable, so the secret stays out of the file.
 - **`import dir cl { "path": "cl" }`** → `import alias … clashes`. An alias can't share its name with a file or directory next to the `.api` file; name the alias something else.
