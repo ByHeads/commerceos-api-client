@@ -15364,7 +15364,7 @@ fn expectation_words(key: &str) -> &str {
 /// ↑/↓ to move, tab for suggestions, enter to confirm, esc to skip
 /// ```
 ///
-/// The title stands in a rule, in orange. A path that takes no value is one
+/// The title stands in a rule that is as wide as the terminal. A path that takes no value is one
 /// dimmed line, with the reason. No line is wider than the terminal, so
 /// none wraps: a path is cut in front, where it says least, and a value
 /// being typed keeps its end. No more lines are made than fit on the screen
@@ -15373,7 +15373,10 @@ fn expectation_words(key: &str) -> &str {
 /// then the fields furthest from the cursor.
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
     const BRANCH: &str = "└──";
-    let width = width.max(2).saturating_sub(1);
+    // The rule goes to the last column of the terminal. Every other line
+    // stays a column short of it.
+    let terminal = width.max(2);
+    let width = terminal - 1;
     let coloured = colored::control::SHOULD_COLORIZE.should_colorize();
     // A path of one segment is its own name, under no other.
     let named = |row: &ParamRow| -> (Option<String>, String) {
@@ -15545,17 +15548,12 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     let tree: Vec<String> = tree.into_iter().skip(cut).take(fits).collect();
     let mut lines: Vec<String> = Vec::new();
     if titled {
-        // The title stands in a rule, which is as wide as what is under it:
-        // the tree, with the column for the cursor, and the line of the keys.
-        let wide = |text: &String| str_width(&visible_text(text));
-        let under = tree.iter().map(wide).max().unwrap_or(0).max(column + 1).max(str_width(PARAM_KEYS));
-        let title = fit_to_width(PARAM_TITLE, width.saturating_sub(4));
-        let rule = "─".repeat(under.min(width).saturating_sub(str_width(&title) + 5));
+        // The title stands in a rule that is as wide as the terminal. It is
+        // drawn as the text is, and the rule is dimmed.
+        let title = fit_to_width(PARAM_TITLE, terminal.saturating_sub(4));
+        let rule = "─".repeat(terminal.saturating_sub(str_width(&title) + 5));
         let rule = if rule.is_empty() { rule } else { format!(" {}", rule) };
-        lines.push(match coloured {
-            true => format!("{}{}{}\x1b[0m{}", "─── ".dimmed(), ORANGE_FG, title, rule.dimmed()),
-            false => format!("─── {}{}", title, rule),
-        });
+        lines.push(format!("{}{}{}", "─── ".dimmed(), title, rule.dimmed()));
     }
     let line = lines.len() + line;
     lines.extend(tree);
@@ -39820,8 +39818,8 @@ PUT /flags/open true   > /tmp/f.json
             assert!(drawn(0)[2].contains("\x1b[38;5;245m[\x1b[0m\x1b[38;5;114m\"a\"\x1b[0m, \x1b[38;5;179m1\x1b[0m\x1b[38;5;245m]\x1b[0m"), "{:?}", drawn(0)[2]);
             assert!(drawn(1)[2].contains("\x1b[38;5;248mname    [\"a\", 1]\x1b[0m"), "{:?}", drawn(1)[2]);
             assert!(drawn(1)[4].contains("\x1b[1mname\x1b[0m    A"), "{:?}", drawn(1)[4]);
-            // The title in the rule is orange.
-            assert!(drawn(0)[0].contains("\x1b[38;5;208mAdd the missing values\x1b[0m"), "{:?}", drawn(0)[0]);
+            // The title is drawn as the text is, in a rule that is dimmed.
+            assert!(drawn(0)[0].starts_with("\x1b[2m─── \x1b[0mAdd the missing values\x1b[2m ─"), "{:?}", drawn(0)[0]);
         }
         // Nothing of a secret is in what is drawn.
         let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
@@ -39849,7 +39847,13 @@ PUT /flags/open true   > /tmp/f.json
                 for chosen in [0, 1, 3, 6] {
                     let (lines, line, column) = param_form_lines(&rows, chosen, width, height);
                     let size = format!("{width}x{height} at {chosen}: {lines:#?}");
-                    assert!(lines.iter().all(|l| str_width(l) < width), "{size}");
+                    // No line is as wide as the terminal but the rule, which
+                    // is exactly that.
+                    let ruled = usize::from(lines[0].starts_with('─'));
+                    assert!(lines[ruled..].iter().all(|l| str_width(l) < width), "{size}");
+                    // (A title that is cut has no room for a blank and a rule.)
+                    assert!(ruled == 0 || str_width(&lines[0]) + usize::from(lines[0].ends_with('…')) >= width.max(2), "{size}");
+                    assert!(str_width(&lines[0]) <= width.max(2), "{size}");
                     assert!(height == 0 || lines.len() < height.max(4), "{size}");
                     assert!(column < width, "{size}");
                     assert!(lines.len() >= 2 && lines.last().unwrap().starts_with("↑"), "{size}");
@@ -39866,17 +39870,12 @@ PUT /flags/open true   > /tmp/f.json
         let (lines, _, _) = param_form_lines(&rows, 0, 24, 40);
         assert_eq!(
             lines[0..3],
-            ["─── Add the missing va…", "…i/v1/people/com.x.id=1", "  └──name    …terminal"],
+            ["─── Add the missing val…", "…i/v1/people/com.x.id=1", "  └──name    …terminal"],
             "{lines:#?}"
         );
-        // The rule is as wide as what is under it, and no wider than the
-        // terminal.
+        // The rule is as wide as the terminal, whatever is under it.
         let (lines, _, _) = param_form_lines(&rows[..1], 0, 200, 40);
-        assert_eq!(str_width(&lines[0]), str_width(&lines[2]) + 1, "{lines:#?}");
-        let mut short = rows[..1].to_vec();
-        short[0].text = "x".to_string();
-        let (lines, _, _) = param_form_lines(&short, 0, 200, 40);
-        assert_eq!(str_width(&lines[0]), str_width(lines.last().unwrap()), "{lines:#?}");
+        assert_eq!(str_width(&lines[0]), 200, "{lines:#?}");
         // On a short terminal the title gives way to the fields: the one
         // that is typed in is there, under its path.
         let (lines, line, _) = param_form_lines(&rows, 6, 51, 6);
@@ -39907,7 +39906,7 @@ PUT /flags/open true   > /tmp/f.json
         );
     }
     const FORM_AT_51: [&str; 18] = [
-        "─── Add the missing values ───────────────────────",
+        "─── Add the missing values ────────────────────────",
         "api/v1/people/com.x.id=1",
         "  └──name    Johnny",
         "api/v1/org",
@@ -39927,7 +39926,7 @@ PUT /flags/open true   > /tmp/f.json
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];
     const SHORT_FORM: [&str; 5] = [
-        "─── Add the missing values ───────────────────────",
+        "─── Add the missing values ────────────────────────",
         "api/v1/people/com.x.id=2",
         "  └──kind    y",
         "was \"x\", needs to be \"y\"",

@@ -1504,8 +1504,8 @@ api -m params.json PUT /assert @asserts.json
   ```
 
   - **It stands where the assertion's status line would**, under its
-    request: a rule with `Add the missing values` in it, in orange, and
-    under it a tree of the records and their fields, one line a field with
+    request: a rule as wide as the terminal with `Add the missing values`
+    in it, and under it a tree of the records and their fields, one line a field with
     its name and its value. The path of a record is said once, over its
     fields. The status line (`└─HTTP/1.1 409
     Conflict`) is printed when the form is gone.

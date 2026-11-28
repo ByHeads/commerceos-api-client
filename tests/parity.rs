@@ -14082,9 +14082,10 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         term.screen
     );
     assert!(term.screen.contains(&format!("\x1b[2m{PARAM_KEYS}\x1b[0m")), "{:?}", term.screen);
-    // The title stands in a rule and is orange, as the status of an answer
-    // that was asked for. The rule is dimmed.
-    assert!(term.screen.contains("\x1b[2m─── \x1b[0m\x1b[38;5;208mAdd the missing values\x1b[0m\x1b[2m ─"), "{:?}", term.screen);
+    // The title stands in a rule as wide as the terminal, and is drawn as
+    // the text is. The rule is dimmed.
+    assert!(term.screen.contains("\x1b[2m─── \x1b[0mAdd the missing values\x1b[2m ─"), "{:?}", term.screen);
+    assert_eq!(rows[top].trim_end().chars().count(), 100, "{rows:#?}");
     // The path of a record stands over its fields, under no branch.
     assert!(term.screen.contains("\r\napi/v1/param/x\r\n  \x1b[2m└──\x1b[0m\x1b[1mname\x1b[0m"), "{:?}", term.screen);
     // The fields the cursor is not on are faded.
@@ -14608,6 +14609,9 @@ fn param_mode_fits_its_form_to_the_terminal() {
         let form = param_form(&term, cols);
         let size = format!("{cols}x{rows}: {form:#?}");
         assert!(form.iter().all(|line| line.chars().count() < cols as usize), "{size}");
+        // The rule is one row of the screen, as wide as it and no wider.
+        let ruled: Vec<String> = pty::rows(&term.screen, cols as usize).into_iter().filter(|row| row.starts_with("─── ")).collect();
+        assert!(ruled.len() == 1 && ruled[0].trim_end().chars().count() == cols as usize, "{size}: {ruled:?}");
         assert!(form.len() < rows as usize, "{size}");
         // What is typed is on one line, under its path, with its end in sight.
         let typed: Vec<usize> = (0..form.len()).filter(|at| form[*at].ends_with("has for it")).collect();
