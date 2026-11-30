@@ -2034,7 +2034,16 @@ seeding run.
 
 A request line is logged as it is written, the body on one line and a
 `> outfile` last: `PUT /people [{"name":"Ann"}] > /tmp/put.json`. The `-p`
-preview and the interactive prompt show it the same way. An `@file` body of
+preview shows it the same way.
+
+**At a terminal a logged request is one row**, as it is in the log of the
+interactive prompt: the method, the URI and the outfile are whole, and the
+body is cut to what is left of the row (`PUT /people [{"name":"Ann"},{"na… >
+/tmp/put.json`). A body there is no room for is left out, and a URI wider
+than the terminal wraps. What is sent is the whole body. **A log that is not
+a terminal has every line whole** (a pipe, a file, CI), and so has the `-p`
+preview: `api -s seed.api | cat` shows a body the terminal cut. The writes
+of `-m` are logged the same way. An `@file` body of
 an imported file is logged with the path its line has (`@data/body.json`),
 not the path in the import cache it was read from.
 
@@ -2110,6 +2119,7 @@ Run it: `api -s workshop.api`.
 - **`-t abc.app.heads.com`, `-t https://abc.app.heads.com`** → `error: invalid value for -t: a tenant is one name …`. `-t` takes the name alone (`-t abc`); a host or a URL goes behind `-b`, or behind `-c` to choose the connection saved for it.
 - **`-t <token>`, `-t` in front of a request** → `-t` is a tenant. A bearer token is `--token` and has no short option; streaming is `--stream` and has none either.
 - **`--assert`, `--no-streaming`, `API_STREAMING`, `--install-syntax`** → the names up to 3.4.4, now `--asserts`, `--no-stream`, `API_STREAM` and `--install-editor`. The old options are `error: unexpected option …`; the old variable is not read, so set `API_STREAM`.
+- **A body that ends in `…` in the log of `-s`** → the log is at a terminal, where a request is one row. The whole body was sent. Read it with `-p`, or pipe the log (`api -s seed.api | cat`).
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.

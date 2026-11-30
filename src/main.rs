@@ -13494,6 +13494,30 @@ fn format_request_preview(method: &str, uri: &str, body: &str) -> String {
     format!("{} {} {}{}", method, uri, display_body, redirect)
 }
 
+/// The request line of a batch's log, which is on stdout in silent batch
+/// mode and on stderr otherwise. At a terminal it is one row, as the line
+/// of the prompt's log is: `METHOD /uri` and the outfile whole, and the body
+/// cut to what is left of the row. Where the log is not a terminal (a pipe,
+/// a file, CI) there is no row to fit, and the line is whole, as the `-p`
+/// preview always shows it: a log that is kept says what was sent.
+fn format_batch_log_line(config: &Config, method: &str, uri: &str, body: &str) -> String {
+    let at_terminal = if config.bulk_silent { io::stdout().is_terminal() } else { io::stderr().is_terminal() };
+    let width = at_terminal.then(|| terminal::size().ok()).flatten().map(|(width, _)| width as usize);
+    match width {
+        Some(width) if width > 0 => format_request_row(method, uri, body, width),
+        _ => format_request_preview(method, uri, body),
+    }
+}
+
+/// `format_request_preview` on one row of `width` columns.
+fn format_request_row(method: &str, uri: &str, body: &str, width: usize) -> String {
+    let shown = compact_body_for_display(&body_as_written(method, uri, body));
+    let (uri, redirect) = split_uri_outfile(uri);
+    let redirect = redirect.trim_start();
+    let outfile = redirect.trim_start_matches('>').trim();
+    format_request_log_line(method, uri, &shown, outfile, redirect.starts_with(">>"), width)
+}
+
 /// Format the request line echoed above a response in the TUI log:
 /// `METHOD /uri [body] [> outfile]`, always exactly one terminal row.
 ///
@@ -14108,9 +14132,9 @@ fn run_sleep_while(config: &mut Config, interval: Duration, negate: bool, reques
 fn run_bulk_request(config: &mut Config, request: &str) -> Option<RequestOutcome> {
     let (method, uri, body) = parse_request_line(request)?;
     if config.bulk_silent {
-        // The line as the preview shows it: the body compacted, the outfile
-        // last. Unstyled, like the TUI log.
-        let line = format_request_preview(&method, &uri, &body);
+        // The body compacted, the outfile last, on one row at a terminal.
+        // Unstyled, like the TUI log.
+        let line = format_batch_log_line(config, &method, &uri, &body);
         // Under `-m` a `PUT /assert` is logged with the answer that stands:
         // while what it lacks is asked for, only the form is there.
         if config.param.is_some() && method.eq_ignore_ascii_case("PUT") && is_assert_uri(&config.api_path, &uri) {
@@ -15550,7 +15574,8 @@ fn answer_failed_assertion(
 
     // The assertion again. It is logged with what it answers now, or not
     // yet, where that is asked about once more.
-    config.held_line = Some(held.unwrap_or_else(|| format_request_preview(method, uri, body)));
+    let line = held.unwrap_or_else(|| format_batch_log_line(config, method, uri, body));
+    config.held_line = Some(line);
     mode.round += 1;
     let round = mode.round;
     config.param = Some(mode);
@@ -15607,7 +15632,7 @@ fn say_request_line(config: &Config, line: &str) {
 
 /// `PUT <path> <value>`, logged with its status. A secret is not logged.
 fn write_parameter(config: &mut Config, write: &ParamWrite) -> ParamNote {
-    say_request_line(config, &format_request_preview("PUT", &write.path, &write.shown.to_string()));
+    say_request_line(config, &format_batch_log_line(config, "PUT", &write.path, &write.shown.to_string()));
     // The answer is a verdict: its body is not data of the run, and under
     // `-f` a refused value is the form's to say, not the end of the run.
     let (check_only, expect_falsy) = (config.check_only, config.expect_falsy);

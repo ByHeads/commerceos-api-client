@@ -13806,6 +13806,37 @@ fn the_prompt_starts_on_what_the_newer_1p_list_names() {
     assert!(shown.contains("200 OK"), "{shown}");
 }
 
+/// At a terminal a request line of a batch's log is one row, as the line of
+/// the prompt's log is: the method, the URI and the outfile whole, the body
+/// cut to what is left. A log that is not a terminal has the line whole.
+#[cfg(unix)]
+#[test]
+fn a_batch_logs_a_request_on_one_row_at_a_terminal() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let long = format!(r#"{{"name":"{}"}}"#, "x".repeat(200));
+    std::fs::write(d.join("p.api"), format!("PUT /a {long} > out.json\nPUT /b {{\"n\":1}}\nGET /{}\n", "u".repeat(90))).unwrap();
+    let mut cmd = api(server.port, d);
+    cmd.args(["-s", "p.api"]);
+    let mut term = pty::Prompt::open_with(cmd, 60, 30);
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    // What was sent is whole.
+    assert_eq!(server.take()[0], format!("PUT /a {long}"));
+    let rows = pty::rows(&term.screen, 60);
+    let logged: Vec<&String> = rows.iter().filter(|row| row.starts_with("PUT ") || row.starts_with("GET ")).collect();
+    let cut = format!("PUT /a {}… > out.json", &long[..60 - "PUT /a … > out.json".chars().count()]);
+    // A body that fits is as written, and a URI is never cut: it wraps.
+    assert_eq!(logged[..2], [&cut, &r#"PUT /b {"n":1}"#.to_string()], "{rows:#?}");
+    assert_eq!(cut.chars().count(), 60);
+    assert_eq!(logged[2], &format!("GET /{}", "u".repeat(55)), "{rows:#?}");
+
+    // Captured, the line is whole.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-s", "p.api"]);
+    assert!(ran.stdout.contains(&format!("PUT /a {long} > out.json\n")), "{}", ran.stdout);
+}
+
 // ---------------------------------------------------------------------------
 // `-m`, `--param [FILE]`: parameter mode
 // ---------------------------------------------------------------------------
