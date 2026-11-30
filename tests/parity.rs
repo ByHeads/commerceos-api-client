@@ -14676,6 +14676,34 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     assert!(!pty::plain(&term.screen).contains("> "), "{}", term.screen);
 }
 
+/// An expectation the assertion works out from the value itself (a
+/// directive that reads `$this`) is not put in words: what the server
+/// answers for it holds the value, and is no rule to read. What is asked for
+/// is the description's to say, and a value that fails is `not valid`.
+#[cfg(unix)]
+#[test]
+fn param_mode_does_not_word_what_is_worked_out_from_the_value() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/stuck/told":"#,
+        r#"{"is not in":[null,{"@resolveValue":"$this","@if":"$this/length/<3"}]}}"#
+    );
+    std::fs::write(dir.path().join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, dir.path(), &["-sm", "p.api"], 100, 30);
+    let form = param_form(&term, 100);
+    let told = "Why the told is asked for";
+    assert_eq!(form, ["Add the missing values", "api/v1/param/stuck", "  └──told: \"\"", told, PARAM_KEYS], "{form:#?}");
+    term.send(b"ae\r");
+    param_seen(&mut term, &server, 3);
+    term.pump(Duration::from_millis(500));
+    let form = param_form(&term, 100);
+    assert_eq!(form[2..], ["  └──told: \"ae\"", told, "not valid"], "{form:#?}");
+    assert!(!pty::plain(&term.screen).contains("must not be"), "{}", term.screen);
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+}
+
 /// What a failed assertion says its value is stands under the tree, in the
 /// place of what the API says of the path. Either is shown as plain text,
 /// whatever Markdown it is written in.

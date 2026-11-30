@@ -15041,6 +15041,10 @@ struct ParamRow {
     /// The pattern the value is to match, where the assertion as written
     /// says so: `"is": { "@resolveValue": "$this/!!<pattern>" }`.
     matches: Option<String>,
+    /// The expectations the assertion as written works out from the value
+    /// itself (a directive that reads `$this`): what the server answers for
+    /// them is no rule to read, and is not said.
+    computed: Vec<String>,
     /// The value that was written while the form was open, and held when
     /// it was asserted: it is not written or asked about again.
     checked: Option<Value>,
@@ -15313,6 +15317,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             description,
             note: None,
             matches: None,
+            computed: Vec::new(),
             checked: None,
             text: String::new(),
             caret: None,
@@ -15413,12 +15418,30 @@ fn assertion_sent<'a>(sent: &'a [Map<String, Value>], path: &str) -> Option<&'a 
     sent.iter().find_map(|map| map.get(path))
 }
 
-/// Note on each row the pattern its assertion asks for. A body that can't
-/// be read notes nothing.
+/// Whether `value` holds a directive whose selector reads from the value
+/// that is asserted (`$this`), at any depth: `{ "@resolveValue": "$this",
+/// "@if": "$this/length/<3" }`.
+fn reads_own_value(value: &Value) -> bool {
+    match value {
+        Value::Object(members) => members.iter().any(|(key, of)| {
+            let selects = matches!(key.as_str(), "@if" | "@resolveValue") && of.as_str().is_some_and(|selector| selector.contains("$this"));
+            selects || reads_own_value(of)
+        }),
+        Value::Array(elements) => elements.iter().any(reads_own_value),
+        _ => false,
+    }
+}
+
+/// Note on each row what its assertion as written says that its failure
+/// does not: the pattern it asks for, and the expectations it works out
+/// from the value itself. A body that can't be read notes nothing.
 fn note_patterns(rows: &mut [ParamRow], body: &str) {
     let sent = assertions_sent(body);
     for row in rows.iter_mut().filter(|row| row.member.is_none()) {
-        row.matches = assertion_sent(&sent, &row.path).and_then(pattern_asked_for);
+        let written = assertion_sent(&sent, &row.path);
+        row.matches = written.and_then(pattern_asked_for);
+        let expectations = written.and_then(Value::as_object).into_iter().flatten();
+        row.computed = expectations.filter(|(_, of)| reads_own_value(of)).map(|(key, _)| key.clone()).collect();
     }
 }
 
@@ -15975,12 +15998,16 @@ fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
     // null, must not be null` is `must not be null`.
     let was = row.was.iter().filter(|was| with_was && !row.rules_out(was));
     let mut said: Vec<(&str, Painted)> = was.map(|was| ("was", value(was))).collect();
+    let mut expects = false;
     for (key, of) in &row.expected {
-        // The `null` a pattern answered for a value that does not match is
-        // not what the value needs to be: the pattern is.
-        if row.matches.is_some() && key == "is" && of.is_null() {
+        // What the server worked out from the value itself is no rule to
+        // read: `must not be null or "ae"` for a name that is too short,
+        // `needs to be null` for one that does not match a pattern. What is
+        // asked for is the assertion's to say, in its description.
+        if row.computed.contains(key) {
             continue;
         }
+        expects = true;
         let of = match (key.as_str(), of.as_array()) {
             ("is in" | "is not in", Some(all)) => listed(all),
             _ => value(of),
@@ -15989,9 +16016,15 @@ fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
     }
     if let Some(pattern) = &row.matches {
         said.push(("needs to match", vec![(pattern.clone(), None)]));
+        expects = true;
     }
     if !row.can_be.is_empty() {
         said.push(("can be", listed(&row.can_be)));
+        expects = true;
+    }
+    // What it was says nothing where nothing is said of what it is to be.
+    if !expects {
+        return Vec::new();
     }
     let mut needs: Painted = Vec::new();
     for (words, of) in said {
@@ -16289,7 +16322,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                 // was written is not said beside the notice.
                 (row.was, row.expected, row.note) = (was, expected, None);
                 let needs: String = param_needs(row, false).into_iter().map(|(text, _)| text).collect();
-                if needs.is_empty() { "not as asserted".to_string() } else { format!("not valid: {}", needs) }
+                if needs.is_empty() { "not valid".to_string() } else { format!("not valid: {}", needs) }
             }
             Checked::Refused(why) => {
                 row.note = None;
@@ -40868,12 +40901,32 @@ PUT /flags/open true   > /tmp/f.json
         // Any other `is` that is `null` is what the value needs to be.
         assert_eq!(says(&rows, 2), "was \"x\", needs to be null");
         assert_eq!(says(&rows, 3), "was \"x\", needs to be null");
+        // An expectation that is worked out from the value itself is not
+        // said: what the server answers for it holds the value. What the
+        // assertion says beside it is, and so is one that reads another path.
+        let body = r#"{
+            "api/v1/a/name": { "is not in": [null, { "@resolveValue": "$this", "@if": "$this/length/<3" }] },
+            "api/v1/a/code": { "is not": null, "is not in": [{ "@resolveValue": "$this", "@if": "$this/length/<3" }] },
+            "api/v1/a/chain": { "is in": { "@resolveValue": "api/v1/a/chains" } }
+        }"#;
+        let failed = r#"{"@type":"failed assertion","failures":{
+            "api/v1/a/name":{"was":"ab","expected":{"is not in":[null,"ab"]}},
+            "api/v1/a/code":{"was":null,"expected":{"is not":null}},
+            "api/v1/a/chain":{"was":"x","expected":{"is in":["a","b"]}}}}"#;
+        let mut rows = failed_parameters(failed).unwrap();
+        note_patterns(&mut rows, body);
+        let needs = |row: &ParamRow| param_needs(row, true).into_iter().map(|(text, _)| text).collect::<String>();
+        assert_eq!(rows.iter().map(needs).collect::<Vec<_>>(), ["", "must not be null", "was \"x\", needs to be \"a\" or \"b\""]);
+        assert_eq!(rows[0].computed, ["is not in"]);
+        // Without the assertion as written, the failure is all there is.
+        assert_eq!(needs(&failed_parameters(failed).unwrap()[0]), "must not be null or \"ab\"");
+        let mut rows = failed_parameters(r#"{"@type":"failed assertion","failures":{
+            "api/v1/a/region":{"was":"x1","expected":{"is":null}}}}"#).unwrap();
         // The assertions of an array body are read too, and a body that is
         // no JSON (an `@file`) notes nothing.
-        let mut rows = failed_parameters(failed).unwrap();
+        let body = r#"{ "api/v1/a/region": { "is": { "@resolveValue": "$this/!!%5E[a-z]%2B%24" }, "is not": null } }"#;
         note_patterns(&mut rows, &format!("[{{}}, {body}]"));
         assert_eq!(rows[0].matches.as_deref(), Some("^[a-z]+$"));
-        let mut rows = failed_parameters(failed).unwrap();
         note_patterns(&mut rows, "@asserts.json");
         assert!(rows.iter().all(|row| row.matches.is_none()));
         assert_eq!(percent_decoded("a%2Bb%20c%zz%4"), "a+b c%zz%4");

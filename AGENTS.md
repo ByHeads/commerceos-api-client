@@ -1460,8 +1460,10 @@ PUT /assert {"api/v1/people~count":{"is":3}}
     `%24` to be safe. A `+` as it is makes the selector address nothing
     (`400`). A quantifier in braces (`{2}`) is not read, written either
     way: write what it stands for (`[A-Z][A-Z]`).
-  - A `description` says what is asked for: the failure itself shows the
-    value (`must not be null or "ab"`) or, for a pattern, `"is": null`.
+  - **Give such an assertion a `description`.** It is all the form of `-m`
+    has to say of it: the failure itself holds the value (`"is not in":
+    [null, "ab"]`) or, for a pattern, `"is": null`, and the form does not
+    put either in words.
 - **Put `PUT /assert` on a line of its own.** A pass is `200` with `null`,
   and `null` is falsy to `&&`/`||`, to `sleep while` and to the `assert`
   keyword. So `PUT /assert {…} && PUT /x {…}` never runs the write, and
@@ -1622,12 +1624,12 @@ api -m params.json PUT /assert @asserts.json
 
     ```
     api/v1/stores/com.x.id=1
-      └──name: "as"
+      └──code: "se-1"
 
-    Three characters or more
-    must not be null or "as"
+    The code the store has in the ERP
+    was "se-1", needs to match ^[A-Z][A-Z]-[0-9]+$
 
-    not valid: must not be null or "as"
+    not valid: needs to match ^[A-Z][A-Z]-[0-9]+$
     ```
 
     A write the server refuses is said the same way (`refused: 400 Bad
@@ -1645,6 +1647,14 @@ api -m params.json PUT /assert @asserts.json
   - **Esc leaves it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). What was confirmed before
     is written, and stays. `ctrl+c` ends the run.
+  - **What an assertion works out from the value itself is not put in
+    words.** For an expectation with a directive that reads `$this` (`"is
+    not in": [null, { "@resolveValue": "$this", "@if": "$this/length/<3"
+    }]`) the server answers with the value in it (`"is not in": [null,
+    "ae"]`), which is no rule to read. The form says nothing of such an
+    expectation: what is asked for is the `description`'s to say, and a
+    value that fails is `not valid`. Any other expectation of the same
+    assertion is said as ever.
   - **A value that is to match a pattern says so**: `was "se-1", needs to
     match ^[A-Z][A-Z]-[0-9]+$`, for an assertion whose `is` is `{
     "@resolveValue": "$this/!!<pattern>" }`. The pattern is read from the
