@@ -25016,6 +25016,13 @@ fn scan_uri(uri: &str) -> Option<Vec<UriLevel>> {
 }
 
 fn get_completions(state: &AppState, uri: &str) -> Vec<String> {
+    // A path with a second slash right behind a slash (`/people//`) names
+    // nothing the client knows: nothing is offered from there on, behind an
+    // operator of it neither. Only the path counts, in front of the first
+    // `~`: a `//` in the parentheses of an operator is a value.
+    if uri.split('~').next().is_some_and(|path| path.contains("//")) {
+        return Vec::new();
+    }
     let Some(levels) = scan_uri(uri) else { return Vec::new() };
     let top = levels.last().unwrap();
     if let Some(tilde) = top.tilde {
@@ -37741,17 +37748,23 @@ mod tests {
     }
 
     #[test]
-    fn a_second_slash_is_part_of_what_is_typed() {
-        // `/people//` used to lose a slash to Tab, with no ghost to say so.
-        // What Tab writes now continues the line, and the ghost shows it.
-        for line in ["GET /people//", "GET /people//na", "GET /people/com.mi6.id=007//na", "GET //", "GET //pe"] {
+    fn nothing_is_completed_behind_a_second_slash() {
+        // `/people//` was completed as `/people/` is. A path with a slash
+        // right behind a slash names nothing: there is no ghost, and Tab
+        // writes nothing, behind an operator of it neither.
+        let lines = ["GET /people//", "GET /people//na", "GET /people/com.mi6.id=007//na", "GET //", "GET //pe", "GET /people//~co", "GET /people//co"];
+        for line in lines {
             for experimental in [false, true] {
                 let (ghost, after) = ghost_then_tab(&format!("{line}^"), experimental);
-                assert_eq!(after, format!("{line}{ghost}^"), "{line}");
+                assert_eq!((ghost.as_str(), after), ("", format!("{line}^")), "{line}");
             }
         }
-        assert_eq!(ghost_then_tab_everywhere("GET /people//"), "com.mi6.id=");
+        let state = completing("");
+        assert_eq!(get_completions(&state, "/people//"), strings(&[]));
+        // One slash completes as ever, and a `//` in a value of an
+        // operator is no slash of the path.
         assert_eq!(ghost_then_tab_everywhere("GET /people/com.mi6.id=007/na"), "me");
+        assert_eq!(ghost_then_tab_everywhere("GET /people~where(url=\"http://x\")~co"), "unt");
     }
 
     #[test]
