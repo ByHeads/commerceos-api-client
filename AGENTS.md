@@ -1716,7 +1716,13 @@ api -m params.json PUT /assert @asserts.json
     the run (esc, `ctrl+c`, a closed terminal). A value that was refused,
     or that is not as asserted, is not saved. A member of an object is
     saved once the write of its object is taken, when the form has ended.
-  - What was saved is said in one line, when the form is gone.
+  - **A value that is found wrong takes its path out of the file.** The
+    file may have a value for it, from an earlier run or from a moment ago
+    in the same form: typing `1`, which holds, and then `0`, which does
+    not, leaves the file with no value for the path, and the next run asks
+    for it. The member is removed whole, and what stands around it stays.
+  - What was saved and removed is said in one line, when the form is gone
+    (`> params.json (2 values; 1 value removed)`).
   - It is saved by the path of the value itself, as the assertion writes
     it (`api/v1/people/com.heads.foo=123/name`), as a new member, last in
     the object. A path the file names already, however it writes it, gets
@@ -2224,6 +2230,7 @@ Run it: `api -s workshop.api`.
 - **Esc in the form of `-m` to take back what was typed** → a value is written when its field is confirmed, and esc does not write the old one back. It only leaves the fields that were not confirmed as they are.
 - **A field of `-m` that flashes for every value** → its assertion can't hold for that path alone: it compares with another value that is not set yet (`same as`, a `$prior` selector). Pass the field with `↓`, set the other one, and come back.
 - **A parameters file that changed after a run** → `-m params.json` saves what was typed in the form to the file, and says so (`> params.json (2 values)`). Run with `-m` alone to be asked and have nothing saved.
+- **A value that is gone from the parameters file** → a value typed for its path in the form was not as asserted, or was refused, and the file's own was taken out with it (`> params.json (1 value removed)`). The server holds what was typed last.
 - **Expecting a typed secret in the parameters file** → it is not saved, and is asked for again on the next run. `--save-secrets` saves it, in plain text.
 - **`-m new.json` to start a parameters file** → `File not found`. Make it first (`touch new.json`): an empty file is one with no values yet.
 - **Asserting `…/name/length/>=3` to check a length** → it is compared, but its path is no value: a failure has no suggestion and `-m` can't ask for it. Assert the value's own path, with the condition in an `@if`: `"is not in": [null, { "@resolveValue": "$this", "@if": "$this/length/<3" }]`.

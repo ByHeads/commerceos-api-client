@@ -14839,6 +14839,29 @@ impl ParamMode {
     /// values from here on. The file keeps what it holds: see
     /// `params_text_with`.
     fn save(&mut self, values: &[(String, Value)], api_path: &str) -> Result<(), String> {
+        self.rewrite(|text| Some((params_text_with(text, values, api_path)?, true)))?;
+        for (path, value) in values {
+            let path = resolve_request_path(api_path, path);
+            self.defaults.retain(|(named, _)| *named != path);
+            self.defaults.push((path, value.clone()));
+        }
+        Ok(())
+    }
+
+    /// Take the value of `path` out of the parameters file, and no longer
+    /// have it as one of its values: it was found wrong. Whether the file
+    /// had one.
+    fn remove(&mut self, path: &str, api_path: &str) -> Result<bool, String> {
+        let had = self.rewrite(|text| params_text_without(text, path, api_path))?;
+        let path = resolve_request_path(api_path, path);
+        self.defaults.retain(|(named, _)| *named != path);
+        Ok(had)
+    }
+
+    /// Write the parameters file as `change` makes it of its text, where
+    /// that says it changed anything, and say whether it did. The file is
+    /// replaced in one step, and a byte order mark in front of it stays.
+    fn rewrite(&self, change: impl FnOnce(&str) -> Option<(String, bool)>) -> Result<bool, String> {
         let failed = |what: String| format!("could not save to the parameters file {}: {}", self.file, what);
         let path = PathBuf::from(expand_home(&self.file));
         let bytes = fs::read(&path).map_err(|e| failed(e.to_string()))?;
@@ -14847,14 +14870,11 @@ impl ParamMode {
             Some(rest) => ("\u{feff}", rest),
             None => ("", text.as_str()),
         };
-        let saved = params_text_with(text, values, api_path).ok_or_else(|| failed("it is no longer an object of path: value".to_string()))?;
-        replace_file_with(&path, format!("{}{}", mark, saved).as_bytes(), |from, to| fs::rename(from, to)).map_err(|e| failed(e.to_string()))?;
-        for (path, value) in values {
-            let path = resolve_request_path(api_path, path);
-            self.defaults.retain(|(named, _)| *named != path);
-            self.defaults.push((path, value.clone()));
+        let (changed, did) = change(text).ok_or_else(|| failed("it is no longer an object of path: value".to_string()))?;
+        if did {
+            replace_file_with(&path, format!("{}{}", mark, changed).as_bytes(), |from, to| fs::rename(from, to)).map_err(|e| failed(e.to_string()))?;
         }
-        Ok(())
+        Ok(did)
     }
 
     fn default_for(&self, path: &str) -> Option<&Value> {
@@ -14889,26 +14909,27 @@ fn without_comments_around(json: &str) -> String {
     out
 }
 
-/// The text of a parameters file with `values` in it, each by the path of
-/// the value itself. A member that names the path already, however it
-/// writes it, gets the value; any other value is a new member, last in the
-/// object. Everything else stays as it is written: the other members, the
-/// comments and the layout. A file that holds no object yet (it is empty,
-/// or all comments) gets one. `None` for a text that is no object.
-fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> Option<String> {
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let resolved = |path: &str| resolve_request_path(api_path, path.trim());
-    let member = |indent: &str, (path, value): &(String, Value)| format!("{}{}: {}", indent, Value::String(path.clone()), json_on_one_line(value));
+/// A member of the object of a parameters file, by where it stands in the
+/// text of the file.
+struct ParamsMember {
+    key: String,
+    key_start: usize,
+    value_start: usize,
+    value_end: usize,
+    /// The comma behind it, where it has one.
+    comma: Option<(usize, usize)>,
+}
 
-    // The members of the object, as (key, where its value starts and ends),
-    // and where the object opens and closes.
+/// The object of a parameters file as it is written: its members, and where
+/// it opens and closes (none of the two for a text that holds no object
+/// yet). `None` for a text that is no object of values.
+fn params_members(text: &str) -> Option<(Vec<ParamsMember>, Option<usize>, Option<usize>)> {
     let mut lexer = BodyLexer { text, pos: 0 };
-    let mut members: Vec<(String, usize, usize)> = Vec::new();
+    let mut members: Vec<ParamsMember> = Vec::new();
     let (mut opened, mut closed) = (None, None);
     let mut depth = 0usize;
     // The key that a value is awaited for, and where that value started.
-    let (mut key, mut value_start): (Option<String>, Option<usize>) = (None, None);
-    let mut first_key = None;
+    let (mut key, mut value_start): (Option<(String, usize)>, Option<usize>) = (None, None);
     // Where the last token that is no comment ended.
     let mut last_end = 0usize;
     while let Ok(token) = lexer.next() {
@@ -14921,7 +14942,8 @@ fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> O
         }
         let ends_value = depth == 1 && matches!(token.kind, BodyTokenKind::Comma | BodyTokenKind::Close);
         if let Some(from) = value_start.take_if(|_| ends_value) {
-            members.push((key.take()?, from, last_end));
+            let (key, key_start) = key.take()?;
+            members.push(ParamsMember { key, key_start, value_start: from, value_end: last_end, comma: None });
         }
         match token.kind {
             BodyTokenKind::Open if depth == 0 => {
@@ -14932,10 +14954,13 @@ fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> O
             }
             BodyTokenKind::Close if depth == 1 => closed = Some(start),
             BodyTokenKind::Colon if depth == 1 => {}
-            BodyTokenKind::Comma if depth == 1 => {}
+            BodyTokenKind::Comma if depth == 1 => {
+                if let Some(member) = members.last_mut().filter(|member| member.comma.is_none()) {
+                    member.comma = Some((start, end));
+                }
+            }
             BodyTokenKind::Text if depth == 1 && key.is_none() => {
-                key = Some(serde_json::from_str::<String>(&escape_newlines_in_strings(token.text)).ok()?);
-                first_key.get_or_insert(start);
+                key = Some((serde_json::from_str::<String>(&escape_newlines_in_strings(token.text)).ok()?, start));
             }
             _ if depth == 0 => return None,
             _ if depth == 1 && value_start.is_none() => value_start = Some(start),
@@ -14948,9 +14973,61 @@ fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> O
         }
         last_end = end;
     }
-    if lexer.pos < text.len() {
-        return None;
+    (lexer.pos >= text.len() && opened.is_some() == closed.is_some()).then_some((members, opened, closed))
+}
+
+/// The text of a parameters file without the members that name `path`,
+/// however they write it, and whether it had one. Everything else stays as
+/// it is written. A member that has its line to itself takes the line with
+/// it, and a comment behind it stays. `None` for a text that is no object.
+fn params_text_without(text: &str, path: &str, api_path: &str) -> Option<(String, bool)> {
+    let resolved = |path: &str| resolve_request_path(api_path, path.trim());
+    let mut out = text.to_string();
+    let mut had = false;
+    loop {
+        let (members, _, _) = params_members(&out)?;
+        let Some(at) = members.iter().position(|member| resolved(&member.key) == resolved(path)) else {
+            return Some((out, had));
+        };
+        had = true;
+        let member = &members[at];
+        let blanks = |from: usize| out[from..].len() - out[from..].trim_start_matches([' ', '\t']).len();
+        let end = member.comma.map_or(member.value_end, |(_, end)| end);
+        let after = end + blanks(end);
+        let line_start = out[..member.key_start].rfind('\n').map_or(0, |n| n + 1);
+        let alone_in_front = out[line_start..member.key_start].trim().is_empty();
+        let newline = if out[after..].starts_with("\r\n") { 2 } else { usize::from(out[after..].starts_with('\n')) };
+        let (from, to) = match (alone_in_front, newline > 0, member.comma.is_some()) {
+            // It has its line, or its lines, to itself.
+            (true, true, _) => (line_start, after + newline),
+            // A comment stands behind it: that stays, where the member stood.
+            (true, false, _) => (member.key_start, after),
+            // On a line with others: the blank behind its comma goes, or
+            // for the last one the blank in front of it.
+            (false, _, true) => (member.key_start, after),
+            (false, _, false) => (out[..member.key_start].trim_end_matches([' ', '\t']).len(), end),
+        };
+        // The last member leaves no comma behind the one in front of it.
+        let comma_in_front = at.checked_sub(1).and_then(|before| members[before].comma).filter(|_| member.comma.is_none());
+        out.replace_range(from..to, "");
+        if let Some((from, to)) = comma_in_front {
+            out.replace_range(from..to, "");
+        }
     }
+}
+
+/// The text of a parameters file with `values` in it, each by the path of
+/// the value itself. A member that names the path already, however it
+/// writes it, gets the value; any other value is a new member, last in the
+/// object. Everything else stays as it is written: the other members, the
+/// comments and the layout. A file that holds no object yet (it is empty,
+/// or all comments) gets one. `None` for a text that is no object.
+fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> Option<String> {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let resolved = |path: &str| resolve_request_path(api_path, path.trim());
+    let member = |indent: &str, (path, value): &(String, Value)| format!("{}{}: {}", indent, Value::String(path.clone()), json_on_one_line(value));
+    let (members, opened, closed) = params_members(text)?;
+    let first_key = members.first().map(|member| member.key_start);
     let Some(opened) = opened else {
         // No object yet: one under what the file holds, which is comments.
         let above = text.trim_end();
@@ -14965,11 +15042,11 @@ fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> O
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut added: Vec<&(String, Value)> = Vec::new();
     for value in values {
-        let named: Vec<&(String, usize, usize)> = members.iter().filter(|(key, _, _)| resolved(key) == resolved(&value.0)).collect();
+        let named: Vec<&ParamsMember> = members.iter().filter(|member| resolved(&member.key) == resolved(&value.0)).collect();
         if named.is_empty() {
             added.push(value);
         }
-        edits.extend(named.iter().map(|(_, from, to)| (*from, *to, json_on_one_line(&value.1))));
+        edits.extend(named.iter().map(|member| (member.value_start, member.value_end, json_on_one_line(&value.1))));
     }
     if !added.is_empty() {
         // The indent of the first member, where it starts its line.
@@ -14979,8 +15056,7 @@ fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> O
         let lines = lines.join(&format!(",{}", newline));
         // Behind the last member a comma, where it has none. A comment that
         // stands behind that member stays on its line.
-        let last_value = members.last().map(|(_, _, end)| *end);
-        if let Some(end) = last_value.filter(|end| !text[*end..closed].trim_start().starts_with(',')) {
+        if let Some(end) = members.last().filter(|member| member.comma.is_none()).map(|member| member.value_end) {
             edits.push((end, end, ",".to_string()));
         }
         // The new members stand under everything the object holds, a
@@ -15681,9 +15757,12 @@ fn answer_failed_assertion(
         let end = ask_parameters(&mut rows, &mut |row, value| {
             let checked = check_parameter(config, &sent, row, value);
             // A value that holds is saved there and then: it is in the file
-            // whatever becomes of the form, or of the run.
-            if matches!(checked, Checked::Holds) {
-                save_parameters(&mut mode, &mut saved, vec![(row.value_path(), value.clone(), row.secret)], &api_path);
+            // whatever becomes of the form, or of the run. One that was
+            // found wrong takes what the file has for its path out of it:
+            // the next run is not to write a value that was typed over.
+            match checked {
+                Checked::Holds => save_parameters(&mut mode, &mut saved, vec![(row.value_path(), value.clone(), row.secret)], &api_path),
+                _ => unsave_parameter(&mut mode, &mut saved, &row.value_path(), &api_path),
             }
             checked
         });
@@ -15755,7 +15834,12 @@ fn answer_failed_assertion(
 /// said in one line when its form is gone.
 #[derive(Default)]
 struct Saved {
-    values: usize,
+    /// The paths that were saved, and of them the ones the file had a value
+    /// for before.
+    values: Vec<String>,
+    had: Vec<String>,
+    /// The paths whose value was taken out of the file: it was found wrong.
+    removed: Vec<String>,
     /// Secrets that were not saved: there was no `--save-secrets`.
     secrets: usize,
     /// Why the file could not be written to.
@@ -15772,11 +15856,47 @@ fn save_parameters(mode: &mut ParamMode, saved: &mut Saved, typed: Vec<(String, 
     let (secrets, values): (Vec<_>, Vec<_>) = typed.into_iter().filter(|(_, value, _)| !is_masked(value)).partition(|(_, _, secret)| *secret && !mode.save_secrets);
     let values: Vec<(String, Value)> = values.into_iter().map(|(path, value, _)| (path, value)).collect();
     saved.secrets += secrets.len();
-    if !values.is_empty() {
-        match mode.save(&values, api_path) {
-            Ok(()) => saved.values += values.len(),
-            Err(e) => saved.failed = Some(e),
+    if values.is_empty() {
+        return;
+    }
+    let paths: Vec<String> = values.iter().map(|(path, _)| resolve_request_path(api_path, path)).collect();
+    let had: Vec<String> = paths.iter().filter(|path| mode.default_for(path).is_some()).cloned().collect();
+    match mode.save(&values, api_path) {
+        Ok(()) => {
+            for path in paths {
+                if !saved.values.contains(&path) {
+                    if had.contains(&path) || saved.removed.contains(&path) {
+                        saved.had.push(path.clone());
+                    }
+                    saved.values.push(path.clone());
+                }
+                saved.removed.retain(|removed| *removed != path);
+            }
         }
+        Err(e) => saved.failed = Some(e),
+    }
+}
+
+/// Take the value of `path` out of the parameters file, where `-m` has one
+/// and it holds one: a value that was found wrong is not what the next run
+/// is to write. Nothing is said here: a form is on the screen.
+fn unsave_parameter(mode: &mut ParamMode, saved: &mut Saved, path: &str, api_path: &str) {
+    if mode.file.is_empty() {
+        return;
+    }
+    match mode.remove(path, api_path) {
+        Ok(false) => {}
+        Ok(true) => {
+            let path = resolve_request_path(api_path, path);
+            // One that this form saved, and the file did not have before,
+            // is neither saved nor removed.
+            let ours = saved.values.contains(&path) && !saved.had.contains(&path);
+            saved.values.retain(|value| *value != path);
+            if !ours && !saved.removed.contains(&path) {
+                saved.removed.push(path);
+            }
+        }
+        Err(e) => saved.failed = Some(e),
     }
 }
 
@@ -15788,8 +15908,11 @@ fn say_saved(mode: &ParamMode, saved: &Saved) {
     }
     let count = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
     let mut said: Vec<String> = Vec::new();
-    if saved.values > 0 {
-        said.push(count(saved.values, "value"));
+    if !saved.values.is_empty() {
+        said.push(count(saved.values.len(), "value"));
+    }
+    if !saved.removed.is_empty() {
+        said.push(format!("{} removed", count(saved.removed.len(), "value")));
     }
     if saved.secrets > 0 {
         said.push(format!("{} not saved, see --save-secrets", count(saved.secrets, "secret")));
@@ -16342,7 +16465,9 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
             Checked::Fails(was, expected) => (row.was, row.expected, row.note) = (was, expected, None),
             Checked::Refused(why) => row.note = Some(ParamNote::Refused(why)),
         }
-        row.rejected = Some(value);
+        // It is on the server now: a value that held before is not what
+        // the path holds, and is written again when it is typed again.
+        (row.rejected, row.checked) = (Some(value), None);
         *flash = Some(Instant::now());
         false
     };
@@ -40679,6 +40804,62 @@ PUT /flags/open true   > /tmp/f.json
         for other in ["[1]", "{} {}", "{ \"a\": 1", "5"] {
             assert_eq!(with(other, &ann), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_value_is_taken_out_of_a_parameters_file_that_keeps_what_it_holds() {
+        let without = |text: &str, path: &str| params_text_without(text, path, "/api/v1").unwrap();
+        let text = "// mine\n{\n  \"api/v1/a/n\": 1, // one\n  \"/a/list\": [1,\n    2],\n  // last\n  \"api/v1/a/z\": \"}\"\n}\n";
+        // A member takes the lines it has to itself with it.
+        assert_eq!(without(text, "api/v1/a/list"), ("// mine\n{\n  \"api/v1/a/n\": 1, // one\n  // last\n  \"api/v1/a/z\": \"}\"\n}\n".to_string(), true));
+        // A comment behind it stays, and so does one above the next member.
+        assert_eq!(without(text, "/a/n"), ("// mine\n{\n  // one\n  \"/a/list\": [1,\n    2],\n  // last\n  \"api/v1/a/z\": \"}\"\n}\n".to_string(), true));
+        // The last member leaves no comma behind the one in front of it.
+        assert_eq!(without(text, "/api/v1/a/z"), ("// mine\n{\n  \"api/v1/a/n\": 1, // one\n  \"/a/list\": [1,\n    2]\n  // last\n}\n".to_string(), true));
+        // On one line, and the only member.
+        assert_eq!(without("{ \"/a/n\": 1, \"/a/m\": 2, \"/a/o\": 3 }", "/a/m").0, "{ \"/a/n\": 1, \"/a/o\": 3 }");
+        assert_eq!(without("{ \"/a/n\": 1, \"/a/m\": 2 }", "/a/m").0, "{ \"/a/n\": 1 }");
+        assert_eq!(without("{ \"/a/n\": 1, \"/a/m\": 2 }", "/a/n").0, "{ \"/a/m\": 2 }");
+        assert_eq!(without("{\r\n  \"/a/n\": 1\r\n}\r\n", "/a/n").0, "{\r\n}\r\n");
+        // Every member that names the path goes, however it writes it.
+        assert_eq!(without("{\n  \"/a/n\": 1,\n  \"api/v1/a/n\": 2,\n  \"/a/m\": 3\n}", "v1/a/n").0, "{\n  \"/a/m\": 3\n}");
+        // A path the file does not name changes nothing, and neither does
+        // a file with no object in it.
+        assert_eq!(without(text, "/a/none"), (text.to_string(), false));
+        assert_eq!(without("// nothing yet\n", "/a/n"), ("// nothing yet\n".to_string(), false));
+        assert_eq!(params_text_without("[1]", "/a/n", "/api/v1"), None);
+        // What is left reads as the values that are left.
+        for path in ["/a/n", "/a/list", "/a/z"] {
+            let left = without(text, path).0;
+            assert!(serde_json::from_str::<Value>(&normalize_request_text(&without_comments_around(&left)).unwrap()).is_ok(), "{left}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_found_wrong_is_no_value_of_the_parameters_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.json");
+        fs::write(&file, "{\n  \"/a/b\": 1\n}\n").unwrap();
+        let mut mode = ParamMode::read(file.to_str().unwrap(), "/api/v1").unwrap();
+        let mut saved = Saved::default();
+        let typed = |path: &str, value: Value| vec![(path.to_string(), value, false)];
+        // One the file had: it is removed, and saved again when it holds.
+        unsave_parameter(&mut mode, &mut saved, "api/v1/a/b", "/api/v1");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\n}\n");
+        assert_eq!((mode.default_for("/api/v1/a/b"), saved.values.len(), saved.removed.len()), (None, 0, 1));
+        save_parameters(&mut mode, &mut saved, typed("api/v1/a/b", json!(2)), "/api/v1");
+        assert_eq!((saved.values.len(), saved.removed.len()), (1, 0));
+        unsave_parameter(&mut mode, &mut saved, "api/v1/a/b", "/api/v1");
+        assert_eq!((saved.values.len(), saved.removed.len()), (0, 1));
+        // One this form saved, and the file did not have: neither.
+        save_parameters(&mut mode, &mut saved, typed("api/v1/a/c", json!(1)), "/api/v1");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\n  \"api/v1/a/c\": 1\n}\n");
+        unsave_parameter(&mut mode, &mut saved, "api/v1/a/c", "/api/v1");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\n}\n");
+        assert_eq!((saved.values.len(), saved.removed.len(), saved.failed.is_none()), (0, 1, true));
+        // One the file never had changes nothing.
+        unsave_parameter(&mut mode, &mut saved, "api/v1/a/d", "/api/v1");
+        assert_eq!((saved.values.len(), saved.removed.len()), (0, 1));
     }
 
     #[test]

@@ -14687,6 +14687,23 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     assert!(at("> params.json (1 value)") < at("PUT /assert {") && at("PUT /assert {") < at("409 Conflict"), "{shown}");
     assert_eq!(shown.matches("PUT /assert {").count(), 1, "{shown}");
 
+    // A value that is found wrong takes what the file has for its path out
+    // of it: the next run is not to write a value that was typed over. The
+    // rest of the file stays as it is written.
+    let server = RecordingServer::start();
+    std::fs::write(d.join("params.json"), "// mine\n{\n  \"/param/x/name\": \"new\", // kept\n  \"/param/stuck/name\": \"old\"\n}\n").unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "params.json", "p.api"], 100, 30);
+    term.send(b"\x15bad\r");
+    param_seen(&mut term, &server, 6);
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "// mine\n{\n  \"/param/x/name\": \"new\" // kept\n}\n");
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert!(pty::plain(&term.screen).contains("> params.json (1 value removed)"), "{}", term.screen);
+    // The next run has no value for it, and asks.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-s", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.sent, [asserted, "PUT /param/x/name \"new\"", asserted, "GET /after"], "{}", ran.stderr);
+
     // `-m` alone asks and saves nowhere.
     let server = RecordingServer::start();
     let before = std::fs::read_dir(d).unwrap().count();
