@@ -1642,8 +1642,12 @@ api -m params.json PUT /assert @asserts.json
     whole, and what is still not as asserted is asked for again.
   - **The members of an object are not asserted alone.** They are written
     as one `PUT` of the object when the form ends.
-  - What the form asks the server is not in the log: the assertion of one
-    path, like the `~metadata` of a field.
+  - **The form and its assertion are one thing in the log.** What the form
+    sends is not logged: the write of a value, taken or refused, the
+    assertion of one path, the `~metadata` of a field. A value that is
+    typed five times is five writes, and none of them is in the log. What
+    is logged is the `PUT /assert` itself, once, with the answer that
+    stands when the form is gone.
   - **Esc leaves it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). What was confirmed before
     is written, and stays. `ctrl+c` ends the run.
@@ -1672,13 +1676,13 @@ api -m params.json PUT /assert @asserts.json
   answer that was asked for; a `400`, or any other status, is red as ever.
 - **A secret is not shown.** A value the server masks (`********`), or
   whose type is a secret, has what is there, what is expected of it and
-  what is typed drawn as the mask or as dots, and is the mask in the log
-  of its write (`PUT <path> "********"`). The mask itself is never filled
+  what is typed drawn as the mask or as dots. One that is written from the
+  parameters file is the mask in the log of its write (`PUT <path>
+  "********"`). The mask itself is never filled
   in or suggested.
-- **Every write is in the log**, as the request it is, in front of the
-  assertion it was written for. The writes of a form are logged when the
-  form is gone, in the order they were made: a value that was typed again
-  is two writes.
+- **A value of the parameters file is logged as the request it is**, in
+  front of the assertion it was written for. That is what a run without a
+  terminal leaves to read. What is typed in the form is not logged (above).
 
   ```
   PUT api/v1/people/com.heads.foo=123/name "Johnny"
@@ -1687,10 +1691,10 @@ api -m params.json PUT /assert @asserts.json
   └─HTTP/1.1 200 OK 0.01s
   ```
 
-- **A write that is refused does not end the run**, under `-f` neither: its
-  status is in the log, and the form says why (`refused: 400 Bad Request:
-  failed coercion: …`): in its notice for a value that was typed, and under
-  the tree for a value of the parameters file. A value of the file that was
+- **A write that is refused does not end the run**, under `-f` neither. The
+  form says why (`refused: 400 Bad Request: failed coercion: …`): in its
+  notice for a value that was typed, and under the tree for a value of the
+  parameters file, whose status is in the log too. A value of the file that was
   written and is asked for says `written, and it is still not as
   asserted`: the server does not say beforehand that no write changes a
   value.

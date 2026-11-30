@@ -14261,10 +14261,10 @@ fn param_mode_asks_for_what_fails_in_a_form() {
         ]
     );
     // The assertion still fails, and is asked about again: it is not in
-    // the log yet, and neither is a `409`. The writes are.
+    // the log yet, and neither is a `409`. What the form wrote is not in
+    // the log at all: the form and its assertion are one thing there.
     let said = pty::plain(&term.screen);
-    assert!(!said.contains("409") && !said.contains("PUT /assert"), "{}", term.screen);
-    assert!(said.contains("PUT api/v1/param/x/age 42"), "{}", term.screen);
+    assert!(!said.contains("409") && !said.contains("PUT /assert") && !said.contains("PUT api/"), "{}", term.screen);
     // What is left is asked for again.
     let form = param_form(&term, 100);
     assert_eq!(
@@ -14294,14 +14294,18 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     let rows = pty::rows(&term.screen, 100);
     let shown = rows.join("\n");
     assert!(!shown.contains("to move") && !shown.contains("Add the missing values"), "{shown}");
-    assert!(shown.contains("PUT api/v1/param/x/age 42") && shown.contains("GET /after"), "{shown}");
-    // The assertion is logged once, with the `409` that stands, behind the
-    // writes and in front of what the batch goes on with. It is said as an
-    // answer that was asked for, not as an error.
+    assert!(shown.contains("GET /after"), "{shown}");
+    // The assertion is logged once, with the `409` that stands, in front of
+    // what the batch goes on with. It is said as an answer that was asked
+    // for, not as an error. It is all of the form that is in the log: no
+    // write of a value, taken or refused, and no assertion of one path.
+    let logged: Vec<&String> = rows.iter().filter(|row| !row.is_empty()).collect();
+    assert_eq!(logged.len(), 5, "{rows:#?}");
+    assert!(logged[0].starts_with("[http://") && logged[1].starts_with("PUT /assert {") && logged[3] == "GET /after", "{rows:#?}");
     assert_eq!(shown.matches("└─HTTP/1.1 409 Conflict").count(), 1, "{shown}");
     assert_eq!(shown.matches("PUT /assert {").count(), 1, "{shown}");
     let at = |what: &str| shown.find(what).unwrap_or_else(|| panic!("no {what}: {shown}"));
-    assert!(at("PUT api/v1/param/y/bare") < at("PUT /assert {") && at("PUT /assert {") < at("└─HTTP/1.1 409") && at("└─HTTP/1.1 409") < at("GET /after"), "{shown}");
+    assert!(at("PUT /assert {") < at("└─HTTP/1.1 409") && at("└─HTTP/1.1 409") < at("GET /after"), "{shown}");
     assert!(term.screen.contains("\x1b[38;5;208m409 Conflict") && !term.screen.contains("\x1b[31m409"), "{:?}", term.screen);
     assert!(term.is_cooked(), "the terminal was left raw");
 }
@@ -14339,9 +14343,10 @@ fn param_mode_asks_for_the_members_of_an_object() {
     term.send(b"\r");
     // (The server tells what was written from its log: it is not taken yet.)
     param_seen(&mut term, &server, 3);
-    // The secret is not in the log, and the member that is left is asked for again.
+    // The write of the object is not in the log, and the member that is
+    // left is asked for again.
     let shown = pty::plain(&term.screen);
-    assert!(shown.contains("PUT api/v1/param/record {\"name\":\"Jo\",\"secret\":\"********\"}"), "{shown}");
+    assert!(!shown.contains("PUT api/") && !shown.contains("hunter2"), "{shown}");
     let form = param_form(&term, 100);
     assert_eq!(
         form[..4],
@@ -14541,8 +14546,9 @@ fn param_mode_shows_nothing_of_a_secret() {
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     // (The assertion of its path alone is the whole assertion here.)
     assert_eq!(server.take(), [asserted, "PUT /param/x/secret \"s3\"", asserted, asserted]);
+    // Its write is not in the log, as no write of the form is.
     let shown = pty::plain(&term.screen);
-    assert!(shown.contains("PUT api/v1/param/x/secret \"********\""), "{shown}");
+    assert!(!shown.contains("PUT api/"), "{shown}");
     assert!(!shown.contains("s3") && !term.screen.contains("hunter2\x1b"), "{shown}");
 }
 
@@ -14657,11 +14663,12 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), kept);
     let shown = pty::rows(&term.screen, 100).join("\n");
     assert!(shown.contains("> params.json (1 value)"), "{shown}");
-    // Every write is in the log, also of the value that did not hold, in
-    // front of the assertion and the `409` that stands.
+    // What the form sent is not in the log: not the write of the value
+    // that holds, nor of the one that does not. The assertion is, once,
+    // with the `409` that stands.
     let at = |what: &str| shown.find(what).unwrap_or_else(|| panic!("no {what}: {shown}"));
-    assert!(at("PUT api/v1/param/x/name \"new\"") < at("PUT api/v1/param/stuck/name \"bad\""), "{shown}");
-    assert!(at("PUT api/v1/param/stuck/name \"bad\"") < at("PUT /assert {") && at("PUT /assert {") < at("409 Conflict"), "{shown}");
+    assert!(!shown.contains("PUT api/"), "{shown}");
+    assert!(at("> params.json (1 value)") < at("PUT /assert {") && at("PUT /assert {") < at("409 Conflict"), "{shown}");
     assert_eq!(shown.matches("PUT /assert {").count(), 1, "{shown}");
 
     // `-m` alone asks and saves nowhere.

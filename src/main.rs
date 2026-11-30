@@ -15457,43 +15457,31 @@ enum Checked {
     Refused(String),
 }
 
-/// A write that was made while the form was open, for the log: the request
-/// it was, and what it was answered.
-struct EarlyWrite {
-    path: String,
-    shown: Value,
-    answered: Option<(u16, Duration)>,
-}
-
 /// Send a request of the form's own: nothing of it is printed, it is no
 /// request of the run for `-f` to stop at, and its answer is handed back.
-fn form_request(config: &mut Config, method: &str, uri: &str, body: &str) -> (Option<(u16, String)>, Duration) {
+/// The form and what it sends are one thing in the log of a run: the
+/// `PUT /assert` it answers, with the status that stands.
+fn form_request(config: &mut Config, method: &str, uri: &str, body: &str) -> Option<(u16, String)> {
     let (quiet, silent, check_only, expect_falsy) = (config.quiet, config.silent, config.check_only, config.expect_falsy);
     (config.quiet, config.silent, config.check_only, config.expect_falsy) = (true, true, true, false);
     config.last_response = None;
-    let start = Instant::now();
     run_non_interactive(config, method, uri, body);
-    let elapsed = start.elapsed();
     (config.quiet, config.silent, config.check_only, config.expect_falsy) = (quiet, silent, check_only, expect_falsy);
-    (config.last_response.take(), elapsed)
+    config.last_response.take()
 }
 
 /// Write the value that was confirmed for `row` and send the assertion of
 /// its path alone, as it was sent in `sent`: a value that is not as asserted
 /// is said where it was typed, not when the whole form is done.
-fn check_parameter(config: &mut Config, sent: &[Map<String, Value>], row: &ParamRow, value: &Value, log: &mut Vec<EarlyWrite>) -> Checked {
-    let shown = if row.secret { Value::String(MASKED_VALUES[0].to_string()) } else { value.clone() };
-    let (answer, elapsed) = form_request(config, "PUT", &row.path, &value.to_string());
-    log.push(EarlyWrite { path: row.path.clone(), shown, answered: answer.as_ref().map(|(status, _)| (*status, elapsed)) });
-    match answer {
+fn check_parameter(config: &mut Config, sent: &[Map<String, Value>], row: &ParamRow, value: &Value) -> Checked {
+    match form_request(config, "PUT", &row.path, &value.to_string()) {
         Some((200..=299, _)) => {}
         Some((status, said)) => return Checked::Refused(describe_refusal(status, &said)),
         None => return Checked::Refused("no answer".to_string()),
     }
     let Some(assertion) = assertion_sent(sent, &row.path) else { return Checked::Holds };
     let alone = Value::Object(Map::from_iter([(row.path.clone(), assertion.clone())]));
-    let (answer, _) = form_request(config, "PUT", "/assert", &alone.to_string());
-    let Some((409, said)) = answer else { return Checked::Holds };
+    let Some((409, said)) = form_request(config, "PUT", "/assert", &alone.to_string()) else { return Checked::Holds };
     let failed = failed_parameters(&said).unwrap_or_default();
     match failed.into_iter().find(|of| of.path == row.path && of.member.is_none()) {
         // What was not compared is not judged here: the whole assertion is.
@@ -15675,18 +15663,19 @@ fn answer_failed_assertion(
     let mut held_paths: Vec<String> = Vec::new();
     // The form was left with esc: the `409` stands.
     let mut gave_up = false;
+    // The writes are the form's: they are not in the log.
+    let mut of_form = false;
     let asks = writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer();
     if asks {
         config.param = Some(mode);
         describe_parameters(config, &mut rows);
         mode = config.param.take().unwrap_or_default();
-        // A value is written and asserted when it is confirmed. Its write
-        // is logged when the form is gone: while it is asked, only the form
-        // is there.
+        // A value is written and asserted when it is confirmed. What the
+        // form sends is not in the log: the form and the assertion it
+        // answers are one thing there.
         let sent = assertions_sent(body);
-        let mut early: Vec<EarlyWrite> = Vec::new();
         let end = ask_parameters(&mut rows, &mut |row, value| {
-            let checked = check_parameter(config, &sent, row, value, &mut early);
+            let checked = check_parameter(config, &sent, row, value);
             // A value that holds is saved there and then: it is in the file
             // whatever becomes of the form, or of the run.
             if matches!(checked, Checked::Holds) {
@@ -15694,13 +15683,6 @@ fn answer_failed_assertion(
             }
             checked
         });
-        for write in &early {
-            say_request_line(config, &format_batch_log_line(config, "PUT", &write.path, &write.shown.to_string()));
-            let status = write.answered.and_then(|(status, elapsed)| Some((reqwest::StatusCode::from_u16(status).ok()?, elapsed)));
-            if let Some((status, elapsed)) = status.filter(|_| !config.silent) {
-                say_status(config, status, elapsed, false);
-            }
-        }
         // What was written and holds is set, however the form ended, and
         // is saved already.
         let held: Vec<&ParamRow> = rows.iter().filter(|row| row.checked.is_some() && row.checked == row.value()).collect();
@@ -15718,6 +15700,7 @@ fn answer_failed_assertion(
                     .collect();
                 typed_values.extend(typed.iter().map(|(row, value)| (row.value_path(), value.clone(), row.secret)));
                 writes = param_writes(typed);
+                of_form = true;
             }
             Ok(FormEnd::GaveUp) => gave_up = true,
             Ok(FormEnd::Quit) => {
@@ -15737,7 +15720,7 @@ fn answer_failed_assertion(
     }
     let mut taken: Vec<String> = held_paths;
     for write in writes {
-        let note = write_parameter(config, &write);
+        let note = write_parameter(config, &write, !of_form);
         for value in &write.values {
             mode.notes.insert(resolved(value), note.clone());
         }
@@ -15830,19 +15813,25 @@ fn say_request_line(config: &Config, line: &str) {
     }
 }
 
-/// `PUT <path> <value>`, logged with its status. A secret is not logged.
-fn write_parameter(config: &mut Config, write: &ParamWrite) -> ParamNote {
-    say_request_line(config, &format_batch_log_line(config, "PUT", &write.path, &write.shown.to_string()));
-    // The answer is a verdict: its body is not data of the run, and under
-    // `-f` a refused value is the form's to say, not the end of the run.
-    let (check_only, expect_falsy) = (config.check_only, config.expect_falsy);
-    config.check_only = true;
-    config.expect_falsy = false;
-    config.last_response = None;
-    run_non_interactive(config, "PUT", &write.path, &write.body.to_string());
-    config.check_only = check_only;
-    config.expect_falsy = expect_falsy;
-    match config.last_response.take() {
+/// `PUT <path> <value>`. A value of the parameters file is logged with its
+/// status (`logged`), a secret as its mask. A write of the form is not: the
+/// form and the assertion it answers are one thing in the log.
+fn write_parameter(config: &mut Config, write: &ParamWrite, logged: bool) -> ParamNote {
+    let body = write.body.to_string();
+    let answer = if logged {
+        say_request_line(config, &format_batch_log_line(config, "PUT", &write.path, &write.shown.to_string()));
+        // The answer is a verdict: its body is not data of the run, and
+        // under `-f` a refused value is not the end of the run.
+        let (check_only, expect_falsy) = (config.check_only, config.expect_falsy);
+        (config.check_only, config.expect_falsy) = (true, false);
+        config.last_response = None;
+        run_non_interactive(config, "PUT", &write.path, &body);
+        (config.check_only, config.expect_falsy) = (check_only, expect_falsy);
+        config.last_response.take()
+    } else {
+        form_request(config, "PUT", &write.path, &body)
+    };
+    match answer {
         Some((status, _)) if (200..300).contains(&status) => ParamNote::Written,
         Some((status, answer)) => ParamNote::Refused(describe_refusal(status, &answer)),
         None => ParamNote::Refused("no answer".to_string()),
