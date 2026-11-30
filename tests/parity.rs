@@ -308,12 +308,13 @@ fn answer(
         // What a value is: a text, unless its path says otherwise. One
         // named `bare` has no metadata.
         let member = of.rsplit('/').next().unwrap_or("");
-        let kind = ["secret", "age", "flag", "status"].into_iter().find(|kind| member.contains(kind));
+        let kind = ["secret", "age", "flag", "status", "labels"].into_iter().find(|kind| member.contains(kind));
         let kind = match kind {
             Some("secret") => "secret?",
             Some("age") => "number?",
             Some("flag") => "boolean",
             Some("status") => "'Active', 'Inactive' or 'Pending'",
+            Some("labels") => "string[]?",
             _ => "strict string?",
         };
         if member.contains("bare") {
@@ -14461,6 +14462,44 @@ fn param_mode_draws_an_array_as_the_json_it_is() {
         without_checks(server.take(), asserted),
         [asserted, "PUT /param/x/age 7", "PUT /param/x/name [\"Jahnny\",\"Bahnny\",{\"n\":1}]", asserted]
     );
+}
+
+/// A field whose type is a list (`string[]`) is no text: what is typed in
+/// it is the JSON array it is, drawn without quotes and written as a list.
+/// What is no list, as one that is not closed, is not sent: the field says
+/// so, and the form does not end on it.
+#[cfg(unix)]
+#[test]
+fn param_mode_reads_a_list_as_a_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/x/labels":{"is not":null,"suggest":[["kiosk","24h"]]}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let server = RecordingServer::start();
+    let mut term = open_param_form(&server, d, &["-sm", "p.api"], 100, 30);
+    assert_eq!(param_typed(&param_form(&term, 100), "labels"), "[\"kiosk\", \"24h\"]", "{}", term.screen);
+    // Edited, it is still the list that is typed, in no quotes of a text.
+    term.send(b"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_typed(&param_form(&term, 100), "labels"), "[\"kiosk\"", "{}", term.screen);
+    // A list that is not closed is not sent.
+    term.send(b"\r");
+    term.pump(Duration::from_millis(500));
+    let form = param_form(&term, 100);
+    assert_eq!(
+        form[form.len() - 4..],
+        ["The labels of the thing", "not sent: the value is a list, written as [\"a\", \"b\"]", "must not be null", PARAM_KEYS],
+        "{form:#?}"
+    );
+    assert_eq!(server.seen(), 1, "{}", term.screen);
+    // Neither is a text. Closed, the list is written as the list it is.
+    term.send(b"\x15kiosk\r");
+    term.pump(Duration::from_millis(500));
+    assert_eq!(server.seen(), 1, "{}", term.screen);
+    term.send(b"\x15[\"kiosk\"]\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    // The assertion of the one path, alone, is the assertion whole.
+    assert_eq!(server.take(), [asserted, "PUT /param/x/labels [\"kiosk\"]", asserted, asserted]);
 }
 
 /// A form that is answered until the assertion holds: the run goes on, and

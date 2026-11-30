@@ -14860,6 +14860,9 @@ enum ParamNote {
     Written,
     /// The write was refused, with what the server said.
     Refused(String),
+    /// What is typed is not a value of the field (a list that is not
+    /// closed): nothing was sent.
+    HeldBack(&'static str),
 }
 
 impl ParamMode {
@@ -15164,6 +15167,9 @@ struct ParamRow {
     /// The value is a text (its type is a string): what is typed is that
     /// text, also where it could be read as JSON (`42`, `true`).
     textual: bool,
+    /// The value is a list (its type is `string[]`): what is typed is the
+    /// JSON array it is, or is not sent.
+    list: bool,
     /// What the value is: as the failed assertion says it (`description`),
     /// or else as the API says it of the path (`~metadata`).
     description: Option<String>,
@@ -15194,6 +15200,9 @@ struct ParamRow {
     /// which is where it stands in a value that was filled in.
     caret: Option<usize>,
 }
+
+/// What is said of a field that holds a list, where what is typed is none.
+const NOT_A_LIST: &str = "not sent: the value is a list, written as [\"a\", \"b\"]";
 
 /// The directives of a write envelope. In an assertion they stand where a
 /// value does (`"is": { "@resolveValue": "api/v1/…" }`), and the server
@@ -15282,6 +15291,25 @@ impl ParamRow {
             return Some(Value::String(self.text.clone()));
         }
         Some(serde_json::from_str(typed).unwrap_or_else(|_| Value::String(typed.to_string())))
+    }
+
+    /// Why what is typed is not sent: it is not the list the field holds,
+    /// or it opens as a list or an object does and is not JSON. Sent, it
+    /// would be written as a text.
+    fn held_back(&self) -> Option<&'static str> {
+        let typed = self.text.trim();
+        let chosen = self.picked.and_then(|at| self.suggestions.get(at)).is_some_and(|of| !of.is_string());
+        if typed.is_empty() || self.secret || self.textual || chosen {
+            return None;
+        }
+        match serde_json::from_str::<Value>(typed) {
+            Ok(value) if self.list && !value.is_array() => Some(NOT_A_LIST),
+            Ok(_) => None,
+            Err(_) if self.list => Some(NOT_A_LIST),
+            Err(_) if typed.starts_with('[') => Some("not sent: a list that can't be read, as [\"a\", \"b\"] can"),
+            Err(_) if typed.starts_with('{') => Some("not sent: an object that can't be read, as {\"a\": 1} can"),
+            Err(_) => None,
+        }
     }
 
     /// Whether the assertion says that the value must not be `value`.
@@ -15454,6 +15482,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             picked: None,
             secret,
             textual: false,
+            list: false,
             description,
             note: None,
             matches: None,
@@ -15657,7 +15686,9 @@ fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
         row.secret |= kind.contains("secret");
         // A text, or one of a few: the literals of an enum are strings.
         let literals = type_alternatives(text("type").unwrap_or(""));
-        row.textual = kind.contains("string") || literals.first().is_some_and(Value::is_string);
+        // A list of texts is no text: it is typed as the JSON array it is.
+        row.list = kind.trim_end_matches('?').trim_end_matches(" or null").trim_end().ends_with("[]");
+        row.textual = (kind.contains("string") && !kind.contains('[')) || literals.first().is_some_and(Value::is_string);
         // A type of a few values offers them, where the assertion does not
         // say what the value is to be.
         let chosen_for_it = row.expected.iter().any(|(key, _)| key == "is" || key == "is in");
@@ -16375,6 +16406,7 @@ fn param_form_lines_with(
     match row.note.as_ref().filter(|_| stands) {
         Some(ParamNote::Refused(why)) => info.push(fit_to_width(&format!("refused: {}", collapse_newlines_for_log(why)), width).red().to_string()),
         Some(ParamNote::Written) => info.push(fit_to_width("written, and it is still not as asserted", width)),
+        Some(ParamNote::HeldBack(why)) => info.push(fit_to_width(why, width).red().to_string()),
         None => {}
     }
     let needs = param_needs(row, true);
@@ -16519,6 +16551,13 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
     // Confirm the value of a field: whether the form may go on from it.
     let mut confirm = |rows: &mut [ParamRow], at: usize, flash: &mut Option<Instant>| -> bool {
         rows[at].changed = false;
+        // What can't be the value of the field is not sent.
+        if let Some(why) = rows[at].held_back() {
+            let row = &mut rows[at];
+            (row.rejected, row.checked, row.note) = (row.value(), None, Some(ParamNote::HeldBack(why)));
+            *flash = Some(Instant::now());
+            return false;
+        }
         let Some(value) = rows[at].value().filter(|_| rows[at].member.is_none()) else { return true };
         if rows[at].checked.as_ref() == Some(&value) {
             return true;

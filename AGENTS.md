@@ -1604,6 +1604,13 @@ api -m params.json PUT /assert @asserts.json
     an empty field is still not written. Any other value is JSON where what
     is typed is JSON (`42`, `true`, `{"a": 1}`), in the colours of that
     JSON, and text otherwise. `ctrl+u` empties the field.
+  - **A list is typed as the JSON array it is** (`["kiosk", "24h"]`), also
+    a list of texts: a field whose type is a list (`string[]`) is no text,
+    and has no quotes drawn around it. What is no list there is not sent,
+    and neither is, in any field that is no text, what opens as a list or
+    an object does and can't be read (`["kiosk"`): the field says so in red
+    (`not sent: the value is a list, written as ["a", "b"]`), as a value
+    that is wrong, and the form does not end on it.
   - **A field is edited as a line of an editor is.** `←`/`→` walk the
     cursor through what is there, a value that was filled in too, and what
     is typed or pasted goes in where it stands. `home`/`end` (`ctrl+a`,
