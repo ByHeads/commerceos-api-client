@@ -15781,6 +15781,7 @@ fn expectation_words(key: &str) -> &str {
 /// in the colours of the JSON it is. The keys are the last line, dimmed.
 ///
 /// ```text
+///
 /// ─── Add the missing values ────────────────────────────────────
 /// api/v1/people/com.heads.foo=123
 ///   └──name:           "Jahnny"
@@ -15792,7 +15793,8 @@ fn expectation_words(key: &str) -> &str {
 /// ↑/↓ to move, tab for suggestions, enter to confirm, esc to skip
 /// ```
 ///
-/// The title stands in a rule that is as wide as the terminal. A path that takes no value is one
+/// The title stands in a rule that is as wide as the terminal, under a blank
+/// line that sets the form off from the log. A path that takes no value is one
 /// dimmed line, with the reason. No line is wider than the terminal, so
 /// none wraps: a path is cut in front, where it says least, and a value
 /// being typed keeps its end. No more lines are made than fit on the screen
@@ -15956,7 +15958,7 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     // furthest from the cursor.
     let avail = if height > 0 { height.saturating_sub(1).max(2) } else { usize::MAX };
     let total = |title: bool, tree: usize, info: usize, blanks: bool| {
-        usize::from(title) + tree + info + if blanks { 1 + usize::from(info > 0) } else { 0 } + 1
+        usize::from(title) + tree + info + if blanks { usize::from(title) + 1 + usize::from(info > 0) } else { 0 } + 1
     };
     let blanks = avail == usize::MAX || total(true, cost(0, headings.len() - 1), info.len(), true) <= avail;
     // The field that is typed in keeps the path it stands under.
@@ -15993,6 +15995,10 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     let tree: Vec<String> = tree.into_iter().skip(cut).take(fits).collect();
     let mut lines: Vec<String> = Vec::new();
     if titled {
+        // A blank line sets the form off from the log above it.
+        if blanks {
+            lines.push(String::new());
+        }
         // The title stands in a rule that is as wide as the terminal. It is
         // drawn as the text is, and the rule is dimmed.
         let title = fit_to_width(PARAM_TITLE, terminal.saturating_sub(4));
@@ -40470,18 +40476,18 @@ PUT /flags/open true   > /tmp/f.json
         let (lines, line, column) = param_form_lines(&rows, 1, 51, 40);
         assert_eq!(lines, FORM_AT_51, "{lines:#?}");
         // The cursor stands behind what is typed on the chosen line.
-        assert_eq!((line, column), (4, str_width("  └──name:   A")));
+        assert_eq!((line, column), (5, str_width("  └──name:   A")));
         // The field the cursor is on is drawn as the text is, an array in
         // the colours of the JSON it is. The other fields are faded.
         let mut listed = rows.clone();
         listed[0].text = "[\"a\", 1]".to_string();
         let drawn = |chosen: usize| super::param_form_lines(&listed, chosen, 100, 40).0;
         if colored::control::SHOULD_COLORIZE.should_colorize() {
-            assert!(drawn(0)[2].contains("\x1b[38;5;245m[\x1b[0m\x1b[38;5;114m\"a\"\x1b[0m, \x1b[38;5;179m1\x1b[0m\x1b[38;5;245m]\x1b[0m"), "{:?}", drawn(0)[2]);
-            assert!(drawn(1)[2].contains("\x1b[38;5;248mname    [\"a\", 1]\x1b[0m"), "{:?}", drawn(1)[2]);
-            assert!(drawn(1)[4].contains("\x1b[1mname\x1b[0m    A"), "{:?}", drawn(1)[4]);
+            assert!(drawn(0)[3].contains("\x1b[38;5;245m[\x1b[0m\x1b[38;5;114m\"a\"\x1b[0m, \x1b[38;5;179m1\x1b[0m\x1b[38;5;245m]\x1b[0m"), "{:?}", drawn(0)[3]);
+            assert!(drawn(1)[3].contains("\x1b[38;5;248mname    [\"a\", 1]\x1b[0m"), "{:?}", drawn(1)[3]);
+            assert!(drawn(1)[5].contains("\x1b[1mname\x1b[0m    A"), "{:?}", drawn(1)[5]);
             // The title is drawn as the text is, in a rule that is dimmed.
-            assert!(drawn(0)[0].starts_with("\x1b[2m─── \x1b[0mAdd the missing values\x1b[2m ─"), "{:?}", drawn(0)[0]);
+            assert!(drawn(0)[1].starts_with("\x1b[2m─── \x1b[0mAdd the missing values\x1b[2m ─"), "{:?}", drawn(0)[1]);
         }
         // A text stands in the quotes of the string it is, which are not
         // typed, in the colour of a string, and the cursor in front of the
@@ -40491,19 +40497,19 @@ PUT /flags/open true   > /tmp/f.json
         texts[1].textual = true;
         texts[1].text = String::new();
         let (lines, _, column) = param_form_lines(&texts, 0, 100, 40);
-        assert_eq!((lines[2].as_str(), lines[4].trim_end()), ("  └──name:   \"Johnny\"", "  └──name:"), "{lines:#?}");
+        assert_eq!((lines[3].as_str(), lines[5].trim_end()), ("  └──name:   \"Johnny\"", "  └──name:"), "{lines:#?}");
         assert_eq!(column, str_width("  └──name:   \"Johnny"));
         let (lines, _, column) = param_form_lines(&texts, 1, 100, 40);
-        assert_eq!(lines[2..5], ["  └──name:   \"Johnny\"", "api/v1/org", "  └──name:   \"\""], "{lines:#?}");
+        assert_eq!(lines[3..6], ["  └──name:   \"Johnny\"", "api/v1/org", "  └──name:   \"\""], "{lines:#?}");
         assert_eq!(column, str_width("  └──name:   \""));
         if colored::control::SHOULD_COLORIZE.should_colorize() {
             let drawn = super::param_form_lines(&texts, 0, 100, 40).0;
-            assert!(drawn[2].ends_with("\x1b[38;5;114m\"Johnny\"\x1b[0m"), "{:?}", drawn[2]);
+            assert!(drawn[3].ends_with("\x1b[38;5;114m\"Johnny\"\x1b[0m"), "{:?}", drawn[3]);
             // A number that is typed is drawn as one.
             texts[0].textual = false;
             texts[0].text = "42".to_string();
             let drawn = super::param_form_lines(&texts, 0, 100, 40).0;
-            assert!(drawn[2].ends_with("\x1b[38;5;179m42\x1b[0m"), "{:?}", drawn[2]);
+            assert!(drawn[3].ends_with("\x1b[38;5;179m42\x1b[0m"), "{:?}", drawn[3]);
         }
         // Nothing of a secret is in what is drawn.
         let (lines, _, _) = param_form_lines(&rows, 3, 100, 40);
@@ -40533,11 +40539,15 @@ PUT /flags/open true   > /tmp/f.json
                     let size = format!("{width}x{height} at {chosen}: {lines:#?}");
                     // No line is as wide as the terminal but the rule, which
                     // is exactly that.
-                    let ruled = usize::from(lines[0].starts_with('─'));
-                    assert!(lines[ruled..].iter().all(|l| str_width(l) < width), "{size}");
+                    // The rule stands under a blank line, where there is
+                    // room for the blank lines.
+                    let top = usize::from(lines[0].is_empty());
+                    let ruled = usize::from(lines[top].starts_with('─'));
+                    assert!(top == 0 || ruled == 1, "{size}");
+                    assert!(lines[top + ruled..].iter().all(|l| str_width(l) < width), "{size}");
                     // (A title that is cut has no room for a blank and a rule.)
-                    assert!(ruled == 0 || str_width(&lines[0]) + usize::from(lines[0].ends_with('…')) >= width.max(2), "{size}");
-                    assert!(str_width(&lines[0]) <= width.max(2), "{size}");
+                    assert!(ruled == 0 || str_width(&lines[top]) + usize::from(lines[top].ends_with('…')) >= width.max(2), "{size}");
+                    assert!(str_width(&lines[top]) <= width.max(2), "{size}");
                     assert!(height == 0 || lines.len() < height.max(4), "{size}");
                     assert!(column < width, "{size}");
                     assert!(lines.len() >= 2 && lines.last().unwrap().starts_with("↑"), "{size}");
@@ -40553,13 +40563,13 @@ PUT /flags/open true   > /tmp/f.json
         // A value being typed keeps its end, and a path its end too.
         let (lines, _, _) = param_form_lines(&rows, 0, 24, 40);
         assert_eq!(
-            lines[0..3],
+            lines[1..4],
             ["─── Add the missing val…", "…i/v1/people/com.x.id=1", "  └──name:   …terminal"],
             "{lines:#?}"
         );
         // The rule is as wide as the terminal, whatever is under it.
         let (lines, _, _) = param_form_lines(&rows[..1], 0, 200, 40);
-        assert_eq!(str_width(&lines[0]), 200, "{lines:#?}");
+        assert_eq!((lines[0].as_str(), str_width(&lines[1])), ("", 200), "{lines:#?}");
         // On a short terminal the title gives way to the fields: the one
         // that is typed in is there, under its path.
         let (lines, line, _) = param_form_lines(&rows, 6, 51, 6);
@@ -40589,7 +40599,8 @@ PUT /flags/open true   > /tmp/f.json
             ]
         );
     }
-    const FORM_AT_51: [&str; 18] = [
+    const FORM_AT_51: [&str; 19] = [
+        "",
         "─── Add the missing values ────────────────────────",
         "api/v1/people/com.x.id=1",
         "  └──name:   Johnny",

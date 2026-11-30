@@ -1502,7 +1502,8 @@ api -m params.json PUT /assert @asserts.json
   ↑/↓ to move, tab for suggestions, enter to confirm, esc to skip
   ```
 
-  - **While it is asked for, only the form is there**: a rule as wide as
+  - **While it is asked for, only the form is there**: under a blank line
+    that sets it off from the log, a rule as wide as
     the terminal with `Add the missing values` in it, and under it a tree
     of the records and their fields, one line a field with its name and its
     value. The path of a record is said once, over its fields. The request

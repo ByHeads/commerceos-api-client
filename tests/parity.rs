@@ -14119,7 +14119,8 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     // of the assertion nor its `409` is in the log.
     let rows = pty::rows(&term.screen, 100);
     let top = rows.iter().position(|row| row.contains("Add the missing values")).unwrap();
-    assert!(rows[top - 1].starts_with("[http://"), "{rows:#?}");
+    // A blank line sets the form off from the log.
+    assert!(rows[top - 1].is_empty() && rows[top - 2].starts_with("[http://"), "{rows:#?}");
     let said = pty::plain(&term.screen);
     assert!(!said.contains("409") && !said.contains("PUT /assert"), "{}", term.screen);
     // The cursor starts on the first field, also where a suggestion has
