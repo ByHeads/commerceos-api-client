@@ -15179,6 +15179,9 @@ struct ParamRow {
     /// The cursor left the field with nothing in it: while it is empty, a
     /// red block stands where its value is still to be typed.
     skipped: bool,
+    /// The field was typed in, or a suggestion was picked for it, since its
+    /// value was last confirmed: leaving it with an arrow confirms it.
+    changed: bool,
     /// The value that was confirmed and is not as asserted, or was refused:
     /// while the field holds it, it is drawn as wrong.
     rejected: Option<Value>,
@@ -15456,6 +15459,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             matches: None,
             computed: Vec::new(),
             skipped: false,
+            changed: false,
             rejected: None,
             checked: None,
             text: String::new(),
@@ -16514,6 +16518,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
     let mut flash: Option<Instant> = None;
     // Confirm the value of a field: whether the form may go on from it.
     let mut confirm = |rows: &mut [ParamRow], at: usize, flash: &mut Option<Instant>| -> bool {
+        rows[at].changed = false;
         let Some(value) = rows[at].value().filter(|_| rows[at].member.is_none()) else { return true };
         if rows[at].checked.as_ref() == Some(&value) {
             return true;
@@ -16568,6 +16573,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
             flash = None;
         }
         let left = chosen;
+        let before = rows[chosen].text.clone();
         let row = &mut rows[chosen];
         match read {
             Err(e) => break Err(e),
@@ -16596,8 +16602,20 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                             }
                         }
                     }
-                    KeyCode::Up => chosen = asked[(place + asked.len() - 1) % asked.len()],
-                    KeyCode::Down => chosen = asked[(place + 1) % asked.len()],
+                    // An arrow leaves the field, and what was typed in it
+                    // is written and asserted as enter does it. The cursor
+                    // moves on whatever comes of that: a value that is
+                    // wrong is red where it stands. A value that was
+                    // filled in and not touched is passed as it is, and
+                    // confirmed with the last field.
+                    KeyCode::Up | KeyCode::Down => {
+                        if rows[chosen].changed {
+                            confirm(rows, chosen, &mut flash);
+                        }
+                        flash = None;
+                        let step = if key.code == KeyCode::Up { asked.len() - 1 } else { 1 };
+                        chosen = asked[(place + step) % asked.len()];
+                    }
                     KeyCode::Tab if !row.suggestions.is_empty() => {
                         let next = row.picked.map_or(0, |at| (at + 1) % row.suggestions.len());
                         row.pick(next);
@@ -16618,6 +16636,9 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
         }
         // A field the cursor leaves with nothing in it is still to be
         // filled in, and is marked so.
+        if rows[left].text != before {
+            rows[left].changed = true;
+        }
         if chosen != left && rows[left].value().is_none() {
             rows[left].skipped = true;
         }

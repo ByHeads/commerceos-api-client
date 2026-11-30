@@ -1618,6 +1618,10 @@ api -m params.json PUT /assert @asserts.json
   - **Enter confirms a field: its value is written, and the assertion of
     its path is sent alone.** Where that holds the cursor goes on to the
     next field. A field left empty is passed, and is not written.
+  - **An arrow confirms what was typed in the field it leaves**, as enter
+    does, and moves on whatever comes of it: a value that is wrong is red
+    where it stands. That is a value that was typed, pasted or picked with
+    `tab`. One that was filled in and not touched is passed as it is.
   - **A value that is not as asserted is shown at once**: the cursor stays
     in its field, and what is said of the field under the tree flashes
     twice, as a notice of the prompt pulses. That is what the field is and
@@ -1645,7 +1649,8 @@ api -m params.json PUT /assert @asserts.json
     its value is still to be typed, once the cursor is on another field
     (after enter or an arrow), until it has a value.
   - **On the last field the form ends**, when every field that has a value
-    holds: one that was passed with the arrows is confirmed then, and the
+    holds: one that was filled in and passed with the arrows is confirmed
+    then, and the
     first that is wrong gets the cursor. The assertion is then sent again,
     whole, and what is still not as asserted is asked for again.
   - **The members of an object are not asserted alone.** They are written

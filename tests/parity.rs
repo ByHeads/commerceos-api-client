@@ -14217,15 +14217,21 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(param_typed(&form, "refused"), "\"bad name\"", "{form:#?}");
     assert_eq!(param_typed(&form, "bare"), "{\"given\": \"Jo\"}", "{form:#?}");
 
+    // What was typed in a field was written and asserted when an arrow
+    // left it. The value that was refused is red, now the cursor is on
+    // another field.
+    param_seen(&mut term, &server, 10);
+    assert!(term.screen.contains("\x1b[31m\"bad name\"\x1b[0m"), "{:?}", term.screen);
     // Enter through the fields: each value is written and asserted as it
-    // is confirmed. Why one is refused is said under the tree, with what
-    // else is said of its field, and the cursor stays in the field.
-    // Nothing is in the log while the form is there.
+    // is confirmed, and one that holds already is not sent again. Why one
+    // is refused is said under the tree, with what else is said of its
+    // field, and the cursor stays in the field. Nothing is in the log
+    // while the form is there.
     for _ in 0..4 {
         term.send(b"\r");
         term.pump(Duration::from_millis(100));
     }
-    param_seen(&mut term, &server, 10);
+    param_seen(&mut term, &server, 13);
     term.pump(Duration::from_millis(500));
     let form = param_form(&term, 100);
     assert_eq!(
@@ -14244,15 +14250,13 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     let form = param_form(&term, 100);
     assert_eq!(form[form.len() - 3..], ["The refused of the thing", "must not be null", PARAM_KEYS], "{form:#?}");
     term.send(b"\r\r");
-    param_seen(&mut term, &server, 13);
+    param_seen(&mut term, &server, 14);
     let alone = |path: &str| asserted_alone(asserted, path);
     assert_eq!(
         server.take(),
         [
             asserted,
             "PUT /param/x/name \"Johnny\"",
-            &alone("api/v1/param/x/name"),
-            "PUT /param/x/name \"true\"",
             &alone("api/v1/param/x/name"),
             "PUT /param/x/age 42",
             &alone("api/v1/param/x/age"),
@@ -14261,6 +14265,9 @@ fn param_mode_asks_for_what_fails_in_a_form() {
             "PUT /param/y/refused \"bad name\"",
             "PUT /param/y/bare {\"given\":\"Jo\"}",
             &alone("api/v1/param/y/bare"),
+            "PUT /param/x/name \"true\"",
+            &alone("api/v1/param/x/name"),
+            "PUT /param/y/refused \"bad name\"",
             asserted,
         ]
     );
@@ -14671,6 +14678,17 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
         server.take(),
         [asserted, "PUT /param/x/name \"new\"", &alone("api/v1/param/x/name"), "PUT /param/stuck/name \"bad\"", &alone("api/v1/param/stuck/name")]
     );
+    // An arrow that leaves a field checks what was typed in it, as enter
+    // does: a value typed over one that was found wrong is written and
+    // asserted, and is red where it is wrong too. The cursor moves on.
+    term.send(b"\x1b[B\x15worse\x1b[A");
+    param_seen(&mut term, &server, 2);
+    assert!(term.screen.contains("\x1b[38;5;248mname:\x1b[0m \x1b[31m\"worse\"\x1b[0m"), "{:?}", term.screen);
+    assert_eq!(server.take(), ["PUT /param/stuck/name \"worse\"", &alone("api/v1/param/stuck/name")]);
+    // A field that was not typed in is passed as it is: nothing is sent.
+    term.send(b"\x1b[B\x1b[A");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(server.seen(), 0);
     // Esc leaves the form: the 409 stands. What was confirmed and holds is
     // written and saved, which is said now.
     term.send(b"\x1b");
