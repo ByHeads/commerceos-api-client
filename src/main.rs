@@ -15045,6 +15045,9 @@ struct ParamRow {
     /// itself (a directive that reads `$this`): what the server answers for
     /// them is no rule to read, and is not said.
     computed: Vec<String>,
+    /// The value that was confirmed and is not as asserted, or was refused:
+    /// while the field holds it, it is drawn as wrong.
+    rejected: Option<Value>,
     /// The value that was written while the form was open, and held when
     /// it was asserted: it is not written or asked about again.
     checked: Option<Value>,
@@ -15318,6 +15321,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             note: None,
             matches: None,
             computed: Vec::new(),
+            rejected: None,
             checked: None,
             text: String::new(),
             caret: None,
@@ -16059,15 +16063,30 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     param_form_lines_with(rows, chosen, width, height, None)
 }
 
-/// `param_form_lines` with something to say in the place of the keys: what
-/// is wrong with a value that was confirmed, as a notice of the prompt is
-/// drawn, pulsing twice when it is put up.
+/// The shade of grey a line that is flashed has, `ms` after it was: two
+/// pulses of 150 ms from dim to white, as a notice of the prompt pulses.
+/// None when it has settled, and the line is drawn as it is.
+fn flash_shade(ms: u128) -> Option<u16> {
+    let (base, peak): (u16, u16) = (240, 255);
+    let into_pulse = match ms {
+        0..150 => ms as f32,
+        150..200 => 0.0,
+        200..350 => (ms - 200) as f32,
+        _ => return None,
+    };
+    let rise = (into_pulse / 150.0 * std::f32::consts::PI).sin();
+    Some(base + (rise * (peak - base) as f32) as u16)
+}
+
+/// `param_form_lines` where the value of the field the cursor is on was
+/// just found wrong, at `flash`: what is said of the field under the tree
+/// (what it is, what it needs to be, why it was refused) flashes twice.
 fn param_form_lines_with(
     rows: &[ParamRow],
     chosen: usize,
     width: usize,
     height: usize,
-    notice: Option<(&str, Instant)>,
+    flash: Option<Instant>,
 ) -> (Vec<String>, usize, usize) {
     const BRANCH: &str = "└──";
     // The rule goes to the last column of the terminal. Every other line
@@ -16137,6 +16156,9 @@ fn param_form_lines_with(
                     _ => vec![(value.clone(), None)],
                 };
                 format!("  {}{}:{} {}", BRANCH.dimmed(), name.bold(), pad, fit_painted(&parts, room + 2, coloured))
+            } else if coloured && row.rejected.is_some() && row.rejected == row.value() {
+                // A value that was found wrong, and is still there.
+                format!("  {}{}{}:{}\x1b[0m {}", BRANCH.dimmed(), FADED_FG, name, pad, value.red())
             } else if coloured {
                 format!("  {}{}{}:{} {}\x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
             } else {
@@ -16158,7 +16180,9 @@ fn param_form_lines_with(
     if let Some(description) = &row.description {
         info.push(fit_to_width(description, width));
     }
-    match &row.note {
+    // Why a value was refused is said while the field holds that value.
+    let stands = row.rejected.is_none() || row.rejected == row.value();
+    match row.note.as_ref().filter(|_| stands) {
         Some(ParamNote::Refused(why)) => info.push(fit_to_width(&format!("refused: {}", collapse_newlines_for_log(why)), width).red().to_string()),
         Some(ParamNote::Written) => info.push(fit_to_width("written, and it is still not as asserted", width)),
         None => {}
@@ -16167,10 +16191,19 @@ fn param_form_lines_with(
     if !needs.is_empty() {
         info.push(fit_painted(&needs, width, coloured));
     }
-    let keys = match notice {
-        Some((said, at)) => status_msg_styled(&fit_to_width(&collapse_newlines_for_log(said), width), Some(at)),
-        None => fit_to_width(PARAM_KEYS, width).dimmed().to_string(),
-    };
+    // A value that was found wrong, of a field nothing is said of: that
+    // much is said.
+    if info.is_empty() && row.rejected.is_some() && row.rejected == row.value() {
+        info.push(fit_to_width("not valid", width));
+    }
+    // What is said of a value that was just found wrong flashes: its
+    // colours are back when it has settled.
+    if let Some(shade) = flash.and_then(|at| flash_shade(at.elapsed().as_millis())).filter(|_| coloured) {
+        for line in info.iter_mut() {
+            *line = format!("\x1b[38;5;{}m{}\x1b[0m", shade, visible_text(line));
+        }
+    }
+    let keys = fit_to_width(PARAM_KEYS, width).dimmed().to_string();
 
     // A path is said once over the fields that follow each other under it.
     let cost = |first: usize, last: usize| -> usize {
@@ -16290,41 +16323,32 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
     // drawn: how wide each line is, and the terminal it was drawn for.
     let mut above = 0u16;
     let mut drawn: (Vec<usize>, usize, usize, u16) = (Vec::new(), 0, 0, 0);
-    // What is wrong with the value that was confirmed last, and since when
-    // it is said.
-    let mut notice: Option<(String, Instant)> = None;
+    // When the value that was confirmed last was found wrong: what is said
+    // of its field flashes.
+    let mut flash: Option<Instant> = None;
     // Confirm the value of a field: whether the form may go on from it.
-    let mut confirm = |rows: &mut [ParamRow], at: usize, notice: &mut Option<(String, Instant)>| -> bool {
+    let mut confirm = |rows: &mut [ParamRow], at: usize, flash: &mut Option<Instant>| -> bool {
         let Some(value) = rows[at].value().filter(|_| rows[at].member.is_none()) else { return true };
         if rows[at].checked.as_ref() == Some(&value) {
             return true;
         }
         let row = &mut rows[at];
-        let said = match check(row, &value) {
+        match check(row, &value) {
             Checked::Holds => {
-                row.checked = Some(value);
-                row.note = None;
+                (row.checked, row.rejected, row.note) = (Some(value), None, None);
                 return true;
             }
-            Checked::Fails(was, expected) => {
-                // What is said of the field says what it is now. That it
-                // was written is not said beside the notice.
-                (row.was, row.expected, row.note) = (was, expected, None);
-                let needs: String = param_needs(row, false).into_iter().map(|(text, _)| text).collect();
-                if needs.is_empty() { "not valid".to_string() } else { format!("not valid: {}", needs) }
-            }
-            Checked::Refused(why) => {
-                row.note = None;
-                format!("refused: {}", why)
-            }
-        };
-        *notice = Some((said, Instant::now()));
+            // What is said of the field says what it is now.
+            Checked::Fails(was, expected) => (row.was, row.expected, row.note) = (was, expected, None),
+            Checked::Refused(why) => row.note = Some(ParamNote::Refused(why)),
+        }
+        row.rejected = Some(value);
+        *flash = Some(Instant::now());
         false
     };
     let end = loop {
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        let said = notice.as_ref().map(|(said, at)| (said.as_str(), *at));
-        let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, said);
+        let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, flash);
         // A terminal that was made narrower has folded the lines that no
         // longer fit, the rule first of all: the form is higher than it was
         // drawn.
@@ -16345,16 +16369,15 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
         screen.flush()?;
         above = line as u16;
 
-        // A notice pulses when it is put up: it is drawn again until it
-        // has settled, or a key is there.
-        let pulsing = notice.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(400));
+        // What flashes is drawn again until it has settled, or a key is
+        // there.
+        let pulsing = flash.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
         if pulsing && !event::poll(Duration::from_millis(30)).unwrap_or(true) {
             continue;
         }
         let read = event::read();
-        // It is said until the next key.
         if matches!(read, Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release) || matches!(read, Ok(Event::Paste(_))) {
-            notice = None;
+            flash = None;
         }
         let row = &mut rows[chosen];
         match read {
@@ -16370,7 +16393,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                     KeyCode::Char('c') if ctrl => break Ok(FormEnd::Quit),
                     KeyCode::Esc => break Ok(FormEnd::GaveUp),
                     KeyCode::Enter => {
-                        if !confirm(rows, chosen, &mut notice) {
+                        if !confirm(rows, chosen, &mut flash) {
                             // The cursor stays in the field that is wrong.
                         } else if place + 1 < asked.len() {
                             chosen = asked[place + 1];
@@ -16378,7 +16401,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                             // A field that was passed with the arrows was
                             // not confirmed: the first that is wrong is
                             // where the cursor goes.
-                            match asked.iter().copied().find(|at| !confirm(rows, *at, &mut notice)) {
+                            match asked.iter().copied().find(|at| !confirm(rows, *at, &mut flash)) {
                                 Some(wrong) => chosen = wrong,
                                 None => break Ok(FormEnd::Write),
                             }
@@ -40890,6 +40913,17 @@ PUT /flags/open true   > /tmp/f.json
         // Any other `is` that is `null` is what the value needs to be.
         assert_eq!(says(&rows, 2), "was \"x\", needs to be null");
         assert_eq!(says(&rows, 3), "was \"x\", needs to be null");
+        // A value that was found wrong, of a field nothing is said of.
+        let mut bare = failed_parameters(r#"{"@type":"failed assertion","failures":{"api/v1/a/x":{"was":"ab","expected":{"is not in":["ab"]}}}}"#).unwrap();
+        bare[0].computed = vec!["is not in".to_string()];
+        bare[0].text = "ab".to_string();
+        let said = |rows: &[ParamRow]| param_form_lines(rows, 0, 100, 40).0.iter().map(|line| visible_text(line)).any(|line| line == "not valid");
+        assert!(!said(&bare));
+        bare[0].rejected = Some(json!("ab"));
+        assert!(said(&bare));
+        bare[0].text = "abc".to_string();
+        assert!(!said(&bare));
+        assert_eq!((flash_shade(0), flash_shade(75), flash_shade(175), flash_shade(275), flash_shade(350)), (Some(240), Some(255), Some(240), Some(255), None));
         // An expectation that is worked out from the value itself is not
         // said: what the server answers for it holds the value. What the
         // assertion says beside it is, and so is one that reads another path.

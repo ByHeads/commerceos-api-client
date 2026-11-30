@@ -14218,8 +14218,8 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(param_typed(&form, "bare"), "{\"given\": \"Jo\"}", "{form:#?}");
 
     // Enter through the fields: each value is written and asserted as it
-    // is confirmed. One that is refused is said in the place of the keys,
-    // as a notice of the prompt is, and the cursor stays in its field.
+    // is confirmed. Why one is refused is said under the tree, with what
+    // else is said of its field, and the cursor stays in the field.
     // Nothing is in the log while the form is there.
     for _ in 0..4 {
         term.send(b"\r");
@@ -14228,17 +14228,21 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     param_seen(&mut term, &server, 10);
     term.pump(Duration::from_millis(500));
     let form = param_form(&term, 100);
-    assert_eq!(form.last().unwrap(), "refused: 400 Bad Request: failed coercion: Not a name", "{form:#?}");
-    assert_eq!(form[form.len() - 3..form.len() - 1], ["The refused of the thing", "must not be null"], "{form:#?}");
+    assert_eq!(
+        form[form.len() - 4..],
+        ["The refused of the thing", "refused: 400 Bad Request: failed coercion: Not a name", "must not be null", PARAM_KEYS],
+        "{form:#?}"
+    );
     assert_eq!(param_typed(&form, "refused"), "\"bad name\"", "{form:#?}");
     assert!(term.screen.contains("\x1b[1mrefused\x1b[0m"), "{:?}", term.screen);
     assert!(!pty::plain(&term.screen).contains("PUT api/"), "{}", term.screen);
-    // The notice is there until the next key. A field that is emptied is
-    // passed, and on the last field the form ends: the assertion is sent
-    // again, whole.
+    // Why it was refused is said while the field holds that value. A field
+    // that is emptied is passed, and on the last field the form ends: the
+    // assertion is sent again, whole.
     term.send(b"\x15");
     term.pump(Duration::from_millis(200));
-    assert_eq!(param_form(&term, 100).last().unwrap(), PARAM_KEYS);
+    let form = param_form(&term, 100);
+    assert_eq!(form[form.len() - 3..], ["The refused of the thing", "must not be null", PARAM_KEYS], "{form:#?}");
     term.send(b"\r\r");
     param_seen(&mut term, &server, 13);
     let alone = |path: &str| asserted_alone(asserted, path);
@@ -14643,14 +14647,26 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     term.pump(Duration::from_millis(500));
     assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), kept);
     let form = param_form(&term, 100);
-    assert_eq!(form.last().unwrap(), "not valid: must not be null", "{form:#?}");
+    // Nothing is said in the place of the keys: what is said of the field
+    // under the tree is what is wrong with it.
+    assert_eq!(form[form.len() - 3..], ["The name of the thing", "must not be null", PARAM_KEYS], "{form:#?}");
+    assert!(!pty::plain(&term.screen).contains("not valid"), "{}", term.screen);
     // The cursor is still in the field that is wrong.
     assert_eq!(form[3..5], ["api/v1/param/stuck", "  └──name: \"bad\""], "{form:#?}");
     assert!(term.screen.contains("\x1b[1mname\x1b[0m: \x1b[38;5;114m\"bad\"\x1b[0m"), "{:?}", term.screen);
-    // The notice pulses when it is put up, as a notice of the prompt does:
-    // it is drawn several times, and dimmed when it has settled.
-    assert!(term.screen.contains("\x1b[2mnot valid: must not be null\x1b[0m"), "{:?}", term.screen);
-    assert!(term.screen.matches("not valid: must not be null").count() > 2, "{:?}", term.screen);
+    // What is said of the field flashes, as a notice of the prompt
+    // pulses: it is drawn several times, from dim to white, and as it is
+    // when it has settled.
+    for said in ["The name of the thing", "must not be null"] {
+        assert!(term.screen.contains(&format!("\x1b[38;5;240m{said}\x1b[0m")), "{said}: {:?}", term.screen);
+    }
+    assert!(term.screen.matches("mmust not be null\x1b[0m").count() > 2, "{:?}", term.screen);
+    assert!(term.screen.contains("must not be \x1b[38;5;176mnull\x1b[0m"), "{:?}", term.screen);
+    // With the cursor on another field, the value that is wrong is red.
+    assert!(!term.screen.contains("\x1b[31m"), "{:?}", term.screen);
+    term.send(b"\x1b[A");
+    term.pump(Duration::from_millis(300));
+    assert!(term.screen.contains("\x1b[38;5;248mname:\x1b[0m \x1b[31m\"bad\"\x1b[0m"), "{:?}", term.screen);
     assert_eq!(
         server.take(),
         [asserted, "PUT /param/x/name \"new\"", &alone("api/v1/param/x/name"), "PUT /param/stuck/name \"bad\"", &alone("api/v1/param/stuck/name")]
@@ -14686,7 +14702,7 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
 /// An expectation the assertion works out from the value itself (a
 /// directive that reads `$this`) is not put in words: what the server
 /// answers for it holds the value, and is no rule to read. What is asked for
-/// is the description's to say, and a value that fails is `not valid`.
+/// is the description's to say, which flashes for a value that fails.
 #[cfg(unix)]
 #[test]
 fn param_mode_does_not_word_what_is_worked_out_from_the_value() {
@@ -14705,8 +14721,11 @@ fn param_mode_does_not_word_what_is_worked_out_from_the_value() {
     param_seen(&mut term, &server, 3);
     term.pump(Duration::from_millis(500));
     let form = param_form(&term, 100);
-    assert_eq!(form[2..], ["  └──told: \"ae\"", told, "not valid"], "{form:#?}");
-    assert!(!pty::plain(&term.screen).contains("must not be"), "{}", term.screen);
+    assert_eq!(form[2..], ["  └──told: \"ae\"", told, PARAM_KEYS], "{form:#?}");
+    let shown = pty::plain(&term.screen);
+    assert!(!shown.contains("must not be") && !shown.contains("not valid"), "{shown}");
+    // The description is what flashes.
+    assert!(term.screen.contains(&format!("\x1b[38;5;240m{told}\x1b[0m")), "{:?}", term.screen);
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
 }
