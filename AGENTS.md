@@ -1691,11 +1691,13 @@ api -m params.json PUT /assert @asserts.json
   > params.json (2 values; 1 secret not saved, see --save-secrets)
   ```
 
-  - **A value is saved once it holds**: it was written, and the assertion
-    of its path held when it was sent alone. A value that was refused, or
-    that is not as asserted, is not saved. A member of an object is saved
-    once the write of its object is taken. A form that is left with esc
-    saves what was confirmed before it.
+  - **A value is saved when it holds**: it was written, and the assertion
+    of its path held when it was sent alone. It is in the file there and
+    then, while the form is still open, whatever becomes of the form or of
+    the run (esc, `ctrl+c`, a closed terminal). A value that was refused,
+    or that is not as asserted, is not saved. A member of an object is
+    saved once the write of its object is taken, when the form has ended.
+  - What was saved is said in one line, when the form is gone.
   - It is saved by the path of the value itself, as the assertion writes
     it (`api/v1/people/com.heads.foo=123/name`), as a new member, last in
     the object. A path the file names already, however it writes it, gets

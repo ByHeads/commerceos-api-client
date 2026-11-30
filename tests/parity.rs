@@ -14625,10 +14625,17 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     term.send(b"new\r");
     param_seen(&mut term, &server, 3);
     assert_eq!(param_form(&term, 100).last().unwrap(), PARAM_KEYS);
-    // The path named `stuck` never holds, whatever is written to it.
+    // It holds, and is in the file there and then, while the form is open.
+    // That is not said until the form is gone.
+    let kept = "// mine\n{ \"/param/x/name\": \"new\" } // kept\n";
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), kept);
+    assert!(!pty::plain(&term.screen).contains("> params.json"), "{}", term.screen);
+    // The path named `stuck` never holds, whatever is written to it: its
+    // value is not saved.
     term.send(b"bad\r");
     param_seen(&mut term, &server, 5);
     term.pump(Duration::from_millis(500));
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), kept);
     let form = param_form(&term, 100);
     assert_eq!(form.last().unwrap(), "not valid: must not be null", "{form:#?}");
     // The cursor is still in the field that is wrong.
@@ -14643,11 +14650,11 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
         [asserted, "PUT /param/x/name \"new\"", &alone("api/v1/param/x/name"), "PUT /param/stuck/name \"bad\"", &alone("api/v1/param/stuck/name")]
     );
     // Esc leaves the form: the 409 stands. What was confirmed and holds is
-    // written, and is saved.
+    // written and saved, which is said now.
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(server.take(), ["GET /after"]);
-    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "// mine\n{ \"/param/x/name\": \"new\" } // kept\n");
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), kept);
     let shown = pty::rows(&term.screen, 100).join("\n");
     assert!(shown.contains("> params.json (1 value)"), "{shown}");
     // Every write is in the log, also of the value that did not hold, in

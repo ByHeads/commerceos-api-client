@@ -15646,6 +15646,7 @@ fn answer_failed_assertion(
     // What was typed, by the path of the value itself: it is saved to the
     // parameters file once its write is taken.
     let mut typed_values: Vec<(String, Value, bool)> = Vec::new();
+    let mut saved = Saved::default();
     // The values that were confirmed in the form, by their paths: they are
     // written already, and hold.
     let mut held_paths: Vec<String> = Vec::new();
@@ -15661,7 +15662,15 @@ fn answer_failed_assertion(
         // is there.
         let sent = assertions_sent(body);
         let mut early: Vec<EarlyWrite> = Vec::new();
-        let end = ask_parameters(&mut rows, &mut |row, value| check_parameter(config, &sent, row, value, &mut early));
+        let end = ask_parameters(&mut rows, &mut |row, value| {
+            let checked = check_parameter(config, &sent, row, value, &mut early);
+            // A value that holds is saved there and then: it is in the file
+            // whatever becomes of the form, or of the run.
+            if matches!(checked, Checked::Holds) {
+                save_parameters(&mut mode, &mut saved, vec![(row.value_path(), value.clone(), row.secret)], &api_path);
+            }
+            checked
+        });
         for write in &early {
             say_request_line(config, &format_batch_log_line(config, "PUT", &write.path, &write.shown.to_string()));
             let status = write.answered.and_then(|(status, elapsed)| Some((reqwest::StatusCode::from_u16(status).ok()?, elapsed)));
@@ -15669,9 +15678,9 @@ fn answer_failed_assertion(
                 say_status(config, status, elapsed, false);
             }
         }
-        // What was written and holds is set, however the form ended.
+        // What was written and holds is set, however the form ended, and
+        // is saved already.
         let held: Vec<&ParamRow> = rows.iter().filter(|row| row.checked.is_some() && row.checked == row.value()).collect();
-        typed_values = held.iter().filter_map(|row| Some((row.value_path(), row.checked.clone()?, row.secret))).collect();
         held_paths = held.iter().map(|row| row.value_path()).collect();
         for row in &held {
             mode.notes.insert(resolved(&row.value_path()), ParamNote::Written);
@@ -15689,7 +15698,7 @@ fn answer_failed_assertion(
             }
             Ok(FormEnd::GaveUp) => gave_up = true,
             Ok(FormEnd::Quit) => {
-                save_parameters(&mut mode, typed_values, &api_path);
+                say_saved(&mode, &saved);
                 exit_process(130)
             }
             Err(e) => errln!("warning: could not ask for the parameters: {}", e),
@@ -15698,7 +15707,7 @@ fn answer_failed_assertion(
     // Nothing is set, or the form was left: the `409` is the answer. What
     // was confirmed before it was left is written, and is saved.
     if gave_up || (writes.is_empty() && held_paths.is_empty()) {
-        save_parameters(&mut mode, typed_values, &api_path);
+        say_saved(&mode, &saved);
         say_what_stands(config);
         config.param = Some(mode);
         return None;
@@ -15713,8 +15722,10 @@ fn answer_failed_assertion(
             taken.extend(write.values);
         }
     }
+    // The members of an object: saved once the write of the object is taken.
     typed_values.retain(|(path, _, _)| taken.contains(path));
-    save_parameters(&mut mode, typed_values, &api_path);
+    save_parameters(&mut mode, &mut saved, typed_values, &api_path);
+    say_saved(&mode, &saved);
 
     // The assertion again. It is logged with what it answers now, or not
     // yet, where that is asked about once more.
@@ -15730,26 +15741,48 @@ fn answer_failed_assertion(
     Some(outcome)
 }
 
-/// Save what was typed and taken to the parameters file, where `-m` has
-/// one, and say so on stderr, under `-s` too: a file of the user's was
-/// written to. A secret is saved only under `--save-secrets`, and the mask
-/// of one never is.
-fn save_parameters(mode: &mut ParamMode, typed: Vec<(String, Value, bool)>, api_path: &str) {
+/// What was saved to the parameters file for one failed assertion, to be
+/// said in one line when its form is gone.
+#[derive(Default)]
+struct Saved {
+    values: usize,
+    /// Secrets that were not saved: there was no `--save-secrets`.
+    secrets: usize,
+    /// Why the file could not be written to.
+    failed: Option<String>,
+}
+
+/// Save what was typed and holds to the parameters file, where `-m` has
+/// one. Nothing is said here: a form may be on the screen. A secret is
+/// saved only under `--save-secrets`, and the mask of one never is.
+fn save_parameters(mode: &mut ParamMode, saved: &mut Saved, typed: Vec<(String, Value, bool)>, api_path: &str) {
     if mode.file.is_empty() || typed.is_empty() {
         return;
     }
     let (secrets, values): (Vec<_>, Vec<_>) = typed.into_iter().filter(|(_, value, _)| !is_masked(value)).partition(|(_, _, secret)| *secret && !mode.save_secrets);
     let values: Vec<(String, Value)> = values.into_iter().map(|(path, value, _)| (path, value)).collect();
-    let count = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
-    let mut said: Vec<String> = Vec::new();
+    saved.secrets += secrets.len();
     if !values.is_empty() {
         match mode.save(&values, api_path) {
-            Ok(()) => said.push(count(values.len(), "value")),
-            Err(e) => return errln!("warning: {}", e),
+            Ok(()) => saved.values += values.len(),
+            Err(e) => saved.failed = Some(e),
         }
     }
-    if !secrets.is_empty() {
-        said.push(format!("{} not saved, see --save-secrets", count(secrets.len(), "secret")));
+}
+
+/// Say what was saved, on stderr, under `-s` too: a file of the user's was
+/// written to.
+fn say_saved(mode: &ParamMode, saved: &Saved) {
+    if let Some(why) = &saved.failed {
+        errln!("warning: {}", why);
+    }
+    let count = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
+    let mut said: Vec<String> = Vec::new();
+    if saved.values > 0 {
+        said.push(count(saved.values, "value"));
+    }
+    if saved.secrets > 0 {
+        said.push(format!("{} not saved, see --save-secrets", count(saved.secrets, "secret")));
     }
     if !said.is_empty() {
         errln!("> {} ({})", mode.file, said.join("; "));
