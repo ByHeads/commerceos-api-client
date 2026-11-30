@@ -1,0 +1,11 @@
+{
+  "api/v1/config-panels/com.heads.example5/configuration/storeName": "Doobar",
+  "api/v1/config-panels/com.heads.example5/configuration/storeCode": "BB-123",
+  "api/v1/config-panels/com.heads.example5/configuration/chain": "7-eleven",
+  "api/v1/config-panels/com.heads.example5/configuration/region": "north",
+  "api/v1/config-panels/com.heads.example5/configuration/enabled": true,
+  "api/v1/config-panels/com.heads.example5/configuration/maxRetries": 120,
+  "api/v1/config-panels/com.heads.example5/configuration/tags": ["kiosk", "24h"],
+  "api/v1/config-panels/com.heads.example5/configuration/contact/name": "Ann Example",
+  "api/v1/config-panels/com.heads.example5/configuration/contact/phone": "+46 70 123 45 67"
+}

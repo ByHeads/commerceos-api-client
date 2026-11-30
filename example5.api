@@ -1,0 +1,108 @@
+# Parameter mode, with a value of every kind and two secrets.
+#
+#   touch params5.json
+#   api -sm params5.json example5.api                  # asks for eleven fields, saves nine
+#   api -sm params5.json example5.api                  # asks for the two secrets only
+#   api -sm params5.json --save-secrets example5.api   # saves the secrets too, in plain text
+#   api -sfm params5.json example5.api < /dev/null     # as CI: nothing is asked
+#
+# Every run starts over: the panel is written with nothing in its
+# configuration but a list of regions, so the assertion fails on all ten
+# paths again, and what params5.json has by then is written without asking.
+
+url has localhost
+
+{
+  "title": {
+    "en-US": "Parameter mode example",
+    "sv-SE": "Exempel på parameterläge"
+  },
+  "description": {
+    "en-US": "Writes a config panel with an empty configuration and asserts ten values of it: texts, one with a least length and one that matches a pattern, a choice, a switch, a number, a list, an object and two secrets."
+  }
+}
+
+PUT /config-panels/com.heads.example5 {
+  "schema": {
+    "example": {
+      "description": "The settings of the parameter mode example",
+      "members": {
+        "storeName": { "type": "string?", "description": "The name the store goes by on a **receipt**" },
+        "storeCode": { "type": "string?", "description": "The code the store has in the ERP" },
+        "chain": { "type": "'7-eleven' or 'pressbyran' or 'pbx' or null", "description": "The chain the store belongs to" },
+        "regions": { "type": "string[]?", "description": "The regions there are" },
+        "region": { "type": "string?", "description": "The region the store reports to" },
+        "enabled": { "type": "boolean?", "description": "Whether the integration runs" },
+        "maxRetries": { "type": "number?", "description": "How many times a failed sync is tried again" },
+        "tags": { "type": "string[]?", "description": "Labels the store is found by" },
+        "contact": { "type": "contact?", "description": "Who to call about the store" },
+        "apiKey": { "type": "secret?", "description": "The key the integration signs in with" },
+        "webhookPassword": { "type": "secret?", "description": "The password of the webhook receiver" }
+      }
+    },
+    "contact": {
+      "description": "A person to call",
+      "members": {
+        "name": { "type": "string?", "description": "The name of the contact" },
+        "phone": { "type": "string?", "description": "The phone number of the contact" }
+      }
+    }
+  },
+  "configurationType": "example",
+  // Nothing but the list that `region` is chosen from.
+  "configuration": { "regions": ["north", "south", "west"] }
+}
+
+PUT /assert {
+  // A text with a condition on it. The condition is the one that makes the
+  // value wrong: where it is true, the value itself is what it must not be.
+  // The assertion says what it is, in the place of the type's own description.
+  "api/v1/config-panels/com.heads.example5/configuration/storeName": {
+    "is not in": [null, { "@resolveValue": "$this", "@if": "$this/length/<3" }],
+    "description": "What the store is called, as on its sign: three characters or more"
+  },
+  // A text that matches a pattern, here ^[A-Z][A-Z]-[0-9]+$ (SE-12). `!!<pattern>`
+  // is the value where it matches and null where it does not. A `+` is written
+  // %2B, and a `{2}` is not read: write what it stands for.
+  "api/v1/config-panels/com.heads.example5/configuration/storeCode": {
+    "is": { "@resolveValue": "$this/!!%5E[A-Z][A-Z]-[0-9]%2B%24" },
+    "is not": null
+  },
+  // One of a few: the first is filled in, and tab goes through them.
+  "api/v1/config-panels/com.heads.example5/configuration/chain": {
+    "is in": ["7-eleven", "pressbyran"]
+  },
+  // One of a list the server reads from another place: the panel's own `regions`.
+  "api/v1/config-panels/com.heads.example5/configuration/region": {
+    "is in": { "@resolveValue": "api/v1/config-panels/com.heads.example5/configuration/regions" }
+  },
+  // A switch: tab goes through true and false, and none is filled in.
+  "api/v1/config-panels/com.heads.example5/configuration/enabled": {
+    "is not": null
+  },
+  // A number, with a suggestion to confirm or type over.
+  "api/v1/config-panels/com.heads.example5/configuration/maxRetries": {
+    "is not in": [null, 0],
+    "suggest": 3
+  },
+  // A list, on one line in the form.
+  "api/v1/config-panels/com.heads.example5/configuration/tags": {
+    "is not": null,
+    "suggest": [["kiosk", "24h"], ["kiosk"]]
+  },
+  // Two secrets: drawn as dots, masked in the log, saved only under --save-secrets.
+  "api/v1/config-panels/com.heads.example5/configuration/apiKey": {
+    "is not": null
+  },
+  "api/v1/config-panels/com.heads.example5/configuration/webhookPassword": {
+    "is not": null,
+    "description": "The password the webhook receiver was set up with"
+  },
+  // An object: each member is a field, and they are written as one PUT.
+  "api/v1/config-panels/com.heads.example5/configuration/contact": {
+    "is": { "name": "Ann Example", "phone": "+46 70 123 45 67" }
+  }
+}
+
+# Reached only when the assertion holds, under -f.
+GET /config-panels/com.heads.example5/configuration > /tmp/example5-configuration.json

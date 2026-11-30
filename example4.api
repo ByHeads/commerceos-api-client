@@ -1,0 +1,19 @@
+
+GET /people
+
+PUT /assert {
+  "api/v1/people/com.heads.foo=126/name": {
+    "description": "This is important!",
+    "is in": [
+      {
+        "@resolveValue": "api/v1/people/com.heads.seedID=martintörnwall/name"
+      },
+      {
+        "@resolveValue": "api/v1/people/com.heads.seedID=annawester/name"
+      }
+    ]
+  },
+  "api/v1/people/com.heads.foo=126/personalNumber": {
+    "is not": null
+  }
+}
