@@ -16183,12 +16183,11 @@ fn expectation_words(key: &str) -> &str {
 /// What a field was and what it needs to be, in words: `was "Johnny", needs
 /// to be "Jahnny"`, `must not be null, can be true or false`. It is what is
 /// read, so it is drawn as the text is, and a value in it has the colours of
-/// the JSON it is. Only a secret has none: nothing of it is shown, its kind
-/// neither. `with_was` leaves out what it was.
+/// the JSON it is, a `null` of a secret too. Only the mask a secret's text
+/// is shown as has none. `with_was` leaves out what it was.
 fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
-    let shown = |value: &Value| if row.secret && value.is_string() { MASKED_VALUES[0].to_string() } else { value.to_string() };
     let value = |value: &Value| -> Painted {
-        if row.secret { vec![(shown(value), None)] } else { json_painted(&json_on_one_line(value)) }
+        if row.secret && value.is_string() { vec![(MASKED_VALUES[0].to_string(), None)] } else { json_painted(&json_on_one_line(value)) }
     };
     // Several values, as they are said: `"Ann", "Bob" or "Cy"`.
     let listed = |values: &[Value]| -> Painted {

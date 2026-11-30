@@ -1699,7 +1699,8 @@ api -m params.json PUT /assert @asserts.json
   answer that was asked for; a `400`, or any other status, is red as ever.
 - **A secret is not shown.** A value the server masks (`********`), or
   whose type is a secret, has what is there, what is expected of it and
-  what is typed drawn as the mask or as dots. One that is written from the
+  what is typed drawn as the mask or as dots. The mask has no colour of a
+  value; a `null` has the colour it has for every field. One that is written from the
   parameters file is the mask in the log of its write (`PUT <path>
   "********"`). The mask itself is never filled
   in or suggested.

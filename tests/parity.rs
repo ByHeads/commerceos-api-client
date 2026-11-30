@@ -14590,12 +14590,20 @@ fn param_mode_shows_nothing_of_a_secret() {
     term.send(b"\x15s3");
     term.pump(Duration::from_millis(300));
     assert_eq!(param_form(&term, 100)[2], "  └──secret: ••");
-    // Nothing of a secret is coloured as a value is: its kind is not shown.
+    // The mask is not coloured as a value is: its kind is not shown.
     assert!(term.screen.contains("\r\nwas ********, needs to be ********\r\n"), "{:?}", term.screen);
     term.send(b"\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     // (The assertion of its path alone is the whole assertion here.)
     assert_eq!(server.take(), [asserted, "PUT /param/x/secret \"s3\"", asserted, asserted]);
+
+    // A `null` is no secret: it has the colour it has for every field.
+    let server = RecordingServer::start();
+    std::fs::write(d.join("p.api"), "PUT /assert {\"api/v1/param/x/secret\":{\"is not\":null}}\n").unwrap();
+    let mut term = open_param_form(&server, d, &["-m", "p.api"], 100, 30);
+    assert!(term.screen.contains("\r\nwas ********, must not be \x1b[38;5;176mnull\x1b[0m\r\n"), "{:?}", term.screen);
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     // Its write is not in the log, as no write of the form is.
     let shown = pty::plain(&term.screen);
     assert!(!shown.contains("PUT api/"), "{shown}");
