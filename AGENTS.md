@@ -1641,6 +1641,9 @@ api -m params.json PUT /assert @asserts.json
     value, or empty the field (`ctrl+u`) to pass it.
   - **A value that was found wrong is red** once the cursor is on another
     field, for as long as the field holds it.
+  - **A field that was passed with nothing in it has a red block** where
+    its value is still to be typed, once the cursor is on another field
+    (after enter or an arrow), until it has a value.
   - **On the last field the form ends**, when every field that has a value
     holds: one that was passed with the arrows is confirmed then, and the
     first that is wrong gets the cursor. The assertion is then sent again,

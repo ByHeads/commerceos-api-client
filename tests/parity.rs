@@ -14716,6 +14716,27 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     assert!(!pty::plain(&term.screen).contains("> "), "{}", term.screen);
 }
 
+/// A field the cursor leaves with nothing in it is still to be filled in:
+/// a red block stands where its value is to be typed.
+#[cfg(unix)]
+#[test]
+fn param_mode_marks_a_field_that_was_passed_empty() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let asserted = r#"PUT /assert {"api/v1/param/x/age":{"is not":null},"api/v1/param/x/flag":{"is not":null}}"#;
+    std::fs::write(dir.path().join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, dir.path(), &["-sm", "p.api"], 100, 30);
+    let block = "\x1b[41m \x1b[0m";
+    assert!(!term.screen.contains(block), "{:?}", term.screen);
+    // Enter on an empty field passes it, as the arrows do.
+    term.send(b"\r");
+    term.pump(Duration::from_millis(300));
+    assert!(term.screen.contains(&format!("\x1b[38;5;248mage: \x1b[0m {block}")), "{:?}", term.screen);
+    assert_eq!(server.seen(), 1);
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+}
+
 /// An expectation the assertion works out from the value itself (a
 /// directive that reads `$this`) is not put in words: what the server
 /// answers for it holds the value, and is no rule to read. What is asked for

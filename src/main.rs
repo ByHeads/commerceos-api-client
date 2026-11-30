@@ -15176,6 +15176,9 @@ struct ParamRow {
     /// itself (a directive that reads `$this`): what the server answers for
     /// them is no rule to read, and is not said.
     computed: Vec<String>,
+    /// The cursor left the field with nothing in it: while it is empty, a
+    /// red block stands where its value is still to be typed.
+    skipped: bool,
     /// The value that was confirmed and is not as asserted, or was refused:
     /// while the field holds it, it is drawn as wrong.
     rejected: Option<Value>,
@@ -15452,6 +15455,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             note: None,
             matches: None,
             computed: Vec::new(),
+            skipped: false,
             rejected: None,
             checked: None,
             text: String::new(),
@@ -16334,6 +16338,10 @@ fn param_form_lines_with(
                     _ => vec![(value.clone(), None)],
                 };
                 format!("  {}{}:{} {}", BRANCH.dimmed(), name.bold(), pad, fit_painted(&parts, room + 2, coloured))
+            } else if coloured && row.skipped && row.value().is_none() && str_width(&lead) < width {
+                // A field that was passed with nothing in it: a red block
+                // where its value is still to be typed.
+                format!("  {}{}{}:{}\x1b[0m \x1b[41m \x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad)
             } else if coloured && row.rejected.is_some() && row.rejected == row.value() {
                 // A value that was found wrong, and is still there.
                 format!("  {}{}{}:{}\x1b[0m {}", BRANCH.dimmed(), FADED_FG, name, pad, value.red())
@@ -16559,6 +16567,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
         if matches!(read, Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release) || matches!(read, Ok(Event::Paste(_))) {
             flash = None;
         }
+        let left = chosen;
         let row = &mut rows[chosen];
         match read {
             Err(e) => break Err(e),
@@ -16606,6 +16615,11 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                 }
             }
             Ok(_) => {}
+        }
+        // A field the cursor leaves with nothing in it is still to be
+        // filled in, and is marked so.
+        if chosen != left && rows[left].value().is_none() {
+            rows[left].skipped = true;
         }
     };
 
@@ -41167,6 +41181,20 @@ PUT /flags/open true   > /tmp/f.json
         // Any other `is` that is `null` is what the value needs to be.
         assert_eq!(says(&rows, 2), "was \"x\", needs to be null");
         assert_eq!(says(&rows, 3), "was \"x\", needs to be null");
+        // A field that was passed with nothing in it has a red block where
+        // its value is to be typed, until it is the one that is typed in or
+        // has a value.
+        if colored::control::SHOULD_COLORIZE.should_colorize() {
+            let block = "\x1b[41m \x1b[0m";
+            let mut passed = failed_parameters(failed).unwrap();
+            let drawn = |rows: &[ParamRow], chosen: usize| super::param_form_lines(rows, chosen, 100, 40).0.join("\n");
+            assert!(!drawn(&passed, 0).contains(block));
+            passed[1].skipped = true;
+            assert!(drawn(&passed, 0).contains(&format!("name:\x1b[0m {block}")), "{:?}", drawn(&passed, 0));
+            assert!(!drawn(&passed, 1).contains(block));
+            passed[1].text = "x".to_string();
+            assert!(!drawn(&passed, 0).contains(block));
+        }
         // A value that was found wrong, of a field nothing is said of.
         let mut bare = failed_parameters(r#"{"@type":"failed assertion","failures":{"api/v1/a/x":{"was":"ab","expected":{"is not in":["ab"]}}}}"#).unwrap();
         bare[0].computed = vec!["is not in".to_string()];
