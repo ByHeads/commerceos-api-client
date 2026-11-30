@@ -1613,17 +1613,43 @@ api -m params.json PUT /assert @asserts.json
     and colon (`["Ann", "Bob"]`), in the colours of the JSON it is. One
     that is suggested and confirmed is written as the value it is, also
     where the type is a string.
-  - **Enter confirms a field and goes on to the next.** On the last field
-    it writes every value that is filled in, in the order of the form, and
-    the assertion is sent again. A field left empty is not written. What is
-    still not as asserted is asked for again.
-  - **Esc skips it**: the `409` stands, as without `-m` (the batch goes on,
-    or stops under `-f` with the body on stdout). `ctrl+c` ends the run.
+  - **Enter confirms a field: its value is written, and the assertion of
+    its path is sent alone.** Where that holds the cursor goes on to the
+    next field. A field left empty is passed, and is not written.
+  - **A value that is not as asserted is said at once**, in the place of
+    the keys, as a notice of the prompt is said (it pulses twice and stays
+    until the next key), and the cursor stays in its field:
+
+    ```
+    api/v1/stores/com.x.id=1
+      └──name: "as"
+
+    Three characters or more
+    must not be null or "as"
+
+    not valid: must not be null or "as"
+    ```
+
+    A write the server refuses is said the same way (`refused: 400 Bad
+    Request: failed coercion: …`). The value is on the server by then: the
+    path held a value that was not as asserted before it, too. Type another
+    value, or empty the field (`ctrl+u`) to pass it.
+  - **On the last field the form ends**, when every field that has a value
+    holds: one that was passed with the arrows is confirmed then, and the
+    first that is wrong gets the cursor. The assertion is then sent again,
+    whole, and what is still not as asserted is asked for again.
+  - **The members of an object are not asserted alone.** They are written
+    as one `PUT` of the object when the form ends.
+  - What the form asks the server is not in the log: the assertion of one
+    path, like the `~metadata` of a field.
+  - **Esc leaves it**: the `409` stands, as without `-m` (the batch goes on,
+    or stops under `-f` with the body on stdout). What was confirmed before
+    is written, and stays. `ctrl+c` ends the run.
   - **A value that is to match a pattern says so**: `was "se-1", needs to
     match ^[A-Z][A-Z]-[0-9]+$`, for an assertion whose `is` is `{
     "@resolveValue": "$this/!!<pattern>" }`. The pattern is read from the
     assertion as it was sent, decoded, since the failure only has the `null`
-    the selector answered. Not for a body that is an `@file`.
+    the selector answered.
   - A path no value can be put at is one line, with the reason, and is not
     asked for: one behind an operator (`…~count`) or in a selector (`a ??
     b`), and one the server did not compare (its `message` is shown).
@@ -1640,7 +1666,9 @@ api -m params.json PUT /assert @asserts.json
   of its write (`PUT <path> "********"`). The mask itself is never filled
   in or suggested.
 - **Every write is in the log**, as the request it is, in front of the
-  assertion it was written for:
+  assertion it was written for. The writes of a form are logged when the
+  form is gone, in the order they were made: a value that was typed again
+  is two writes.
 
   ```
   PUT api/v1/people/com.heads.foo=123/name "Johnny"
@@ -1650,10 +1678,12 @@ api -m params.json PUT /assert @asserts.json
   ```
 
 - **A write that is refused does not end the run**, under `-f` neither: its
-  status is in the log, and the form says why under the tree (`refused:
-  400 Bad Request: failed coercion: …`). A value that was written and is
-  asked for again says `written, and it is still not as asserted`: the
-  server does not say beforehand that no write changes a value.
+  status is in the log, and the form says why (`refused: 400 Bad Request:
+  failed coercion: …`): in its notice for a value that was typed, and under
+  the tree for a value of the parameters file. A value of the file that was
+  written and is asked for says `written, and it is still not as
+  asserted`: the server does not say beforehand that no write changes a
+  value.
 - **What is typed is saved to the parameters file**, so the next run does
   not ask for it, and the file a form filled in is the file for CI:
 
@@ -1661,9 +1691,11 @@ api -m params.json PUT /assert @asserts.json
   > params.json (2 values; 1 secret not saved, see --save-secrets)
   ```
 
-  - A value is saved once the server has taken its write (a 2xx), when the
-    writes of a form are answered. A value that was refused is not saved,
-    and a form that is left with esc saves nothing more.
+  - **A value is saved once it holds**: it was written, and the assertion
+    of its path held when it was sent alone. A value that was refused, or
+    that is not as asserted, is not saved. A member of an object is saved
+    once the write of its object is taken. A form that is left with esc
+    saves what was confirmed before it.
   - It is saved by the path of the value itself, as the assertion writes
     it (`api/v1/people/com.heads.foo=123/name`), as a new member, last in
     the object. A path the file names already, however it writes it, gets
@@ -2167,7 +2199,9 @@ Run it: `api -s workshop.api`.
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
-- **Enter through the form of `-m` with suggestions filled in** → they are written when the last field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
+- **Enter through the form of `-m` with suggestions filled in** → each is written as its field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
+- **Esc in the form of `-m` to take back what was typed** → a value is written when its field is confirmed, and esc does not write the old one back. It only leaves the fields that were not confirmed as they are.
+- **A field of `-m` that says `not valid` for every value** → its assertion can't hold for that path alone: it compares with another value that is not set yet (`same as`, a `$prior` selector). Pass the field with `↓`, set the other one, and come back.
 - **A parameters file that changed after a run** → `-m params.json` saves what was typed in the form to the file, and says so (`> params.json (2 values)`). Run with `-m` alone to be asked and have nothing saved.
 - **Expecting a typed secret in the parameters file** → it is not saved, and is asked for again on the next run. `--save-secrets` saves it, in plain text.
 - **`-m new.json` to start a parameters file** → `File not found`. Make it first (`touch new.json`): an empty file is one with no values yet.

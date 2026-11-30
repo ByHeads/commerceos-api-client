@@ -15041,6 +15041,9 @@ struct ParamRow {
     /// The pattern the value is to match, where the assertion as written
     /// says so: `"is": { "@resolveValue": "$this/!!<pattern>" }`.
     matches: Option<String>,
+    /// The value that was written while the form was open, and held when
+    /// it was asserted: it is not written or asked about again.
+    checked: Option<Value>,
     /// The value as it is typed.
     text: String,
     /// Where in `text` the cursor stands, as a byte of it. None is its end,
@@ -15310,6 +15313,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             description,
             note: None,
             matches: None,
+            checked: None,
             text: String::new(),
             caret: None,
         };
@@ -15391,18 +15395,87 @@ fn pattern_asked_for(assertion: &Value) -> Option<String> {
     Some(percent_decoded(pattern))
 }
 
-/// Note on each row the pattern its assertion asks for, from the body of
-/// the `PUT /assert` as it was sent: an object of assertions by path, or an
-/// array of them. A body that can't be read (an `@file`) notes nothing.
+/// The assertions of a `PUT /assert`, by path, from its body as it was
+/// sent: an object of them, or an array of such objects. None for a body
+/// that can't be read as that.
+fn assertions_sent(body: &str) -> Vec<Map<String, Value>> {
+    // A body that is an `@file` is the file.
+    let read = body.starts_with('@').then(|| directive_json(body, "PUT /assert", "assert body", None, None).ok()).flatten();
+    match serde_json::from_str::<Value>(read.as_deref().unwrap_or(body)) {
+        Ok(Value::Object(map)) => vec![map],
+        Ok(Value::Array(maps)) => maps.into_iter().filter_map(|map| if let Value::Object(map) = map { Some(map) } else { None }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The assertion of `path` as it was sent.
+fn assertion_sent<'a>(sent: &'a [Map<String, Value>], path: &str) -> Option<&'a Value> {
+    sent.iter().find_map(|map| map.get(path))
+}
+
+/// Note on each row the pattern its assertion asks for. A body that can't
+/// be read notes nothing.
 fn note_patterns(rows: &mut [ParamRow], body: &str) {
-    let Ok(body) = serde_json::from_str::<Value>(body) else { return };
-    let maps: Vec<&Map<String, Value>> = match &body {
-        Value::Object(map) => vec![map],
-        Value::Array(maps) => maps.iter().filter_map(Value::as_object).collect(),
-        _ => return,
-    };
+    let sent = assertions_sent(body);
     for row in rows.iter_mut().filter(|row| row.member.is_none()) {
-        row.matches = maps.iter().filter_map(|map| map.get(&row.path)).find_map(pattern_asked_for);
+        row.matches = assertion_sent(&sent, &row.path).and_then(pattern_asked_for);
+    }
+}
+
+/// What a value that was confirmed in the form came to: it was written to
+/// its path, and its assertion was sent alone.
+enum Checked {
+    /// The assertion holds for it, or says nothing of it that can be judged.
+    Holds,
+    /// It was written, and its assertion still fails: what it is now, and
+    /// what is expected of it.
+    Fails(Option<Value>, Vec<(String, Value)>),
+    /// The write was refused, with what the server said.
+    Refused(String),
+}
+
+/// A write that was made while the form was open, for the log: the request
+/// it was, and what it was answered.
+struct EarlyWrite {
+    path: String,
+    shown: Value,
+    answered: Option<(u16, Duration)>,
+}
+
+/// Send a request of the form's own: nothing of it is printed, it is no
+/// request of the run for `-f` to stop at, and its answer is handed back.
+fn form_request(config: &mut Config, method: &str, uri: &str, body: &str) -> (Option<(u16, String)>, Duration) {
+    let (quiet, silent, check_only, expect_falsy) = (config.quiet, config.silent, config.check_only, config.expect_falsy);
+    (config.quiet, config.silent, config.check_only, config.expect_falsy) = (true, true, true, false);
+    config.last_response = None;
+    let start = Instant::now();
+    run_non_interactive(config, method, uri, body);
+    let elapsed = start.elapsed();
+    (config.quiet, config.silent, config.check_only, config.expect_falsy) = (quiet, silent, check_only, expect_falsy);
+    (config.last_response.take(), elapsed)
+}
+
+/// Write the value that was confirmed for `row` and send the assertion of
+/// its path alone, as it was sent in `sent`: a value that is not as asserted
+/// is said where it was typed, not when the whole form is done.
+fn check_parameter(config: &mut Config, sent: &[Map<String, Value>], row: &ParamRow, value: &Value, log: &mut Vec<EarlyWrite>) -> Checked {
+    let shown = if row.secret { Value::String(MASKED_VALUES[0].to_string()) } else { value.clone() };
+    let (answer, elapsed) = form_request(config, "PUT", &row.path, &value.to_string());
+    log.push(EarlyWrite { path: row.path.clone(), shown, answered: answer.as_ref().map(|(status, _)| (*status, elapsed)) });
+    match answer {
+        Some((200..=299, _)) => {}
+        Some((status, said)) => return Checked::Refused(describe_refusal(status, &said)),
+        None => return Checked::Refused("no answer".to_string()),
+    }
+    let Some(assertion) = assertion_sent(sent, &row.path) else { return Checked::Holds };
+    let alone = Value::Object(Map::from_iter([(row.path.clone(), assertion.clone())]));
+    let (answer, _) = form_request(config, "PUT", "/assert", &alone.to_string());
+    let Some((409, said)) = answer else { return Checked::Holds };
+    let failed = failed_parameters(&said).unwrap_or_default();
+    match failed.into_iter().find(|of| of.path == row.path && of.member.is_none()) {
+        // What was not compared is not judged here: the whole assertion is.
+        Some(of) if of.message.is_none() => Checked::Fails(of.was, of.expected),
+        _ => Checked::Holds,
     }
 }
 
@@ -15573,30 +15646,64 @@ fn answer_failed_assertion(
     // What was typed, by the path of the value itself: it is saved to the
     // parameters file once its write is taken.
     let mut typed_values: Vec<(String, Value, bool)> = Vec::new();
+    // The values that were confirmed in the form, by their paths: they are
+    // written already, and hold.
+    let mut held_paths: Vec<String> = Vec::new();
+    // The form was left with esc: the `409` stands.
+    let mut gave_up = false;
     let asks = writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer();
     if asks {
         config.param = Some(mode);
         describe_parameters(config, &mut rows);
         mode = config.param.take().unwrap_or_default();
-        match ask_parameters(&mut rows) {
+        // A value is written and asserted when it is confirmed. Its write
+        // is logged when the form is gone: while it is asked, only the form
+        // is there.
+        let sent = assertions_sent(body);
+        let mut early: Vec<EarlyWrite> = Vec::new();
+        let end = ask_parameters(&mut rows, &mut |row, value| check_parameter(config, &sent, row, value, &mut early));
+        for write in &early {
+            say_request_line(config, &format_batch_log_line(config, "PUT", &write.path, &write.shown.to_string()));
+            let status = write.answered.and_then(|(status, elapsed)| Some((reqwest::StatusCode::from_u16(status).ok()?, elapsed)));
+            if let Some((status, elapsed)) = status.filter(|_| !config.silent) {
+                say_status(config, status, elapsed, false);
+            }
+        }
+        // What was written and holds is set, however the form ended.
+        let held: Vec<&ParamRow> = rows.iter().filter(|row| row.checked.is_some() && row.checked == row.value()).collect();
+        typed_values = held.iter().filter_map(|row| Some((row.value_path(), row.checked.clone()?, row.secret))).collect();
+        held_paths = held.iter().map(|row| row.value_path()).collect();
+        for row in &held {
+            mode.notes.insert(resolved(&row.value_path()), ParamNote::Written);
+        }
+        match end {
             Ok(FormEnd::Write) => {
-                let typed: Vec<(&ParamRow, Value)> =
-                    rows.iter().filter(|row| row.is_asked()).filter_map(|row| row.value().map(|value| (row, value))).collect();
-                typed_values = typed.iter().map(|(row, value)| (row.value_path(), value.clone(), row.secret)).collect();
+                // What is left to write: the members of an object, whole.
+                let typed: Vec<(&ParamRow, Value)> = rows
+                    .iter()
+                    .filter(|row| row.is_asked() && row.checked.is_none())
+                    .filter_map(|row| row.value().map(|value| (row, value)))
+                    .collect();
+                typed_values.extend(typed.iter().map(|(row, value)| (row.value_path(), value.clone(), row.secret)));
                 writes = param_writes(typed);
             }
-            Ok(FormEnd::GaveUp) => {}
-            Ok(FormEnd::Quit) => exit_process(130),
+            Ok(FormEnd::GaveUp) => gave_up = true,
+            Ok(FormEnd::Quit) => {
+                save_parameters(&mut mode, typed_values, &api_path);
+                exit_process(130)
+            }
             Err(e) => errln!("warning: could not ask for the parameters: {}", e),
         }
     }
-    // Nothing is set: the `409` is the answer.
-    if writes.is_empty() {
+    // Nothing is set, or the form was left: the `409` is the answer. What
+    // was confirmed before it was left is written, and is saved.
+    if gave_up || (writes.is_empty() && held_paths.is_empty()) {
+        save_parameters(&mut mode, typed_values, &api_path);
         say_what_stands(config);
         config.param = Some(mode);
         return None;
     }
-    let mut taken: Vec<String> = Vec::new();
+    let mut taken: Vec<String> = held_paths;
     for write in writes {
         let note = write_parameter(config, &write);
         for value in &write.values {
@@ -15807,6 +15914,61 @@ fn expectation_words(key: &str) -> &str {
     }
 }
 
+/// What a field was and what it needs to be, in words: `was "Johnny", needs
+/// to be "Jahnny"`, `must not be null, can be true or false`. It is what is
+/// read, so it is drawn as the text is, and a value in it has the colours of
+/// the JSON it is. Only a secret has none: nothing of it is shown, its kind
+/// neither. `with_was` leaves out what it was.
+fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
+    let shown = |value: &Value| if row.secret && value.is_string() { MASKED_VALUES[0].to_string() } else { value.to_string() };
+    let value = |value: &Value| -> Painted {
+        if row.secret { vec![(shown(value), None)] } else { json_painted(&json_on_one_line(value)) }
+    };
+    // Several values, as they are said: `"Ann", "Bob" or "Cy"`.
+    let listed = |values: &[Value]| -> Painted {
+        let mut parts: Painted = Vec::new();
+        for (at, of) in values.iter().enumerate() {
+            if at > 0 {
+                parts.push((if at + 1 == values.len() { " or " } else { ", " }.to_string(), None));
+            }
+            parts.extend(value(of));
+        }
+        if parts.is_empty() {
+            parts.push(("nothing".to_string(), None));
+        }
+        parts
+    };
+    // What it was is not said where an expectation says it already: `was
+    // null, must not be null` is `must not be null`.
+    let was = row.was.iter().filter(|was| with_was && !row.rules_out(was));
+    let mut said: Vec<(&str, Painted)> = was.map(|was| ("was", value(was))).collect();
+    for (key, of) in &row.expected {
+        // The `null` a pattern answered for a value that does not match is
+        // not what the value needs to be: the pattern is.
+        if row.matches.is_some() && key == "is" && of.is_null() {
+            continue;
+        }
+        let of = match (key.as_str(), of.as_array()) {
+            ("is in" | "is not in", Some(all)) => listed(all),
+            _ => value(of),
+        };
+        said.push((expectation_words(key), of));
+    }
+    if let Some(pattern) = &row.matches {
+        said.push(("needs to match", vec![(pattern.clone(), None)]));
+    }
+    if !row.can_be.is_empty() {
+        said.push(("can be", listed(&row.can_be)));
+    }
+    let mut needs: Painted = Vec::new();
+    for (words, of) in said {
+        let lead = if needs.is_empty() { "" } else { ", " };
+        needs.push((format!("{}{} ", lead, words), None));
+        needs.extend(of);
+    }
+    needs
+}
+
 /// The form as it is drawn: its lines, the line the cursor is on and the
 /// column behind what is typed there.
 ///
@@ -15839,6 +16001,19 @@ fn expectation_words(key: &str) -> &str {
 /// blank lines go first, then what is said of the field, then the title,
 /// then the fields furthest from the cursor.
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
+    param_form_lines_with(rows, chosen, width, height, None)
+}
+
+/// `param_form_lines` with something to say in the place of the keys: what
+/// is wrong with a value that was confirmed, as a notice of the prompt is
+/// drawn, pulsing twice when it is put up.
+fn param_form_lines_with(
+    rows: &[ParamRow],
+    chosen: usize,
+    width: usize,
+    height: usize,
+    notice: Option<(&str, Instant)>,
+) -> (Vec<String>, usize, usize) {
     const BRANCH: &str = "└──";
     // The rule goes to the last column of the terminal. Every other line
     // stays a column short of it.
@@ -15924,13 +16099,6 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
 
     // Under the tree: what there is to say of the field the cursor is on.
     let row = &rows[chosen];
-    let shown = |value: &Value| if row.secret && value.is_string() { MASKED_VALUES[0].to_string() } else { value.to_string() };
-    // It is what is read, so it is drawn as the text is, and a value in
-    // it has the colours of the JSON it is. Only a secret has none: nothing
-    // of it is shown, its kind neither.
-    let value = |value: &Value| -> Painted {
-        if row.secret { vec![(shown(value), None)] } else { json_painted(&json_on_one_line(value)) }
-    };
     let mut info: Vec<String> = Vec::new();
     if let Some(description) = &row.description {
         info.push(fit_to_width(description, width));
@@ -15940,52 +16108,14 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
         Some(ParamNote::Written) => info.push(fit_to_width("written, and it is still not as asserted", width)),
         None => {}
     }
-    // Several values, as they are said: `"Ann", "Bob" or "Cy"`.
-    let listed = |values: &[Value]| -> Painted {
-        let mut parts: Painted = Vec::new();
-        for (at, of) in values.iter().enumerate() {
-            if at > 0 {
-                parts.push((if at + 1 == values.len() { " or " } else { ", " }.to_string(), None));
-            }
-            parts.extend(value(of));
-        }
-        if parts.is_empty() {
-            parts.push(("nothing".to_string(), None));
-        }
-        parts
-    };
-    // What it was is not said where an expectation says it already: `was
-    // null, must not be null` is `must not be null`.
-    let was = row.was.iter().filter(|was| !row.rules_out(was));
-    let mut said: Vec<(&str, Painted)> = was.map(|was| ("was", value(was))).collect();
-    for (key, of) in &row.expected {
-        // The `null` a pattern answered for a value that does not match is
-        // not what the value needs to be: the pattern is.
-        if row.matches.is_some() && key == "is" && of.is_null() {
-            continue;
-        }
-        let of = match (key.as_str(), of.as_array()) {
-            ("is in" | "is not in", Some(all)) => listed(all),
-            _ => value(of),
-        };
-        said.push((expectation_words(key), of));
-    }
-    if let Some(pattern) = &row.matches {
-        said.push(("needs to match", vec![(pattern.clone(), None)]));
-    }
-    if !row.can_be.is_empty() {
-        said.push(("can be", listed(&row.can_be)));
-    }
-    let mut needs: Painted = Vec::new();
-    for (words, of) in said {
-        let lead = if needs.is_empty() { "" } else { ", " };
-        needs.push((format!("{}{} ", lead, words), None));
-        needs.extend(of);
-    }
+    let needs = param_needs(row, true);
     if !needs.is_empty() {
         info.push(fit_painted(&needs, width, coloured));
     }
-    let keys = fit_to_width(PARAM_KEYS, width).dimmed().to_string();
+    let keys = match notice {
+        Some((said, at)) => status_msg_styled(&fit_to_width(&collapse_newlines_for_log(said), width), Some(at)),
+        None => fit_to_width(PARAM_KEYS, width).dimmed().to_string(),
+    };
 
     // A path is said once over the fields that follow each other under it.
     let cost = |first: usize, last: usize| -> usize {
@@ -16084,9 +16214,13 @@ fn rows_above_when_folded(widths: &[usize], line: usize, column: usize, width: u
 /// when it ends, and the run's log goes on where it was.
 ///
 /// Enter confirms the field the cursor is on, as it is filled in or left
-/// empty, and goes on to the next. On the last field it ends the form, and
-/// every field that has a value is written.
-fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
+/// empty, and goes on to the next. A value that is confirmed is handed to
+/// `check`, which writes it and asserts it: one that is refused or is not as
+/// asserted is said in the place of the keys, and the cursor stays in its
+/// field. On the last field the form ends, when every field that has a
+/// value holds. A member of an object is not checked alone: an object is
+/// written whole, when the form has ended.
+fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value) -> Checked) -> io::Result<FormEnd> {
     let asked: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked()).collect();
     // The cursor starts on the first field, filled in or not: a value that
     // was suggested is there to be confirmed, not to be passed over.
@@ -16101,9 +16235,41 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
     // drawn: how wide each line is, and the terminal it was drawn for.
     let mut above = 0u16;
     let mut drawn: (Vec<usize>, usize, usize, u16) = (Vec::new(), 0, 0, 0);
+    // What is wrong with the value that was confirmed last, and since when
+    // it is said.
+    let mut notice: Option<(String, Instant)> = None;
+    // Confirm the value of a field: whether the form may go on from it.
+    let mut confirm = |rows: &mut [ParamRow], at: usize, notice: &mut Option<(String, Instant)>| -> bool {
+        let Some(value) = rows[at].value().filter(|_| rows[at].member.is_none()) else { return true };
+        if rows[at].checked.as_ref() == Some(&value) {
+            return true;
+        }
+        let row = &mut rows[at];
+        let said = match check(row, &value) {
+            Checked::Holds => {
+                row.checked = Some(value);
+                row.note = None;
+                return true;
+            }
+            Checked::Fails(was, expected) => {
+                // What is said of the field says what it is now. That it
+                // was written is not said beside the notice.
+                (row.was, row.expected, row.note) = (was, expected, None);
+                let needs: String = param_needs(row, false).into_iter().map(|(text, _)| text).collect();
+                if needs.is_empty() { "not as asserted".to_string() } else { format!("not valid: {}", needs) }
+            }
+            Checked::Refused(why) => {
+                row.note = None;
+                format!("refused: {}", why)
+            }
+        };
+        *notice = Some((said, Instant::now()));
+        false
+    };
     let end = loop {
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        let (lines, line, column) = param_form_lines(rows, chosen, width as usize, height as usize);
+        let said = notice.as_ref().map(|(said, at)| (said.as_str(), *at));
+        let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, said);
         // A terminal that was made narrower has folded the lines that no
         // longer fit, the rule first of all: the form is higher than it was
         // drawn.
@@ -16124,8 +16290,19 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
         screen.flush()?;
         above = line as u16;
 
+        // A notice pulses when it is put up: it is drawn again until it
+        // has settled, or a key is there.
+        let pulsing = notice.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(400));
+        if pulsing && !event::poll(Duration::from_millis(30)).unwrap_or(true) {
+            continue;
+        }
+        let read = event::read();
+        // It is said until the next key.
+        if matches!(read, Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release) || matches!(read, Ok(Event::Paste(_))) {
+            notice = None;
+        }
         let row = &mut rows[chosen];
-        match event::read() {
+        match read {
             Err(e) => break Err(e),
             Ok(Event::Paste(text)) => {
                 let pasted: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -16138,10 +16315,18 @@ fn ask_parameters(rows: &mut [ParamRow]) -> io::Result<FormEnd> {
                     KeyCode::Char('c') if ctrl => break Ok(FormEnd::Quit),
                     KeyCode::Esc => break Ok(FormEnd::GaveUp),
                     KeyCode::Enter => {
-                        if place + 1 < asked.len() {
+                        if !confirm(rows, chosen, &mut notice) {
+                            // The cursor stays in the field that is wrong.
+                        } else if place + 1 < asked.len() {
                             chosen = asked[place + 1];
                         } else if rows.iter().any(|row| row.is_asked() && row.value().is_some()) {
-                            break Ok(FormEnd::Write);
+                            // A field that was passed with the arrows was
+                            // not confirmed: the first that is wrong is
+                            // where the cursor goes.
+                            match asked.iter().copied().find(|at| !confirm(rows, *at, &mut notice)) {
+                                Some(wrong) => chosen = wrong,
+                                None => break Ok(FormEnd::Write),
+                            }
                         }
                     }
                     KeyCode::Up => chosen = asked[(place + asked.len() - 1) % asked.len()],

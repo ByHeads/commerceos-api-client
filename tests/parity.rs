@@ -14043,6 +14043,20 @@ fn param_typed(form: &[String], name: &str) -> String {
     form.iter().find_map(typed).unwrap_or_else(|| panic!("no field {name}: {form:#?}"))
 }
 
+/// The assertion of `path` sent alone, as the form sends it when a value is
+/// confirmed: `PUT /assert {"<path>":<its assertion in `asserted`>}`.
+#[cfg(unix)]
+fn asserted_alone(asserted: &str, path: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(asserted.strip_prefix("PUT /assert ").unwrap()).unwrap();
+    format!("PUT /assert {}", serde_json::json!({ path: body[path].clone() }))
+}
+
+/// `sent` without the assertions the form sent of one path alone.
+#[cfg(unix)]
+fn without_checks(sent: Vec<String>, asserted: &str) -> Vec<String> {
+    sent.into_iter().filter(|line| !line.starts_with("PUT /assert ") || line == asserted).collect()
+}
+
 /// Wait for the run in the terminal to end, and say how.
 #[cfg(unix)]
 fn param_run_ended(term: &mut pty::Prompt) -> Option<bool> {
@@ -14153,13 +14167,14 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(server.seen(), 1);
     assert!(!pty::plain(&term.screen).contains("metadata"), "{}", term.screen);
 
-    // Enter confirms the field and goes on to the next: nothing is written,
-    // and what stands under the tree is about the field the cursor is on.
+    // Enter confirms the field and goes on to the next: its value is
+    // written and the assertion of its path is sent alone. What stands
+    // under the tree is about the field the cursor is on.
     term.send(b"\r");
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
     assert_eq!(form[form.len() - 3..form.len() - 1], ["The age of the thing", "must not be null"], "{form:#?}");
-    assert_eq!(server.seen(), 1);
+    assert_eq!(server.seen(), 3);
     // A number is a number. Down to the suggestions: tab goes through them
     // and round, shift+tab back. A text is the text that is typed, also
     // where it reads as a number.
@@ -14202,24 +14217,46 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     assert_eq!(param_typed(&form, "refused"), "\"bad name\"", "{form:#?}");
     assert_eq!(param_typed(&form, "bare"), "{\"given\": \"Jo\"}", "{form:#?}");
 
-    // Enter through the fields: on the last one the values are written, in
-    // the order of the form, and the assertion is sent again.
+    // Enter through the fields: each value is written and asserted as it
+    // is confirmed. One that is refused is said in the place of the keys,
+    // as a notice of the prompt is, and the cursor stays in its field.
+    // Nothing is in the log while the form is there.
     for _ in 0..4 {
         term.send(b"\r");
         term.pump(Duration::from_millis(100));
-        assert_eq!(server.seen(), 1);
     }
-    term.send(b"\r");
-    param_seen(&mut term, &server, 7);
+    param_seen(&mut term, &server, 10);
+    term.pump(Duration::from_millis(500));
+    let form = param_form(&term, 100);
+    assert_eq!(form.last().unwrap(), "refused: 400 Bad Request: failed coercion: Not a name", "{form:#?}");
+    assert_eq!(form[form.len() - 3..form.len() - 1], ["The refused of the thing", "must not be null"], "{form:#?}");
+    assert_eq!(param_typed(&form, "refused"), "\"bad name\"", "{form:#?}");
+    assert!(term.screen.contains("\x1b[1mrefused\x1b[0m"), "{:?}", term.screen);
+    assert!(!pty::plain(&term.screen).contains("PUT api/"), "{}", term.screen);
+    // The notice is there until the next key. A field that is emptied is
+    // passed, and on the last field the form ends: the assertion is sent
+    // again, whole.
+    term.send(b"\x15");
+    term.pump(Duration::from_millis(200));
+    assert_eq!(param_form(&term, 100).last().unwrap(), PARAM_KEYS);
+    term.send(b"\r\r");
+    param_seen(&mut term, &server, 13);
+    let alone = |path: &str| asserted_alone(asserted, path);
     assert_eq!(
         server.take(),
         [
             asserted,
+            "PUT /param/x/name \"Johnny\"",
+            &alone("api/v1/param/x/name"),
             "PUT /param/x/name \"true\"",
+            &alone("api/v1/param/x/name"),
             "PUT /param/x/age 42",
+            &alone("api/v1/param/x/age"),
             "PUT /param/x/kind \"3\"",
+            &alone("api/v1/param/x/kind"),
             "PUT /param/y/refused \"bad name\"",
             "PUT /param/y/bare {\"given\":\"Jo\"}",
+            &alone("api/v1/param/y/bare"),
             asserted,
         ]
     );
@@ -14228,7 +14265,7 @@ fn param_mode_asks_for_what_fails_in_a_form() {
     let said = pty::plain(&term.screen);
     assert!(!said.contains("409") && !said.contains("PUT /assert"), "{}", term.screen);
     assert!(said.contains("PUT api/v1/param/x/age 42"), "{}", term.screen);
-    // What is left is asked for again, and the refused value says why.
+    // What is left is asked for again.
     let form = param_form(&term, 100);
     assert_eq!(
         form,
@@ -14239,7 +14276,6 @@ fn param_mode_asks_for_what_fails_in_a_form() {
             "api/v1/param/list~count  not a path a value is written to",
             "api/v1/param/unread  The path could not be read.",
             "The refused of the thing",
-            "refused: 400 Bad Request: failed coercion: Not a name",
             "must not be null",
             PARAM_KEYS,
         ],
@@ -14404,7 +14440,11 @@ fn param_mode_draws_an_array_as_the_json_it_is() {
     assert!(term.screen.contains("\x1b[38;5;248mname: [\"Jahnny\", \"Bahnny\", {\"n\": 1}]\x1b[0m"), "{:?}", term.screen);
     term.send(b"7\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
-    assert_eq!(server.take(), [asserted, "PUT /param/x/name [\"Jahnny\",\"Bahnny\",{\"n\":1}]", "PUT /param/x/age 7", asserted]);
+    // The field that was passed with the arrows is confirmed with the last.
+    assert_eq!(
+        without_checks(server.take(), asserted),
+        [asserted, "PUT /param/x/age 7", "PUT /param/x/name [\"Jahnny\",\"Bahnny\",{\"n\":1}]", asserted]
+    );
 }
 
 /// A form that is answered until the assertion holds: the run goes on, and
@@ -14434,7 +14474,7 @@ fn param_mode_goes_on_when_the_assertion_holds() {
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(
         server.take(),
-        [asserted, "PUT /param/x/name \"John\"", asserted, "PUT /param/x/flag true", asserted, "GET /after"]
+        [asserted, "PUT /param/x/name \"John\"", asserted, "PUT /param/x/flag true", &asserted_alone(asserted, "api/v1/param/x/flag"), asserted, "GET /after"]
     );
     // The assertion is logged when it holds, once, with its `200`.
     let shown = pty::rows(&term.screen, 100).join("\n");
@@ -14499,7 +14539,8 @@ fn param_mode_shows_nothing_of_a_secret() {
     assert!(term.screen.contains("\r\nwas ********, needs to be ********\r\n"), "{:?}", term.screen);
     term.send(b"\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
-    assert_eq!(server.take(), [asserted, "PUT /param/x/secret \"s3\"", asserted]);
+    // (The assertion of its path alone is the whole assertion here.)
+    assert_eq!(server.take(), [asserted, "PUT /param/x/secret \"s3\"", asserted, asserted]);
     let shown = pty::plain(&term.screen);
     assert!(shown.contains("PUT api/v1/param/x/secret \"********\""), "{shown}");
     assert!(!shown.contains("s3") && !term.screen.contains("hunter2\x1b"), "{shown}");
@@ -14525,7 +14566,7 @@ fn param_mode_saves_what_is_typed_to_its_file() {
     term.send(b"\r42\r\x15s3\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     let writes = ["PUT /param/x/name \"Johnny\"", "PUT /param/x/age 42"];
-    assert_eq!(server.take(), [asserted, writes[0], writes[1], "PUT /param/x/secret \"s3\"", asserted]);
+    assert_eq!(without_checks(server.take(), asserted), [asserted, writes[0], writes[1], "PUT /param/x/secret \"s3\"", asserted]);
     let saved = "{\n  \"api/v1/param/x/name\": \"Johnny\",\n  \"api/v1/param/x/age\": 42\n}\n";
     assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), saved);
     let shown = pty::plain(&term.screen);
@@ -14547,7 +14588,7 @@ fn param_mode_saves_what_is_typed_to_its_file() {
     assert_eq!(param_form(&term, 100)[1..3], ["api/v1/param/x", "  └──secret: •••••••"]);
     term.send(b"\x15s3\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
-    assert_eq!(server.take(), [asserted, writes[0], writes[1], asserted, "PUT /param/x/secret \"s3\"", asserted]);
+    assert_eq!(without_checks(server.take(), asserted), [asserted, writes[0], writes[1], asserted, "PUT /param/x/secret \"s3\"", asserted]);
     assert_eq!(
         std::fs::read_to_string(d.join("params.json")).unwrap(),
         "{\n  \"api/v1/param/x/name\": \"Johnny\",\n  \"api/v1/param/x/age\": 42,\n  \"api/v1/param/x/secret\": \"s3\"\n}\n"
@@ -14564,35 +14605,64 @@ fn param_mode_saves_what_is_typed_to_its_file() {
     }
 }
 
-/// A value the file has already is saved where it stands, and the file
-/// keeps its comments and its layout. A value the server refused is not
-/// saved, and with `-m` alone there is no file to save to.
+/// A value is written and asserted when it is confirmed in the form. One
+/// that is not as asserted is said in the place of the keys, the cursor
+/// stays in its field, and it is not saved. One that holds is saved where
+/// the file names its path, and the file keeps its comments and its layout.
+/// With `-m` alone there is no file to save to.
 #[cfg(unix)]
 #[test]
-fn param_mode_saves_a_value_where_its_file_has_it() {
+fn param_mode_checks_a_value_when_it_is_confirmed() {
     let server = RecordingServer::start();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let asserted = r#"PUT /assert {"api/v1/param/stuck/name":{"is not":null},"api/v1/param/y/refused":{"is not":null}}"#;
-    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
-    std::fs::write(d.join("params.json"), "// mine\n{ \"/param/stuck/name\": \"old\" } // kept\n").unwrap();
+    let asserted = r#"PUT /assert {"api/v1/param/x/name":{"is not":null},"api/v1/param/stuck/name":{"is not":null}}"#;
+    let alone = |path: &str| asserted_alone(asserted, path);
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    // A `null` is no value: the path is asked for.
+    std::fs::write(d.join("params.json"), "// mine\n{ \"/param/x/name\": null } // kept\n").unwrap();
     let mut term = open_param_form(&server, d, &["-s", "-m", "params.json", "p.api"], 100, 30);
-    // The value of the file was written, and is asked for again.
-    assert_eq!(server.take(), [asserted, "PUT /param/stuck/name \"old\"", asserted]);
-    term.send(b"\x15new\r\x15x\r");
+    term.send(b"new\r");
     param_seen(&mut term, &server, 3);
-    assert_eq!(server.take(), ["PUT /param/stuck/name \"new\"", "PUT /param/y/refused \"x\"", asserted]);
-    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "// mine\n{ \"/param/stuck/name\": \"new\" } // kept\n");
-    assert!(pty::plain(&term.screen).contains("> params.json (1 value)"), "{}", term.screen);
+    assert_eq!(param_form(&term, 100).last().unwrap(), PARAM_KEYS);
+    // The path named `stuck` never holds, whatever is written to it.
+    term.send(b"bad\r");
+    param_seen(&mut term, &server, 5);
+    term.pump(Duration::from_millis(500));
+    let form = param_form(&term, 100);
+    assert_eq!(form.last().unwrap(), "not valid: must not be null", "{form:#?}");
+    // The cursor is still in the field that is wrong.
+    assert_eq!(form[3..5], ["api/v1/param/stuck", "  └──name: \"bad\""], "{form:#?}");
+    assert!(term.screen.contains("\x1b[1mname\x1b[0m: \x1b[38;5;114m\"bad\"\x1b[0m"), "{:?}", term.screen);
+    // The notice pulses when it is put up, as a notice of the prompt does:
+    // it is drawn several times, and dimmed when it has settled.
+    assert!(term.screen.contains("\x1b[2mnot valid: must not be null\x1b[0m"), "{:?}", term.screen);
+    assert!(term.screen.matches("not valid: must not be null").count() > 2, "{:?}", term.screen);
+    assert_eq!(
+        server.take(),
+        [asserted, "PUT /param/x/name \"new\"", &alone("api/v1/param/x/name"), "PUT /param/stuck/name \"bad\"", &alone("api/v1/param/stuck/name")]
+    );
+    // Esc leaves the form: the 409 stands. What was confirmed and holds is
+    // written, and is saved.
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(server.take(), ["GET /after"]);
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "// mine\n{ \"/param/x/name\": \"new\" } // kept\n");
+    let shown = pty::rows(&term.screen, 100).join("\n");
+    assert!(shown.contains("> params.json (1 value)"), "{shown}");
+    // Every write is in the log, also of the value that did not hold, in
+    // front of the assertion and the `409` that stands.
+    let at = |what: &str| shown.find(what).unwrap_or_else(|| panic!("no {what}: {shown}"));
+    assert!(at("PUT api/v1/param/x/name \"new\"") < at("PUT api/v1/param/stuck/name \"bad\""), "{shown}");
+    assert!(at("PUT api/v1/param/stuck/name \"bad\"") < at("PUT /assert {") && at("PUT /assert {") < at("409 Conflict"), "{shown}");
+    assert_eq!(shown.matches("PUT /assert {").count(), 1, "{shown}");
 
     // `-m` alone asks and saves nowhere.
     let server = RecordingServer::start();
     let before = std::fs::read_dir(d).unwrap().count();
     let mut term = open_param_form(&server, d, &["-s", "-m", "p.api"], 100, 30);
-    term.send(b"\x15new\r\x15x\r");
-    param_seen(&mut term, &server, 4);
+    term.send(b"new\rbad\r");
+    param_seen(&mut term, &server, 5);
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(std::fs::read_dir(d).unwrap().count(), before);
@@ -14699,7 +14769,7 @@ fn param_mode_offers_the_alternatives_of_a_value() {
     term.send(b"\r");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(
-        server.take(),
+        without_checks(server.take(), asserted),
         [
             asserted,
             "PUT /param/x/name \"Ann\"",
@@ -14765,7 +14835,7 @@ fn param_mode_reads_what_the_directives_of_an_assertion_answered() {
     // asked for, so the 409 stands and the run goes on.
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(
-        server.take(),
+        without_checks(server.take(), asserted),
         [
             asserted,
             "PUT /param/x/chain \"pressbyran\"",
