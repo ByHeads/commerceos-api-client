@@ -2636,6 +2636,61 @@ fn json_painted(text: &str) -> Painted {
     vec![(text.to_string(), piece.map(body_colour))]
 }
 
+/// A regular expression in the colours of its parts, taken from those of a
+/// body: what it matches as it stands is a text's green, a class (`[A-Z]`)
+/// a key's blue, an escape (`\d`) and the `.` light purple, an anchor (`^`,
+/// `$`) a literal's magenta, a quantifier (`+`, `{2,3}`) a number's yellow,
+/// and what groups (`(`, `)`, `|`) a bracket's grey. It is read as far as
+/// that: a pattern is the server's to judge, and one that is not well
+/// formed is drawn as what its characters are.
+fn regex_painted(pattern: &str) -> Painted {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut parts: Painted = Vec::new();
+    let mut push = |text: String, piece: BodyPiece| {
+        let colour = Some(body_colour(piece));
+        match parts.last_mut() {
+            Some((last, of)) if *of == colour => last.push_str(&text),
+            _ => parts.push((text, colour)),
+        }
+    };
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        let (end, piece) = match c {
+            // An escape is itself and the character behind it.
+            '\\' => ((at + 2).min(chars.len()), BodyPiece::TypeKey),
+            '[' => {
+                // To the `]` that closes it: one that stands first in the
+                // class, or behind a `\`, is a member of it.
+                let mut end = at + 1 + usize::from(chars.get(at + 1) == Some(&'^'));
+                end += usize::from(chars.get(end) == Some(&']'));
+                while end < chars.len() && chars[end] != ']' {
+                    end += 1 + usize::from(chars[end] == '\\');
+                }
+                ((end + 1).min(chars.len()), BodyPiece::Key)
+            }
+            '{' => {
+                // A quantifier, `{2}` or `{2,}` or `{2,3}`. Any other brace
+                // is the text it is.
+                let close = chars[at..].iter().position(|c| *c == '}').map(|n| at + n);
+                let counts = |close: &usize| *close > at + 1 && chars[at + 1..*close].iter().all(|c| c.is_ascii_digit() || *c == ',');
+                match close.filter(counts) {
+                    Some(close) => (close + 1, BodyPiece::Number),
+                    None => (at + 1, BodyPiece::Text),
+                }
+            }
+            '+' | '*' | '?' => (at + 1, BodyPiece::Number),
+            '^' | '$' => (at + 1, BodyPiece::Literal),
+            '.' => (at + 1, BodyPiece::TypeKey),
+            '(' | ')' | '|' => (at + 1, BodyPiece::Bracket),
+            _ => (at + 1, BodyPiece::Text),
+        };
+        push(chars[at..end].iter().collect(), piece);
+        at = end;
+    }
+    parts
+}
+
 /// `parts` on one line of at most `budget` columns: what does not fit gives
 /// way to an ellipsis, as in `fit_to_width`. The colours are left out where
 /// the stream is not coloured.
@@ -16131,7 +16186,7 @@ fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
         said.push((expectation_words(key), of));
     }
     if let Some(pattern) = &row.matches {
-        said.push(("needs to match", vec![(pattern.clone(), None)]));
+        said.push(("needs to match", if row.secret { vec![(pattern.clone(), None)] } else { regex_painted(pattern) }));
         expects = true;
     }
     if !row.can_be.is_empty() {
@@ -41090,6 +41145,24 @@ PUT /flags/open true   > /tmp/f.json
             visible_text(&lines[lines.len() - 3])
         };
         assert_eq!(says(&rows, 0), "was \"x1\", needs to match ^[a-z]+$");
+        // The pattern is in the colours of its parts, whatever it holds.
+        let painted = |pattern: &str| {
+            let parts = regex_painted(pattern);
+            assert_eq!(parts.iter().map(|(text, _)| text.as_str()).collect::<String>(), pattern);
+            let named = |colour: &Option<&str>| {
+                let pieces = [(BodyPiece::Text, "text"), (BodyPiece::Key, "class"), (BodyPiece::TypeKey, "escape"), (BodyPiece::Literal, "anchor"), (BodyPiece::Number, "count"), (BodyPiece::Bracket, "group")];
+                pieces.into_iter().find(|(piece, _)| Some(body_colour(*piece)) == *colour).map_or("?", |(_, name)| name)
+            };
+            parts.iter().map(|(text, colour)| format!("{}:{}", named(colour), text)).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(painted("^[A-Z][A-Z]-[0-9]+$"), "anchor:^ class:[A-Z][A-Z] text:- class:[0-9] count:+ anchor:$");
+        assert_eq!(painted(r"^(ab|c\d)*x{2,3}.?$"), r"anchor:^ group:( text:ab group:| text:c escape:\d group:) count:* text:x count:{2,3} escape:. count:? anchor:$");
+        // A `]` first in a class, an escaped one, and a brace that counts nothing.
+        assert_eq!(painted(r"[]a][^]b][\]]{x}"), r"class:[]a][^]b][\]] text:{x}");
+        // One that is not well formed is drawn as far as it goes.
+        for broken in ["[a-z", "a\\", "x{2", "räk[å-ö]+", ""] {
+            painted(broken);
+        }
         assert_eq!(says(&rows, 1), "must not be null, needs to match ^K");
         // Any other `is` that is `null` is what the value needs to be.
         assert_eq!(says(&rows, 2), "was \"x\", needs to be null");

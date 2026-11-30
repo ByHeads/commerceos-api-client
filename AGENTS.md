@@ -1668,7 +1668,10 @@ api -m params.json PUT /assert @asserts.json
     match ^[A-Z][A-Z]-[0-9]+$`, for an assertion whose `is` is `{
     "@resolveValue": "$this/!!<pattern>" }`. The pattern is read from the
     assertion as it was sent, decoded, since the failure only has the `null`
-    the selector answered.
+    the selector answered. It is drawn in the colours of its parts: an
+    anchor (`^`, `$`), a class (`[A-Z]`), a quantifier (`+`, `{2,3}`), an
+    escape (`\d`, `.`), what groups (`(`, `|`, `)`), and the text it
+    matches as it stands.
   - A path no value can be put at is one line, with the reason, and is not
     asked for: one behind an operator (`…~count`) or in a selector (`a ??
     b`), and one the server did not compare (its `message` is shown).
