@@ -1424,6 +1424,44 @@ PUT /assert {"api/v1/people~count":{"is":3}}
   - Any other key that begins with `@` (a typo such as `@resolvevalue`, or
     a directive on the assertion itself, beside `is`) answers `400`, and so
     does a selector that addresses nothing.
+- **A condition on a value is written with those directives**, on the
+  value's own path, so that `-m` can still ask for the value and write it.
+  A selector that starts at `$this` reads from the value, with the
+  operators a URI takes (`length/<3`, `<1`, `!~@`, `~~<pattern>`):
+
+  ```
+  PUT /assert {
+    // Three characters or more.
+    "api/v1/stores/com.x.id=1/name": {
+      "is not in": [null, { "@resolveValue": "$this", "@if": "$this/length/<3" }],
+      "description": "Three characters or more"
+    },
+    // Matches ^[A-Z][A-Z]-[0-9]+$.
+    "api/v1/stores/com.x.id=1/code": {
+      "is": { "@resolveValue": "$this/!!%5E[A-Z][A-Z]-[0-9]%2B%24" },
+      "is not": null
+    }
+  }
+  ```
+
+  - **`"is not in": [null, { "@resolveValue": "$this", "@if": "<condition>"
+    }]`** fails where the condition is true: the alternative is then the
+    value itself, which the value must not be. Where it is false the
+    alternative is left out. So the condition is the one that makes the
+    value **wrong**: `$this/length/<3` for a text of three characters or
+    more, `$this/<1` for a number of 1 or more. A condition that is right
+    can't be turned round with `/==false`: such an assertion holds for
+    every value.
+  - **`"is": { "@resolveValue": "$this/!!<pattern>" }` beside `"is not":
+    null`** holds for a text that matches the regular expression: `!!` is
+    the text where it matches and `null` where it does not. A `null` and an
+    empty text match nothing.
+  - **Write a `+` of a pattern as `%2B`**, and `^` and `$` as `%5E` and
+    `%24` to be safe. A `+` as it is makes the selector address nothing
+    (`400`). A quantifier in braces (`{2}`) is not read, written either
+    way: write what it stands for (`[A-Z][A-Z]`).
+  - A `description` says what is asked for: the failure itself shows the
+    value (`must not be null or "ab"`) or, for a pattern, `"is": null`.
 - **Put `PUT /assert` on a line of its own.** A pass is `200` with `null`,
   and `null` is falsy to `&&`/`||`, to `sleep while` and to the `assert`
   keyword. So `PUT /assert {…} && PUT /x {…}` never runs the write, and
@@ -1581,6 +1619,11 @@ api -m params.json PUT /assert @asserts.json
     still not as asserted is asked for again.
   - **Esc skips it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). `ctrl+c` ends the run.
+  - **A value that is to match a pattern says so**: `was "se-1", needs to
+    match ^[A-Z][A-Z]-[0-9]+$`, for an assertion whose `is` is `{
+    "@resolveValue": "$this/!!<pattern>" }`. The pattern is read from the
+    assertion as it was sent, decoded, since the failure only has the `null`
+    the selector answered. Not for a body that is an `@file`.
   - A path no value can be put at is one line, with the reason, and is not
     asked for: one behind an operator (`…~count`) or in a selector (`a ??
     b`), and one the server did not compare (its `message` is shown).
@@ -2128,6 +2171,9 @@ Run it: `api -s workshop.api`.
 - **A parameters file that changed after a run** → `-m params.json` saves what was typed in the form to the file, and says so (`> params.json (2 values)`). Run with `-m` alone to be asked and have nothing saved.
 - **Expecting a typed secret in the parameters file** → it is not saved, and is asked for again on the next run. `--save-secrets` saves it, in plain text.
 - **`-m new.json` to start a parameters file** → `File not found`. Make it first (`touch new.json`): an empty file is one with no values yet.
+- **Asserting `…/name/length/>=3` to check a length** → it is compared, but its path is no value: a failure has no suggestion and `-m` can't ask for it. Assert the value's own path, with the condition in an `@if`: `"is not in": [null, { "@resolveValue": "$this", "@if": "$this/length/<3" }]`.
+- **An `@if` with the condition the value should meet** → the assertion then fails for the right values. The `@if` of that alternative is the condition that makes the value wrong.
+- **`$this/!!^.+$`, `{2}` in a pattern** → a `+` is written `%2B` (as it is, the request answers `400`: the selector addresses nothing), and a quantifier in braces is not read at all: the assertion fails for every value.
 - **`"@resolveValue"` beside `is`, on the assertion** → `400`: a directive stands where a value does, `"is": { "@resolveValue": "…" }`. And `{ "@resolveValue": "5" }` addresses nothing: a number is `{ "@value": 5 }`.
 - **A path in the form of `-m` that says `this server did not read the `@resolveValue` of the assertion`** → the server is from before directives were read in an assertion, and sent the directive back as written. The client does not write it. Run against a server that reads them.
 - **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name, and it shows as `""Ann""`. A value whose type is a string is the text that is typed, and the form draws the quotes around it.

@@ -9499,7 +9499,13 @@ fn archive_file_path(url: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err(format!("unsupported url `{}` (use https:// or file://)", url));
     }
-    let raw = path.as_bytes();
+    Ok(PathBuf::from(percent_decoded(path)))
+}
+
+/// `text` with its `%20` and the like decoded. A `%` that no two hex digits
+/// follow is itself.
+fn percent_decoded(text: &str) -> String {
+    let raw = text.as_bytes();
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut decoded = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -9515,7 +9521,7 @@ fn archive_file_path(url: &str) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(PathBuf::from(String::from_utf8_lossy(&decoded).into_owned()))
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn is_loopback_url(url: &reqwest::Url) -> bool {
@@ -15032,6 +15038,9 @@ struct ParamRow {
     description: Option<String>,
     /// What an earlier round did to it.
     note: Option<ParamNote>,
+    /// The pattern the value is to match, where the assertion as written
+    /// says so: `"is": { "@resolveValue": "$this/!!<pattern>" }`.
+    matches: Option<String>,
     /// The value as it is typed.
     text: String,
     /// Where in `text` the cursor stands, as a byte of it. None is its end,
@@ -15300,6 +15309,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             textual: false,
             description,
             note: None,
+            matches: None,
             text: String::new(),
             caret: None,
         };
@@ -15368,6 +15378,32 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
         }
     }
     Some(rows)
+}
+
+/// The pattern an assertion as written asks its value to match. `!!<pattern>`
+/// on a text answers the text where it matches and `null` where it does
+/// not, so `"is": { "@resolveValue": "$this/!!<pattern>" }` holds for a value
+/// that matches. The server reads the directive: its failure says `"is":
+/// null`, which is what the selector answered and not what the value is to be.
+fn pattern_asked_for(assertion: &Value) -> Option<String> {
+    let selector = assertion.get("is")?.get("@resolveValue")?.as_str()?.trim();
+    let pattern = selector.strip_prefix("$this/!!").filter(|pattern| !pattern.is_empty())?;
+    Some(percent_decoded(pattern))
+}
+
+/// Note on each row the pattern its assertion asks for, from the body of
+/// the `PUT /assert` as it was sent: an object of assertions by path, or an
+/// array of them. A body that can't be read (an `@file`) notes nothing.
+fn note_patterns(rows: &mut [ParamRow], body: &str) {
+    let Ok(body) = serde_json::from_str::<Value>(body) else { return };
+    let maps: Vec<&Map<String, Value>> = match &body {
+        Value::Object(map) => vec![map],
+        Value::Array(maps) => maps.iter().filter_map(Value::as_object).collect(),
+        _ => return,
+    };
+    for row in rows.iter_mut().filter(|row| row.member.is_none()) {
+        row.matches = maps.iter().filter_map(|map| map.get(&row.path)).find_map(pattern_asked_for);
+    }
 }
 
 /// Ask the API what each value that is asked for is (`GET <path>~metadata`):
@@ -15509,6 +15545,7 @@ fn answer_failed_assertion(
         say_what_stands(config);
         return None;
     };
+    note_patterns(&mut rows, body);
     config.param = None;
     // A `PUT /assert` that failed for the first time starts afresh.
     if mode.round == 0 {
@@ -15922,11 +15959,19 @@ fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usiz
     let was = row.was.iter().filter(|was| !row.rules_out(was));
     let mut said: Vec<(&str, Painted)> = was.map(|was| ("was", value(was))).collect();
     for (key, of) in &row.expected {
+        // The `null` a pattern answered for a value that does not match is
+        // not what the value needs to be: the pattern is.
+        if row.matches.is_some() && key == "is" && of.is_null() {
+            continue;
+        }
         let of = match (key.as_str(), of.as_array()) {
             ("is in" | "is not in", Some(all)) => listed(all),
             _ => value(of),
         };
         said.push((expectation_words(key), of));
+    }
+    if let Some(pattern) = &row.matches {
+        said.push(("needs to match", vec![(pattern.clone(), None)]));
     }
     if !row.can_be.is_empty() {
         said.push(("can be", listed(&row.can_be)));
@@ -40575,6 +40620,45 @@ PUT /flags/open true   > /tmp/f.json
         let (lines, line, _) = param_form_lines(&rows, 6, 51, 6);
         assert_eq!(lines, SHORT_FORM, "{lines:#?}");
         assert_eq!(line, 2);
+    }
+
+    #[test]
+    fn a_pattern_an_assertion_asks_for_is_what_its_value_needs_to_match() {
+        // `!!<pattern>` answers `null` for a text that does not match, and
+        // the server says that `null` is what was expected.
+        let body = r#"{
+            "api/v1/a/region": { "is": { "@resolveValue": "$this/!!%5E[a-z]%2B%24" }, "is not": null },
+            "api/v1/a/name": { "is": { "@resolveValue": " $this/!!^K " }, "is not": null },
+            "api/v1/a/other": { "is": { "@resolveValue": "api/v1/a/name" } },
+            "api/v1/a/plain": { "is": null }
+        }"#;
+        let failed = r#"{"@type":"failed assertion","failures":{
+            "api/v1/a/region":{"was":"x1","expected":{"is":null}},
+            "api/v1/a/name":{"was":null,"expected":{"is not":null}},
+            "api/v1/a/other":{"was":"x","expected":{"is":null}},
+            "api/v1/a/plain":{"was":"x","expected":{"is":null}}}}"#;
+        let mut rows = failed_parameters(failed).unwrap();
+        note_patterns(&mut rows, body);
+        let asked: Vec<Option<&str>> = rows.iter().map(|row| row.matches.as_deref()).collect();
+        assert_eq!(asked, [Some("^[a-z]+$"), Some("^K"), None, None]);
+        let says = |rows: &[ParamRow], chosen: usize| {
+            let lines = param_form_lines(rows, chosen, 100, 40).0;
+            visible_text(&lines[lines.len() - 3])
+        };
+        assert_eq!(says(&rows, 0), "was \"x1\", needs to match ^[a-z]+$");
+        assert_eq!(says(&rows, 1), "must not be null, needs to match ^K");
+        // Any other `is` that is `null` is what the value needs to be.
+        assert_eq!(says(&rows, 2), "was \"x\", needs to be null");
+        assert_eq!(says(&rows, 3), "was \"x\", needs to be null");
+        // The assertions of an array body are read too, and a body that is
+        // no JSON (an `@file`) notes nothing.
+        let mut rows = failed_parameters(failed).unwrap();
+        note_patterns(&mut rows, &format!("[{{}}, {body}]"));
+        assert_eq!(rows[0].matches.as_deref(), Some("^[a-z]+$"));
+        let mut rows = failed_parameters(failed).unwrap();
+        note_patterns(&mut rows, "@asserts.json");
+        assert!(rows.iter().all(|row| row.matches.is_none()));
+        assert_eq!(percent_decoded("a%2Bb%20c%zz%4"), "a+b c%zz%4");
     }
 
     #[test]
