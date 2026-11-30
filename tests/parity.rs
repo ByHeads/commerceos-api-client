@@ -14410,7 +14410,9 @@ fn param_mode_goes_on_when_the_assertion_holds() {
     assert_eq!(shown.matches("PUT /assert {").count(), 1, "{shown}");
     let rows = pty::rows(&term.screen, 100);
     let asserted_at = rows.iter().position(|row| row.starts_with("PUT /assert {")).unwrap();
-    assert!(rows[asserted_at - 1].starts_with("└─HTTP/1.1 200 OK"), "{rows:#?}");
+    // What was typed is saved to the file, which is said under its write.
+    assert_eq!(rows[asserted_at - 1], "> name.json (1 value)", "{rows:#?}");
+    assert!(rows[asserted_at - 2].starts_with("└─HTTP/1.1 200 OK"), "{rows:#?}");
     let after = rows.iter().position(|row| row.starts_with("GET /after")).unwrap();
     assert!(rows[after - 1].starts_with("└─HTTP/1.1 200 OK") && asserted_at < after, "{rows:#?}");
     assert!(rows[asserted_at..after].iter().all(|row| !row.contains("PUT api/")), "{rows:#?}");
@@ -14469,6 +14471,100 @@ fn param_mode_shows_nothing_of_a_secret() {
     let shown = pty::plain(&term.screen);
     assert!(shown.contains("PUT api/v1/param/x/secret \"********\""), "{shown}");
     assert!(!shown.contains("s3") && !term.screen.contains("hunter2\x1b"), "{shown}");
+}
+
+/// What is typed in the form and taken by the server is saved to the
+/// parameters file, by the path of the value, so the next run does not ask
+/// for it. A file with nothing in it is one with no values yet. A secret
+/// is saved only under `--save-secrets`.
+#[cfg(unix)]
+#[test]
+fn param_mode_saves_what_is_typed_to_its_file() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/x/name":{"is":"Johnny"},"api/v1/param/x/age":{"is not":null},"#,
+        r#""api/v1/param/x/secret":{"is":"hunter2"}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    std::fs::write(d.join("params.json"), "").unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "params.json", "p.api"], 100, 30);
+    term.send(b"\r42\r\x15s3\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    let writes = ["PUT /param/x/name \"Johnny\"", "PUT /param/x/age 42"];
+    assert_eq!(server.take(), [asserted, writes[0], writes[1], "PUT /param/x/secret \"s3\"", asserted]);
+    let saved = "{\n  \"api/v1/param/x/name\": \"Johnny\",\n  \"api/v1/param/x/age\": 42\n}\n";
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), saved);
+    let shown = pty::plain(&term.screen);
+    assert!(shown.contains("> params.json (2 values; 1 secret not saved, see --save-secrets)"), "{shown}");
+    assert!(!shown.contains("s3"), "{shown}");
+
+    // The file answers for what it holds now, without a terminal too. The
+    // secret is still missing, and nothing is saved where nothing is typed.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-s", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.sent, [asserted, writes[0], writes[1], asserted], "{}", ran.stderr);
+    assert_eq!(ran.stdout.matches("└─HTTP/1.1 409 Conflict").count(), 1, "{}", ran.stdout);
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), saved);
+    assert!(!ran.stderr.contains("params.json"), "{}", ran.stderr);
+
+    // Under `--save-secrets` the secret is saved as well, in plain text.
+    let server = RecordingServer::start();
+    let mut term = open_param_form(&server, d, &["-s", "--save-secrets", "-m", "params.json", "p.api"], 100, 30);
+    assert_eq!(param_form(&term, 100)[1..3], ["api/v1/param/x", "  └──secret: •••••••"]);
+    term.send(b"\x15s3\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(server.take(), [asserted, writes[0], writes[1], asserted, "PUT /param/x/secret \"s3\"", asserted]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("params.json")).unwrap(),
+        "{\n  \"api/v1/param/x/name\": \"Johnny\",\n  \"api/v1/param/x/age\": 42,\n  \"api/v1/param/x/secret\": \"s3\"\n}\n"
+    );
+    let shown = pty::plain(&term.screen);
+    assert!(shown.contains("> params.json (1 value)") && !shown.contains("s3"), "{shown}");
+
+    // It saves to a file: without one it is refused, and nothing is sent.
+    for args in [&["-s", "--save-secrets", "p.api"][..], &["-sm", "--save-secrets", "p.api"]] {
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, args);
+        assert_eq!((ran.code, ran.sent.len()), (Some(1), 0), "{args:?}");
+        assert_eq!(ran.stderr.trim(), "error: --save-secrets saves to a parameters file: give one with -m <file>.json", "{args:?}");
+    }
+}
+
+/// A value the file has already is saved where it stands, and the file
+/// keeps its comments and its layout. A value the server refused is not
+/// saved, and with `-m` alone there is no file to save to.
+#[cfg(unix)]
+#[test]
+fn param_mode_saves_a_value_where_its_file_has_it() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/stuck/name":{"is not":null},"api/v1/param/y/refused":{"is not":null}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    std::fs::write(d.join("params.json"), "// mine\n{ \"/param/stuck/name\": \"old\" } // kept\n").unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "params.json", "p.api"], 100, 30);
+    // The value of the file was written, and is asked for again.
+    assert_eq!(server.take(), [asserted, "PUT /param/stuck/name \"old\"", asserted]);
+    term.send(b"\x15new\r\x15x\r");
+    param_seen(&mut term, &server, 3);
+    assert_eq!(server.take(), ["PUT /param/stuck/name \"new\"", "PUT /param/y/refused \"x\"", asserted]);
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "// mine\n{ \"/param/stuck/name\": \"new\" } // kept\n");
+    assert!(pty::plain(&term.screen).contains("> params.json (1 value)"), "{}", term.screen);
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+
+    // `-m` alone asks and saves nowhere.
+    let server = RecordingServer::start();
+    let before = std::fs::read_dir(d).unwrap().count();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "p.api"], 100, 30);
+    term.send(b"\x15new\r\x15x\r");
+    param_seen(&mut term, &server, 4);
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), before);
+    assert!(!pty::plain(&term.screen).contains("> "), "{}", term.screen);
 }
 
 /// What a failed assertion says its value is stands under the tree, in the

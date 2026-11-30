@@ -698,9 +698,15 @@ struct Args {
 
     /// Parameter mode: ask for the values of the paths a `PUT /assert` fails
     /// on, write them and assert again, until it holds. FILE (a .json file of
-    /// path: value) gives values that are written without asking
+    /// path: value) gives values that are written without asking, and what
+    /// is typed is saved to it
     #[arg(short = 'm', long = "param", value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
     param: Option<String>,
+
+    /// With -m FILE: save a secret that is typed to the parameters file too,
+    /// in plain text. Without it a secret is asked for on every run
+    #[arg(long = "save-secrets")]
+    save_secrets: bool,
 
     /// Print the describe block of a .api file as JSON and send nothing
     #[arg(long = "describe", value_name = "FILE")]
@@ -1230,8 +1236,17 @@ fn write_store_file_with(
     rename: impl Fn(&std::path::Path, &std::path::Path) -> io::Result<()>,
 ) -> Result<(), String> {
     let json = serde_json::to_string(data).map_err(|e| e.to_string())?;
+    replace_file_with(path, json.as_bytes(), rename).map_err(|e| format!("credentials file error: {}", e))
+}
+
+/// `bytes` as the whole of the file at `path`, in one step where that can
+/// be done: see `write_store_file`.
+fn replace_file_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    rename: impl Fn(&std::path::Path, &std::path::Path) -> io::Result<()>,
+) -> io::Result<()> {
     let target = resolve_link(path);
-    let failed = |e: io::Error| format!("credentials file error: {}", e);
     let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".tmp-{}", std::process::id()));
     let tmp = target.with_file_name(name);
@@ -1239,7 +1254,7 @@ fn write_store_file_with(
     // owner alone, and only then given the mode the file had.
     if let Ok(mut file) = create_private(&tmp) {
         let staged = file
-            .write_all(json.as_bytes())
+            .write_all(bytes)
             .and_then(|()| match fs::metadata(&target) {
                 Ok(existing) => file.set_permissions(existing.permissions()),
                 Err(_) => Ok(()),
@@ -1250,7 +1265,7 @@ fn write_store_file_with(
             // Nothing was done to the file itself, and nothing is now: what
             // stopped this write (a full disk) would cut that one short.
             let _ = fs::remove_file(&tmp);
-            return Err(failed(e));
+            return Err(e);
         }
         if rename(&tmp, &target).is_ok() {
             return Ok(());
@@ -1264,10 +1279,7 @@ fn write_store_file_with(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
-        .open(&target)
-        .and_then(|mut file| file.write_all(json.as_bytes()).and_then(|()| file.flush()))
-        .map_err(failed)
+    options.open(&target).and_then(|mut file| file.write_all(bytes).and_then(|()| file.flush()))
 }
 
 /// Read the store from where it is kept, not from the cache.
@@ -5427,6 +5439,11 @@ fn main() {
         config.api_path = "/api/me/v1".to_string();
     }
 
+    if args.save_secrets && args.param.as_deref().is_none_or(str::is_empty) {
+        errln!("error: --save-secrets saves to a parameters file: give one with -m <file>.json");
+        exit_process(1);
+    }
+
     if let Some(file) = &args.param {
         // The prompt has no parameter mode yet: it is for a run.
         if args.all.is_none() && args.method.is_none() {
@@ -5434,7 +5451,7 @@ fn main() {
             exit_process(1);
         }
         match ParamMode::read(file, &config.api_path) {
-            Ok(mode) => config.param = Some(mode),
+            Ok(mode) => config.param = Some(ParamMode { save_secrets: args.save_secrets, ..mode }),
             Err(e) => {
                 errln!("error: {}", e);
                 exit_process(1);
@@ -14740,6 +14757,11 @@ struct ParamMode {
     /// The parameters file: a path, as `resolve_request_path` reads it, and
     /// the value to write there when an assertion fails on it.
     defaults: Vec<(String, Value)>,
+    /// The parameters file as it was named, where there is one: a value
+    /// that is typed and taken is saved there.
+    file: String,
+    /// `--save-secrets`: a secret that is typed is saved too.
+    save_secrets: bool,
     /// What was done to a path since its `PUT /assert` first failed.
     notes: HashMap<String, ParamNote>,
     /// How many times that `PUT /assert` was sent again.
@@ -14763,8 +14785,12 @@ impl ParamMode {
             return Ok(ParamMode::default());
         }
         let json = directive_json(&format!("@{}", file), "--param", "parameters file", None, None)?;
+        let json = without_comments_around(&json);
         let refused = |what: &str| format!("parameters file {}: {}", file, what);
-        let object = match serde_json::from_str::<Value>(&json) {
+        // A file with nothing in it has no values yet: it is there to be
+        // saved to.
+        let json = if json.trim().is_empty() { "{}" } else { json.as_str() };
+        let object = match serde_json::from_str::<Value>(json) {
             Ok(Value::Object(object)) => object,
             Ok(_) => return Err(refused("it is not an object of path: value")),
             Err(e) => return Err(refused(&e.to_string())),
@@ -14775,12 +14801,177 @@ impl ParamMode {
             .filter(|(_, value)| !value.is_null())
             .map(|(path, value)| (resolve_request_path(api_path, path.trim()), value))
             .collect();
-        Ok(ParamMode { defaults, ..ParamMode::default() })
+        Ok(ParamMode { defaults, file: file.to_string(), ..ParamMode::default() })
+    }
+
+    /// Save `values` (each by the path of the value itself, as the
+    /// assertion writes it) to the parameters file, and have them as its
+    /// values from here on. The file keeps what it holds: see
+    /// `params_text_with`.
+    fn save(&mut self, values: &[(String, Value)], api_path: &str) -> Result<(), String> {
+        let failed = |what: String| format!("could not save to the parameters file {}: {}", self.file, what);
+        let path = PathBuf::from(expand_home(&self.file));
+        let bytes = fs::read(&path).map_err(|e| failed(e.to_string()))?;
+        let text = String::from_utf8(bytes).map_err(|_| failed("it is not UTF-8 text".to_string()))?;
+        let (mark, text) = match text.strip_prefix('\u{feff}') {
+            Some(rest) => ("\u{feff}", rest),
+            None => ("", text.as_str()),
+        };
+        let saved = params_text_with(text, values, api_path).ok_or_else(|| failed("it is no longer an object of path: value".to_string()))?;
+        replace_file_with(&path, format!("{}{}", mark, saved).as_bytes(), |from, to| fs::rename(from, to)).map_err(|e| failed(e.to_string()))?;
+        for (path, value) in values {
+            let path = resolve_request_path(api_path, path);
+            self.defaults.retain(|(named, _)| *named != path);
+            self.defaults.push((path, value.clone()));
+        }
+        Ok(())
     }
 
     fn default_for(&self, path: &str) -> Option<&Value> {
         self.defaults.iter().find(|(named, _)| named == path).map(|(_, value)| value)
     }
+}
+
+/// `json` without the comments that stand outside its one value: above the
+/// object of a parameters file and under it. Those in it are stripped where
+/// the file is read. A text that can't be cut into tokens is left as it is,
+/// for the JSON parser to say what is wrong with it.
+fn without_comments_around(json: &str) -> String {
+    let mut lexer = BodyLexer { text: json, pos: 0 };
+    let mut out = String::with_capacity(json.len());
+    let (mut depth, mut kept) = (0usize, 0usize);
+    while let Ok(token) = lexer.next() {
+        let start = token.text.as_ptr() as usize - json.as_ptr() as usize;
+        match token.kind {
+            BodyTokenKind::Open => depth += 1,
+            BodyTokenKind::Close => depth = depth.saturating_sub(1),
+            BodyTokenKind::Comment if depth == 0 => {
+                out.push_str(&json[kept..start]);
+                kept = lexer.pos;
+            }
+            _ => {}
+        }
+    }
+    if lexer.pos < json.len() {
+        return json.to_string();
+    }
+    out.push_str(&json[kept..]);
+    out
+}
+
+/// The text of a parameters file with `values` in it, each by the path of
+/// the value itself. A member that names the path already, however it
+/// writes it, gets the value; any other value is a new member, last in the
+/// object. Everything else stays as it is written: the other members, the
+/// comments and the layout. A file that holds no object yet (it is empty,
+/// or all comments) gets one. `None` for a text that is no object.
+fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> Option<String> {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let resolved = |path: &str| resolve_request_path(api_path, path.trim());
+    let member = |indent: &str, (path, value): &(String, Value)| format!("{}{}: {}", indent, Value::String(path.clone()), json_on_one_line(value));
+
+    // The members of the object, as (key, where its value starts and ends),
+    // and where the object opens and closes.
+    let mut lexer = BodyLexer { text, pos: 0 };
+    let mut members: Vec<(String, usize, usize)> = Vec::new();
+    let (mut opened, mut closed) = (None, None);
+    let mut depth = 0usize;
+    // The key that a value is awaited for, and where that value started.
+    let (mut key, mut value_start): (Option<String>, Option<usize>) = (None, None);
+    let mut first_key = None;
+    // Where the last token that is no comment ended.
+    let mut last_end = 0usize;
+    while let Ok(token) = lexer.next() {
+        let (start, end) = (token.text.as_ptr() as usize - text.as_ptr() as usize, lexer.pos);
+        if token.kind == BodyTokenKind::Comment {
+            continue;
+        }
+        if closed.is_some() {
+            return None;
+        }
+        let ends_value = depth == 1 && matches!(token.kind, BodyTokenKind::Comma | BodyTokenKind::Close);
+        if let Some(from) = value_start.take_if(|_| ends_value) {
+            members.push((key.take()?, from, last_end));
+        }
+        match token.kind {
+            BodyTokenKind::Open if depth == 0 => {
+                if !token.text.starts_with('{') || opened.is_some() {
+                    return None;
+                }
+                opened = Some(end);
+            }
+            BodyTokenKind::Close if depth == 1 => closed = Some(start),
+            BodyTokenKind::Colon if depth == 1 => {}
+            BodyTokenKind::Comma if depth == 1 => {}
+            BodyTokenKind::Text if depth == 1 && key.is_none() => {
+                key = Some(serde_json::from_str::<String>(&escape_newlines_in_strings(token.text)).ok()?);
+                first_key.get_or_insert(start);
+            }
+            _ if depth == 0 => return None,
+            _ if depth == 1 && value_start.is_none() => value_start = Some(start),
+            _ => {}
+        }
+        match token.kind {
+            BodyTokenKind::Open => depth += 1,
+            BodyTokenKind::Close => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        last_end = end;
+    }
+    if lexer.pos < text.len() {
+        return None;
+    }
+    let Some(opened) = opened else {
+        // No object yet: one under what the file holds, which is comments.
+        let above = text.trim_end();
+        let lines: Vec<String> = values.iter().map(|value| member(FORMAT_INDENT, value)).collect();
+        let above = if above.is_empty() { String::new() } else { format!("{}{}", above, newline) };
+        return Some(format!("{}{{{}{}{}}}{}", above, newline, lines.join(&format!(",{}", newline)), newline, newline));
+    };
+    let closed = closed?;
+
+    // Replacements of what is there, as (from, to, text), and the members
+    // that are new.
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut added: Vec<&(String, Value)> = Vec::new();
+    for value in values {
+        let named: Vec<&(String, usize, usize)> = members.iter().filter(|(key, _, _)| resolved(key) == resolved(&value.0)).collect();
+        if named.is_empty() {
+            added.push(value);
+        }
+        edits.extend(named.iter().map(|(_, from, to)| (*from, *to, json_on_one_line(&value.1))));
+    }
+    if !added.is_empty() {
+        // The indent of the first member, where it starts its line.
+        let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |n| n + 1);
+        let indent = first_key.map(|at| &text[line_start(at)..at]).filter(|lead| !lead.is_empty() && lead.trim().is_empty()).unwrap_or(FORMAT_INDENT);
+        let lines: Vec<String> = added.iter().map(|value| member(indent, value)).collect();
+        let lines = lines.join(&format!(",{}", newline));
+        // Behind the last member a comma, where it has none. A comment that
+        // stands behind that member stays on its line.
+        let last_value = members.last().map(|(_, _, end)| *end);
+        if let Some(end) = last_value.filter(|end| !text[*end..closed].trim_start().starts_with(',')) {
+            edits.push((end, end, ",".to_string()));
+        }
+        // The new members stand under everything the object holds, a
+        // comment too, in front of the line its `}` is on.
+        let inside_end = opened + text[opened..closed].trim_end().len();
+        if text[inside_end..closed].contains('\n') {
+            edits.push((inside_end, inside_end, format!("{}{}", newline, lines)));
+        } else {
+            edits.push((inside_end, closed, format!("{}{}{}", newline, lines, newline)));
+        }
+    }
+    // From the end of the text, so that a place is where it was. Two edits
+    // at one place (a comma and the lines behind it) keep their order.
+    let mut out = text.to_string();
+    let mut order: Vec<usize> = (0..edits.len()).collect();
+    order.sort_by(|a, b| edits[*b].0.cmp(&edits[*a].0).then(b.cmp(a)));
+    for at in order {
+        let (from, to, with) = &edits[at];
+        out.replace_range(*from..*to, with);
+    }
+    Some(out)
 }
 
 /// One value a `409 failed assertion` asks for, and what is typed for it: a
@@ -15318,6 +15509,9 @@ fn answer_failed_assertion(
         }
     }
     let mut writes = param_writes(given.into_iter().map(|(at, value)| (&rows[at], value)).collect());
+    // What was typed, by the path of the value itself: it is saved to the
+    // parameters file once its write is taken.
+    let mut typed_values: Vec<(String, Value, bool)> = Vec::new();
     let asks = writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer();
     if asks {
         config.param = Some(mode);
@@ -15325,8 +15519,10 @@ fn answer_failed_assertion(
         mode = config.param.take().unwrap_or_default();
         match ask_parameters(&mut rows) {
             Ok(FormEnd::Write) => {
-                let typed = rows.iter().filter(|row| row.is_asked()).filter_map(|row| row.value().map(|value| (row, value)));
-                writes = param_writes(typed.collect());
+                let typed: Vec<(&ParamRow, Value)> =
+                    rows.iter().filter(|row| row.is_asked()).filter_map(|row| row.value().map(|value| (row, value))).collect();
+                typed_values = typed.iter().map(|(row, value)| (row.value_path(), value.clone(), row.secret)).collect();
+                writes = param_writes(typed);
             }
             Ok(FormEnd::GaveUp) => {}
             Ok(FormEnd::Quit) => exit_process(130),
@@ -15339,12 +15535,18 @@ fn answer_failed_assertion(
         config.param = Some(mode);
         return None;
     }
+    let mut taken: Vec<String> = Vec::new();
     for write in writes {
         let note = write_parameter(config, &write);
         for value in &write.values {
             mode.notes.insert(resolved(value), note.clone());
         }
+        if note == ParamNote::Written {
+            taken.extend(write.values);
+        }
     }
+    typed_values.retain(|(path, _, _)| taken.contains(path));
+    save_parameters(&mut mode, typed_values, &api_path);
 
     // The assertion again. It is logged with what it answers now, or not
     // yet, where that is asked about once more.
@@ -15357,6 +15559,32 @@ fn answer_failed_assertion(
         mode.round = round - 1;
     }
     Some(outcome)
+}
+
+/// Save what was typed and taken to the parameters file, where `-m` has
+/// one, and say so on stderr, under `-s` too: a file of the user's was
+/// written to. A secret is saved only under `--save-secrets`, and the mask
+/// of one never is.
+fn save_parameters(mode: &mut ParamMode, typed: Vec<(String, Value, bool)>, api_path: &str) {
+    if mode.file.is_empty() || typed.is_empty() {
+        return;
+    }
+    let (secrets, values): (Vec<_>, Vec<_>) = typed.into_iter().filter(|(_, value, _)| !is_masked(value)).partition(|(_, _, secret)| *secret && !mode.save_secrets);
+    let values: Vec<(String, Value)> = values.into_iter().map(|(path, value, _)| (path, value)).collect();
+    let count = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
+    let mut said: Vec<String> = Vec::new();
+    if !values.is_empty() {
+        match mode.save(&values, api_path) {
+            Ok(()) => said.push(count(values.len(), "value")),
+            Err(e) => return errln!("warning: {}", e),
+        }
+    }
+    if !secrets.is_empty() {
+        said.push(format!("{} not saved, see --save-secrets", count(secrets.len(), "secret")));
+    }
+    if !said.is_empty() {
+        errln!("> {} ({})", mode.file, said.join("; "));
+    }
 }
 
 /// The request line that was held back, where no status came to stand under
@@ -40066,6 +40294,72 @@ PUT /flags/open true   > /tmp/f.json
         fs::write(&file, "{,}").unwrap();
         assert!(ParamMode::read(path, "/api/v1").err().unwrap().starts_with(&format!("parameters file {}: ", path)));
         assert!(ParamMode::read("/nowhere/p.json", "/api/v1").is_err());
+
+        // A file with nothing in it, or nothing but comments, has no values
+        // yet. Comments may stand above the object and under it.
+        for nothing in ["", " \n", "// to be filled in\n", "# one\n/* two */\n"] {
+            fs::write(&file, nothing).unwrap();
+            assert!(ParamMode::read(path, "/api/v1").unwrap().defaults.is_empty(), "{nothing:?}");
+        }
+        fs::write(&file, "// above\n/* and */ { \"/a/b\": 1 } // behind\n// under\n").unwrap();
+        assert_eq!(ParamMode::read(path, "/api/v1").unwrap().default_for("/api/v1/a/b"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn a_value_is_saved_to_a_parameters_file_that_keeps_what_it_holds() {
+        let with = |text: &str, values: &[(&str, Value)]| {
+            let values: Vec<(String, Value)> = values.iter().map(|(path, value)| (path.to_string(), value.clone())).collect();
+            params_text_with(text, &values, "/api/v1")
+        };
+        let ann = [("api/v1/a/name", json!("Ann"))];
+        // A file that holds no object gets one, under its comments.
+        assert_eq!(with("", &ann).unwrap(), "{\n  \"api/v1/a/name\": \"Ann\"\n}\n");
+        assert_eq!(with("// mine\n", &ann).unwrap(), "// mine\n{\n  \"api/v1/a/name\": \"Ann\"\n}\n");
+        assert_eq!(with("{}", &ann).unwrap(), "{\n  \"api/v1/a/name\": \"Ann\"\n}");
+        assert_eq!(with("{\n}\n", &ann).unwrap(), "{\n  \"api/v1/a/name\": \"Ann\"\n}\n");
+        // A new member is last, with the indent the others have, and what
+        // is there stays as written: a comment behind a member is still
+        // behind that member.
+        let text = "// mine\n{\n    \"api/v1/a/n\":   1, // one\n    \"/a/list\": [1,\n      2] /* two */\n    // last\n}\n";
+        assert_eq!(
+            with(text, &[("api/v1/a/name", json!("Ann")), ("api/v1/a/tags", json!(["x", {"y": 1}]))]).unwrap(),
+            "// mine\n{\n    \"api/v1/a/n\":   1, // one\n    \"/a/list\": [1,\n      2], /* two */\n    // last\n    \"api/v1/a/name\": \"Ann\",\n    \"api/v1/a/tags\": [\"x\", {\"y\": 1}]\n}\n"
+        );
+        assert_eq!(with("{ \"/a/n\": 1 }", &ann).unwrap(), "{ \"/a/n\": 1,\n  \"api/v1/a/name\": \"Ann\"\n}");
+        // A path the file names, however it writes it, gets the value where
+        // it stands, and its name stays as written.
+        assert_eq!(
+            with(text, &[("api/v1/a/list", json!("L")), ("/api/v1/a/n", json!(2))]).unwrap(),
+            "// mine\n{\n    \"api/v1/a/n\":   2, // one\n    \"/a/list\": \"L\" /* two */\n    // last\n}\n"
+        );
+        // The line endings of the file are the ones of what is added.
+        assert_eq!(with("{\r\n  \"/a/n\": 1\r\n}\r\n", &ann).unwrap(), "{\r\n  \"/a/n\": 1,\r\n  \"api/v1/a/name\": \"Ann\"\r\n}\r\n");
+        // A `}` or a `,` in a string or in a comment is not the object's.
+        assert_eq!(with("{ \"/a/n\": \"}, \\\" {\" /* } */ }", &ann).unwrap(), "{ \"/a/n\": \"}, \\\" {\", /* } */\n  \"api/v1/a/name\": \"Ann\"\n}");
+        // What is no object of values is not written to.
+        for other in ["[1]", "{} {}", "{ \"a\": 1", "5"] {
+            assert_eq!(with(other, &ann), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_saved_value_is_a_value_of_the_parameters_file_from_then_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.json");
+        let path = file.to_str().unwrap();
+        fs::write(&file, "\u{feff}{ \"/a/b\": 1 }").unwrap();
+        let mut mode = ParamMode::read(path, "/api/v1").unwrap();
+        mode.save(&[("api/v1/a/b".to_string(), json!(2)), ("api/v1/a/c".to_string(), json!("x"))], "/api/v1").unwrap();
+        // The byte order mark stays, and the file reads as what was saved.
+        assert_eq!(fs::read_to_string(&file).unwrap(), "\u{feff}{ \"/a/b\": 2,\n  \"api/v1/a/c\": \"x\"\n}");
+        assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(2)));
+        assert_eq!(mode.default_for("/api/v1/a/c"), Some(&json!("x")));
+        let read = ParamMode::read(path, "/api/v1").unwrap();
+        assert_eq!((read.default_for("/api/v1/a/b"), read.default_for("/api/v1/a/c")), (Some(&json!(2)), Some(&json!("x"))));
+        // A file that is gone is not made again: the save says so.
+        fs::remove_file(&file).unwrap();
+        assert!(mode.save(&[("api/v1/a/d".to_string(), json!(1))], "/api/v1").unwrap_err().starts_with("could not save to the parameters file "));
+        assert!(!file.exists());
     }
 
     #[test]

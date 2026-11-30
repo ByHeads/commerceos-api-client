@@ -1610,6 +1610,36 @@ api -m params.json PUT /assert @asserts.json
   400 Bad Request: failed coercion: …`). A value that was written and is
   asked for again says `written, and it is still not as asserted`: the
   server does not say beforehand that no write changes a value.
+- **What is typed is saved to the parameters file**, so the next run does
+  not ask for it, and the file a form filled in is the file for CI:
+
+  ```
+  > params.json (2 values; 1 secret not saved, see --save-secrets)
+  ```
+
+  - A value is saved once the server has taken its write (a 2xx), when the
+    writes of a form are answered. A value that was refused is not saved,
+    and a form that is left with esc saves nothing more.
+  - It is saved by the path of the value itself, as the assertion writes
+    it (`api/v1/people/com.heads.foo=123/name`), as a new member, last in
+    the object. A path the file names already, however it writes it, gets
+    the value where it stands.
+  - **The file keeps what it holds**: its other members, its comments and
+    its layout. It is replaced in one step, and keeps its mode.
+  - **A file with nothing in it has no values yet**, as `{}` has none, and
+    so has one that is all comments: `touch params.json` starts one. A
+    file that is not there is still an error, since a mistyped name would
+    start a new file.
+  - **A secret is not saved**: it is asked for on every run. `--save-secrets`
+    saves it too, in plain text, and is an error without a parameters file.
+    Keep such a file out of the repository.
+  - What is saved is the value that was typed or confirmed. A suggestion
+    that came from a `@resolveValue` is saved as the value it answered
+    that day, and is what later runs write.
+  - The line is on stderr, under `-s` too: a file of yours was written to.
+    A file that can't be written to is a warning, and the run goes on.
+  - `-m` alone saves nowhere, and without a terminal nothing is typed, so
+    a run in CI never writes to the file.
 - **Without a terminal nothing is asked.** The file's values are written,
   the assertion is sent once more, and what it answers then is the answer.
   `-m` without a file does nothing there.
@@ -2084,6 +2114,9 @@ Run it: `api -s workshop.api`.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
 - **Enter through the form of `-m` with suggestions filled in** → they are written when the last field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
+- **A parameters file that changed after a run** → `-m params.json` saves what was typed in the form to the file, and says so (`> params.json (2 values)`). Run with `-m` alone to be asked and have nothing saved.
+- **Expecting a typed secret in the parameters file** → it is not saved, and is asked for again on the next run. `--save-secrets` saves it, in plain text.
+- **`-m new.json` to start a parameters file** → `File not found`. Make it first (`touch new.json`): an empty file is one with no values yet.
 - **`"@resolveValue"` beside `is`, on the assertion** → `400`: a directive stands where a value does, `"is": { "@resolveValue": "…" }`. And `{ "@resolveValue": "5" }` addresses nothing: a number is `{ "@value": 5 }`.
 - **A path in the form of `-m` that says `this server did not read the `@resolveValue` of the assertion`** → the server is from before directives were read in an assertion, and sent the directive back as written. The client does not write it. Run against a server that reads them.
 - **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name, and it shows as `""Ann""`. A value whose type is a string is the text that is typed, and the form draws the quotes around it.
@@ -2131,6 +2164,7 @@ Run it: `api -s workshop.api`.
 - A file that only works with a setting should say so itself: `set { "fail-fast": true }` above its `PUT /assert` lines, `"include-nulls": true` in a file whose output is applied elsewhere. It then runs the same by hand as from a tool.
 - Add `-f` (`-sf`) so a failed request stops the batch: check the exit code, and on failure read the error body from the end of stdout (everything after the last `└─HTTP/1.1 …` line; it is usually several lines of JSON). Without it a batch exits 0 however many plain requests failed.
 - Open a file with a [describe block](#describe-block) (`title`, `description`, `docsLink`) so a tool or a person can tell what it does; read one with `api --describe file.api`, which sends nothing.
+- A parameters file need not be written by hand: `touch params.json` and one run of `api -sm params.json file.api` at a terminal saves what is typed in the form to it.
 - To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.
