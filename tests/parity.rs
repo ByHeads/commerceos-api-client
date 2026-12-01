@@ -633,6 +633,7 @@ impl Case {
 /// include, and a directory of includes for a glob.
 fn prepare(dir: &Path) {
     std::fs::write(dir.join("body.json"), r#"{"from":"file"}"#).unwrap();
+    std::fs::write(dir.join("t.receipt"), "Kvitto \"{{name}}\"\n  rad två\n").unwrap();
     std::fs::write(dir.join("seed.api"), "GET /inc1\nGET /inc2\n").unwrap();
     std::fs::create_dir_all(dir.join("inc")).unwrap();
     std::fs::write(dir.join("inc/a.api"), "GET /g1\n").unwrap();
@@ -889,6 +890,12 @@ fn cases(dir: &Path) -> Vec<Case> {
         case("a method alone in a chain", "GET /a && PUT", Some(&["GET", "/a", "&&", "PUT"]), &[]).fails("PUT needs a URI"),
         // Neither does a method with its body right behind it
         case("a body where the URI goes", "PUT {\"a\":1}", Some(&["PUT", "{\"a\":1}"]), &[]).fails("PUT needs a URI"),
+        // A file's text as one JSON string
+        case("@file~string body", "PUT /a @t.receipt~string", Some(&["PUT", "/a", "@t.receipt~string"]), &[r#"PUT /a "Kvitto \"{{name}}\"\n  rad två\n""#]),
+        case("~string beside ~map", "PUT /x @t.receipt~string~map(com.heads.t)", Some(&["PUT", "/x", "@t.receipt~string~map(com.heads.t)"]), &[])
+            .fails("an @file body takes ~string or ~map(<type>), not both"),
+        case("~string of a glob", "PUT /x @*.receipt~string", Some(&["PUT", "/x", "@*.receipt~string"]), &[])
+            .fails("~string sends one file as a string"),
         // A function an @file body does not have is not dropped
         case("an unknown body function", "PUT /x @body.json~old(1)", Some(&["PUT", "/x", "@body.json~old(1)"]), &[])
             .fails("unknown body function ~old(1)"),
@@ -1208,7 +1215,9 @@ fn header_rows() -> Vec<HeaderRow> {
         (&[], "GET /h > {d}/h.njson", NDJSON, JSON, "-"),
         (&[], "GET /h > {d}/h.NDJSON", NDJSON, JSON, "-"),
         (&[], "GET /h > {d}/h.sql", "application/sql", JSON, "-"),
-        (&[], "GET /h > {d}/h.txt", JSON, JSON, "-"),
+        (&[], "GET /h > {d}/h.txt", "text/plain", JSON, "-"),
+        (&[], "GET /h > {d}/h.TXT", "text/plain", JSON, "-"),
+        (&[], "GET /h >> {d}/h2.txt", "text/plain", JSON, "-"),
         (&[], "GET /h >> {d}/h2.csv", "text/csv", JSON, "-"),
         // Flags
         (&["-i"], "GET /h", "application/json;skipNulls=false", JSON, "-"),
@@ -1217,6 +1226,10 @@ fn header_rows() -> Vec<HeaderRow> {
         // File bodies
         (&[], "PUT /h @data.csv", JSON, "text/csv", "-"),
         (&[], "PUT /h @data.csv~map(com.heads.t)", JSON, "text/csv", "com.heads.t"),
+        // A file sent as a string is JSON, whatever it is called.
+        (&[], "PUT /h @data.csv~string", JSON, JSON, "-"),
+        (&[], "PUT /h @rows.ndjson~string", JSON, JSON, "-"),
+        (&[], "PUT /h @data.csv~string > {d}/s.txt", "text/plain", JSON, "-"),
         (&[], "PUT /h @data.csv~map(com.heads.t) > {d}/o.csv", "text/csv", "text/csv", "com.heads.t"),
         (&[], "PUT /h @rows.ndjson", NDJSON, NDJSON, "-"),
         (&["-i"], "PUT /h @rows.ndjson", "application/x-ndjson;skipNulls=false", NDJSON, "-"),

@@ -161,6 +161,8 @@ fn the_sublime_syntax_scopes_each_construct_of_the_sample() {
         ("GET /people > clipboard", "clipboard", "support.constant.clipboard.api"),
         ("PUT /sync-webhooks @data.csv~map(com.heads.csv-product) > /tmp/r.json", "PUT", "keyword.control.http.write.api"),
         ("PUT /sync-webhooks @data.csv~map(com.heads.csv-product) > /tmp/r.json", "map", "support.function.map.api"),
+        ("PUT /templates/com.foo.id=123/text @template.receipt~string", "string", "support.function.string.api"),
+        ("PUT /templates/com.foo.id=124/text @template.receipt~string > /tmp/t.txt   # as a JSON string", "string", "support.function.string.api"),
         ("PUT /flags/open true", "true", "constant.language.json"),
         ("PUT /flags/limit 42 > /tmp/limit.json   # a scalar body", "42", "constant.numeric.json"),
         ("PUT /flags/limit 42 > /tmp/limit.json   # a scalar body", ">", "keyword.operator.outfile.api"),
@@ -708,7 +710,8 @@ fn complete_offers_the_words_of_a_line() {
     assert_eq!(at("/peo|")["uri"], true);
     assert_eq!(at("GET |")["uri"], true);
 
-    assert_eq!(names_of(&at("PUT /x @data.csv~|")), ["map("]);
+    assert_eq!(names_of(&at("PUT /x @data.csv~|")), ["map(", "string"]);
+    assert_eq!(at("PUT /x @t.receipt~str|")["typed"], "str");
     assert_eq!(names_of(&at("GET /people > c|")), ["clipboard", "cloddy/"]);
     assert_eq!(names_of(&at("GET /people >c|")), ["clipboard", "cloddy/"]);
     // nothing is appended to the clipboard, and a condition has no outfile

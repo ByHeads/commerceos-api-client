@@ -520,6 +520,50 @@
 #       ^ source.api meta.request.api keyword.operator.infile.api
 #        ^^^^^^ source.api meta.request.api meta.path.infile.api
 #              ^^^^^^^ source.api meta.request.api meta.path.infile.api invalid.illegal.body-function.api
+>PUT /templates/com.foo.id=123/text @template.receipt~string
+#^^^ source.api meta.request.api keyword.control.http.write.api
+#   ^ source.api meta.request.api
+#    ^ source.api meta.request.api punctuation.separator.path.api
+#     ^^^^^^^^^ source.api meta.request.api
+#              ^ source.api meta.request.api punctuation.separator.path.api
+#               ^^^ source.api meta.request.api
+#                  ^ source.api meta.request.api punctuation.separator.path.api
+#                   ^^^ source.api meta.request.api
+#                      ^ source.api meta.request.api punctuation.separator.path.api
+#                       ^^ source.api meta.request.api
+#                         ^ source.api meta.request.api punctuation.separator.path.api
+#                          ^^^ source.api meta.request.api
+#                             ^ source.api meta.request.api punctuation.separator.path.api
+#                              ^^^^^ source.api meta.request.api
+#                                   ^ source.api meta.request.api keyword.operator.infile.api
+#                                    ^^^^^^^^^^^^^^^^ source.api meta.request.api meta.path.infile.api
+#                                                    ^ source.api meta.request.api meta.path.infile.api punctuation.separator.path.api
+#                                                     ^^^^^^ source.api meta.request.api meta.path.infile.api support.function.string.api
+>PUT /templates/com.foo.id=124/text @template.receipt~string > /tmp/t.txt   # as a JSON string
+#^^^ source.api meta.request.api keyword.control.http.write.api
+#   ^ source.api meta.request.api
+#    ^ source.api meta.request.api punctuation.separator.path.api
+#     ^^^^^^^^^ source.api meta.request.api
+#              ^ source.api meta.request.api punctuation.separator.path.api
+#               ^^^ source.api meta.request.api
+#                  ^ source.api meta.request.api punctuation.separator.path.api
+#                   ^^^ source.api meta.request.api
+#                      ^ source.api meta.request.api punctuation.separator.path.api
+#                       ^^ source.api meta.request.api
+#                         ^ source.api meta.request.api punctuation.separator.path.api
+#                          ^^^ source.api meta.request.api
+#                             ^ source.api meta.request.api punctuation.separator.path.api
+#                              ^^^^^ source.api meta.request.api
+#                                   ^ source.api meta.request.api keyword.operator.infile.api
+#                                    ^^^^^^^^^^^^^^^^ source.api meta.request.api meta.path.infile.api
+#                                                    ^ source.api meta.request.api meta.path.infile.api punctuation.separator.path.api
+#                                                     ^^^^^^ source.api meta.request.api meta.path.infile.api support.function.string.api
+#                                                           ^ source.api meta.request.api
+#                                                            ^ source.api meta.request.api keyword.operator.outfile.api
+#                                                             ^ source.api meta.request.api
+#                                                              ^^^^^^^^^^ source.api meta.request.api meta.path.outfile.api
+#                                                                        ^^^ source.api meta.request.api
+#                                                                           ^^^^^^^^^^^^^^^^^^ source.api meta.request.api comment.line.number-sign.api
 >PUT /people/com.mi6.id=007 { "name": "James Bond" } > /tmp/bond.json  # tail
 #^^^ source.api meta.request.api keyword.control.http.write.api
 #   ^ source.api meta.request.api

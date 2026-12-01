@@ -32,7 +32,7 @@ the three files to that folder
 | Include line | `meta.include.api` |
 | `&&`, `\|\|` | `keyword.operator.logical.api` |
 | `>`, `>>`, the path, `clipboard` | `keyword.operator.outfile.api`, `meta.path.outfile.api`, `support.constant.clipboard.api` |
-| `@file`, `~map(type)` | `keyword.operator.infile.api`, `meta.path.infile.api`, `support.function.map.api` |
+| `@file`, `~map(type)`, `~string` | `keyword.operator.infile.api`, `meta.path.infile.api`, `support.function.map.api`, `support.function.string.api` |
 | `# …` on a line of its own or behind one | `comment.line.number-sign.api` |
 | JSON bodies, with `//`, `#` and `/* */` comments | `*.json` scopes |
 | A body that is one bare JSON scalar (`PUT /x true`, `PUT /x 42`) | `constant.language.json`, `constant.numeric.json` |

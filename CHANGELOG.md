@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**A `.txt` outfile asks for plain text.** A batch that writes something other than a string to a `.txt` file (`GET /people > people.txt`) is now answered `406 not acceptable`: give the file another extension.
+
+- **`@file~string` sends the text of a file as one JSON string.** `PUT /templates/com.foo.id=123/text @template.receipt~string` sets a member that holds a text from a file that holds that text, with no quote or newline escaped by hand. Every character of the file is in the string, its line endings and its last newline too; a byte order mark is not. It is sent as `application/json` whatever the file is called. It takes one file: a glob, a file that is not UTF-8 and `~string` beside `~map(…)` are errors, and the request is not sent. The editors highlight it and offer it behind the `~` of a file body, and at the prompt Tab completes `~s` to it. A request with such a body is not copied as a curl command (`ctrl+y`), which would send the file as it is.
+- **`> file.txt` asks for `text/plain`** (it asked for JSON), and so holds a string as the text it is: no quotes, a newline where the string has `\n`. What `@file~string` sent is read back byte for byte with `GET …/text > file.txt`. The answer is written as it came, also a text that could be read as JSON, and `>> file.txt` adds each answer as text. The server answers plain text for a string only.
+
 ## 3.5.0
 
 **Options were renamed.** A script that gives one of the old names in the table below, other than `-a` and `--base-uri`, has to be changed.

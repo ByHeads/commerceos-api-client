@@ -98,6 +98,13 @@ on stdin is sent as it is: no comments stripped, no newlines escaped.
 api PUT /sync-webhooks @data.csv~map(com.heads.csv-product)
 ```
 
+- `@file~string` sends the text of the file as one JSON string, for a member that holds a text. `> file.txt` reads it back as it was sent:
+
+```sh
+api PUT /templates/com.foo.id=123/text @template.receipt~string
+api GET "/templates/com.foo.id=123/text > template.txt"
+```
+
 ### Output to file or clipboard
 
 The client parses `> path` off the end of the request line itself. In a shell that means
@@ -115,7 +122,9 @@ api GET /products > products.json          # handled by the shell: plain stdout 
 | `> clipboard` | copy the body to the system clipboard (case-insensitive) |
 
 The extension of the target sets the `Accept` header: `.csv` → `text/csv`,
-`.ndjson` → `application/x-ndjson`, `.sql` → `application/sql`, anything else JSON.
+`.ndjson` → `application/x-ndjson`, `.sql` → `application/sql`, `.txt` → `text/plain`,
+anything else JSON. Plain text is a string as the text it is, without quotes; the server
+answers it for a string only, and `406` for anything else.
 So `GET "/products~map(com.heads.sql-product) > products.sql"` asks for SQL.
 
 After the status line the client prints the target and the size written, e.g.

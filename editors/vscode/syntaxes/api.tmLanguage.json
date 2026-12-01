@@ -344,7 +344,7 @@
       "contentName": "meta.path.infile.api",
       "patterns": [
         {
-          "comment": "~map(type) is the only function an @file body takes",
+          "comment": "~map(type) and ~string are the functions an @file body takes",
           "match": "(~)(map)(\\()([^)\\s]*)(\\))",
           "captures": {
             "1": { "name": "punctuation.separator.path.api" },
@@ -352,6 +352,13 @@
             "3": { "name": "punctuation.separator.path.api" },
             "4": { "name": "string.unquoted.value.api" },
             "5": { "name": "punctuation.separator.path.api" }
+          }
+        },
+        {
+          "match": "(~)(string)(?=\\s|$)",
+          "captures": {
+            "1": { "name": "punctuation.separator.path.api" },
+            "2": { "name": "support.function.string.api" }
           }
         },
         { "match": "~\\w+\\([^)]*\\)", "name": "invalid.illegal.body-function.api" },

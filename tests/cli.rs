@@ -1701,6 +1701,47 @@ fn bulk_mode_supports_at_file_per_line() {
         .stdout(predicate::str::contains("alice"));
 }
 
+/// A text sent with `~string` is read back from a `.txt` outfile as the file
+/// it was sent from, byte for byte, with `--stream` as without: the server
+/// takes the JSON string and answers plain text for it.
+#[test]
+fn a_file_sent_as_a_string_is_read_back_as_the_same_file() {
+    require_local_cos();
+    let dir = tempdir().unwrap();
+    let text = "Kvitto \"{{name}}\"\r\n\t\u{c5}\u{e4}\u{f6} \\ slut\n\n";
+    let sent = dir.path().join("t.receipt");
+    std::fs::write(&sent, text).unwrap();
+    for (flags, name) in [(&["-s"][..], "back.txt"), (&["-s", "--stream"][..], "streamed.TXT")] {
+        let back = dir.path().join(name);
+        api()
+            .args(flags)
+            .args(["PUT", "/echo-all", &format!("@{}~string", sent.display()), ">", &back.display().to_string()])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read_to_string(&back).unwrap(), text, "{name}");
+    }
+    // Twice with `>>` is the text twice, not an array of two.
+    let twice = dir.path().join("twice.txt");
+    let batch = dir.path().join("twice.api");
+    let line = format!("PUT /echo-all @{}~string >> {}\n", sent.display(), twice.display());
+    std::fs::write(&batch, line.repeat(2)).unwrap();
+    api().arg("-s").arg(&batch).assert().success();
+    assert_eq!(std::fs::read_to_string(&twice).unwrap(), text.repeat(2));
+}
+
+/// Plain text is answered for a string only: anything else is a `406`,
+/// which `-f` keeps out of the file.
+#[test]
+fn a_txt_outfile_of_what_is_no_string_is_not_acceptable() {
+    require_local_cos();
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("about.txt");
+    let assert = api().args(["-sf", "GET", &format!("/about > {}", out.display())]).assert().failure();
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    assert!(stdout.contains("\"@type\": \"not acceptable\""), "{stdout}");
+    assert!(!out.exists());
+}
+
 // ---------------------------------------------------------------------------
 // Error handling
 // ---------------------------------------------------------------------------

@@ -48,6 +48,7 @@ syn match  apiBodyNumber /-\=\%(0\|[1-9]\d*\)\%(\.\d\+\)\=\%([eE][+-]\=\d\+\)\=\
 syn match  apiInfile /@\s*\S*/ contained contains=apiInfileOp,apiMap,apiWildcard nextgroup=@apiTail skipwhite
 syn match  apiInfileOp /@/ contained
 syn match  apiMap /\~map\ze(/ contained
+syn match  apiMap /\~string\ze\%(\s\|$\)/ contained
 syn match  apiWildcard /[*?]/ contained
 
 syn match  apiRedirect /\s\@1<=>>\=/ contained nextgroup=apiOutfile,apiClipboard skipwhite

@@ -7907,6 +7907,13 @@ fn append_to_outfile(path: &str, new_content: &str) -> io::Result<()> {
             return Ok(());
         }
         text_append(&existing, body)
+    } else if is_text_path(path) {
+        // Plain text is added as text, also where both sides could be read
+        // as JSON. An empty answer has nothing to add.
+        if new_content.is_empty() {
+            return Ok(());
+        }
+        text_append(&existing, new_content)
     } else {
         match (
             serde_json::from_str::<Value>(existing.trim()),
@@ -9387,6 +9394,9 @@ fn directive_json(
         return Ok(body.to_string());
     }
     let (file_body, functions) = parse_body_functions(body);
+    if functions.string {
+        return Err(format!("{}'s `@file` takes no `~string` suffix", whose));
+    }
     if !functions.is_empty() {
         return Err(format!("{}'s `@file` takes no `~map(…)` suffix", whose));
     }
@@ -11612,12 +11622,15 @@ fn complete_request(
     }
     let infile = word.strip_prefix('@').or_else(|| (before == "@").then_some(word));
     if let Some(path) = infile {
-        // `~map(type)` is the only function an `@file` body takes
+        // `~map(type)` and `~string` are the functions an `@file` body takes
         let function = path.rfind('~').map(|tilde| &path[tilde + 1..]).filter(|typed| typed.chars().all(char::is_alphanumeric));
         return match function {
             Some(typed) => EditorCompletion::Items {
                 typed: typed.to_string(),
-                items: vec![EditorItem { name: "map(".into(), snippet: "map($1)".into(), text: Some("map(".into()), note: "X-Request-Map" }],
+                items: vec![
+                    EditorItem { name: "map(".into(), snippet: "map($1)".into(), text: Some("map(".into()), note: "X-Request-Map" },
+                    EditorItem { name: "string".into(), snippet: "string".into(), text: None, note: "the file as a JSON string" },
+                ],
             },
             None => EditorCompletion::Items { typed: path.to_string(), items: editor_paths(path, base_dir, EditorFiles::Any, &[]) },
         };
@@ -13128,9 +13141,12 @@ fn collect_assertions(program: &BulkProgram, api_path: &str) -> Result<Vec<serde
         }
         let text = match body.strip_prefix('@') {
             Some(_) => {
-                let (file_body, _) = parse_body_functions(&body);
+                let (file_body, functions) = parse_body_functions(&body);
                 let file = file_body.trim_start_matches('@').trim().to_string();
-                let contents = resolve_at_file_body(&file)?.contents;
+                let contents = match functions.string {
+                    true => resolve_string_file_body(&file)?,
+                    false => resolve_at_file_body(&file)?.contents,
+                };
                 // A file body is sent as the bytes it holds: a comment in
                 // it is not stripped, and what the server could not read is
                 // not listed as an assertion.
@@ -14276,6 +14292,8 @@ enum OutFormat {
     Ndjson,
     Csv,
     Sql,
+    /// Plain text (`.txt`): a string as the text it is, not as JSON.
+    Text,
 }
 
 fn outfile_format(path: &str) -> OutFormat {
@@ -14286,6 +14304,8 @@ fn outfile_format(path: &str) -> OutFormat {
         OutFormat::Csv
     } else if lower.ends_with(".sql") {
         OutFormat::Sql
+    } else if lower.ends_with(".txt") {
+        OutFormat::Text
     } else {
         OutFormat::Json
     }
@@ -14297,6 +14317,7 @@ fn accept_for_outfile(path: &str) -> Option<&'static str> {
         OutFormat::Ndjson => Some("application/x-ndjson"),
         OutFormat::Csv => Some("text/csv"),
         OutFormat::Sql => Some("application/sql"),
+        OutFormat::Text => Some("text/plain"),
         OutFormat::Json => None,
     }
 }
@@ -14385,21 +14406,30 @@ fn build_request(config: &Config, parts: &RequestParts) -> Result<BuiltRequest, 
     }
 
     if parts.body.starts_with('@') && !config.body_verbatim {
-        // `~func(arg)` suffixes (`~map(name)`) are for `@file` bodies only.
-        let (file_body, extra_headers) = parse_body_functions(&parts.body);
+        // Function suffixes (`~map(name)`, `~string`) are for `@file` bodies only.
+        let (file_body, functions) = parse_body_functions(&parts.body);
         refuse_unknown_body_function(&file_body)?;
-        for (name, value) in &extra_headers {
+        if functions.string && !functions.headers.is_empty() {
+            return Err("an @file body takes ~string or ~map(<type>), not both: a mapped type reads the file itself".to_string());
+        }
+        for (name, value) in &functions.headers {
             request = request.header(name.as_str(), value.as_str());
         }
         let file_path_raw = file_body.trim_start_matches("@ ").trim_start_matches('@').trim();
-        let file = resolve_at_file_body(file_path_raw)?;
-        if let Some(ct) = file.content_type {
-            content_type = ct;
+        if functions.string {
+            // A JSON string, whatever the file is called: its extension
+            // says nothing of what is sent.
+            request = request.body(resolve_string_file_body(file_path_raw)?);
+        } else {
+            let file = resolve_at_file_body(file_path_raw)?;
+            if let Some(ct) = file.content_type {
+                content_type = ct;
+            }
+            if let Some(ac) = file.accept_type {
+                accept = ac;
+            }
+            request = request.body(file.contents);
         }
-        if let Some(ac) = file.accept_type {
-            accept = ac;
-        }
-        request = request.body(file.contents);
     } else if !parts.body.is_empty() {
         request = request.body(parts.body.clone());
     }
@@ -14726,6 +14756,13 @@ fn stream_to_outfile_with(
     result
 }
 
+/// Whether `path` names a plain text file (`.txt`, any case). What is
+/// written there is text, also where it could be read as JSON: a template
+/// that is `{"a":1}` is those seven characters, not an object to indent.
+fn is_text_path(path: &str) -> bool {
+    outfile_format(path) == OutFormat::Text
+}
+
 /// A buffered body as it is written to a file or the clipboard: JSON is
 /// indented, unless `-r` or `--ndjson` asked for it as it came. Anything
 /// that is not JSON (CSV, SQL, NDJSON of several lines) is left alone.
@@ -14751,6 +14788,15 @@ struct OutTarget<'a> {
 impl OutTarget<'_> {
     fn is_clipboard(&self) -> bool {
         is_clipboard_target(self.display)
+    }
+
+    /// A buffered body as it is written there: as `outfile_text` lays it
+    /// out, and as it came for a plain text file.
+    fn text_of(&self, config: &Config, body: &str) -> String {
+        if !self.is_clipboard() && is_text_path(self.path) {
+            return body.to_string();
+        }
+        outfile_text(config, body)
     }
 
     /// Put `text` there and say how many bytes that added.
@@ -16987,7 +17033,7 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
     if let Some(target) = &target {
         // To a file or the clipboard; in `-sa` mode too, where bodies are
         // otherwise not shown.
-        match target.deliver(&outfile_text(config, &body_text)) {
+        match target.deliver(&target.text_of(config, &body_text)) {
             Ok(written) => {
                 // Match interactive output: status line already printed,
                 // now ">/>> outfile (size)" (dimmed) on the next line.
@@ -19016,7 +19062,7 @@ fn execute_request(state: &mut AppState, stdout: &mut io::Stdout) -> io::Result<
                     BodyDelivery::Streamed { error: Some(ref e), .. } => Err(e.clone()),
                     BodyDelivery::Streamed { bytes, .. } => Ok(bytes),
                     BodyDelivery::Buffered => target
-                        .deliver(&outfile_text(&state.config, &body_text))
+                        .deliver(&target.text_of(&state.config, &body_text))
                         .map_err(|e| target.failure(&e)),
                 };
                 match delivered {
@@ -21224,9 +21270,9 @@ fn build_curl(state: &AppState) -> Option<String> {
     let mut file_path = String::new();
     let mut body_headers: Vec<(String, String)> = Vec::new();
     if is_file_body {
-        let (clean_body, extra_headers) = parse_body_functions(&state.prev_body);
+        let (clean_body, functions) = parse_body_functions(&state.prev_body);
         file_path = expand_home(clean_body.trim_start_matches("@ ").trim_start_matches('@').trim());
-        body_headers = extra_headers;
+        body_headers = functions.headers;
         match outfile_format(&file_path) {
             OutFormat::Ndjson => {
                 content_type = "application/x-ndjson".to_string();
@@ -21316,10 +21362,18 @@ fn record_last_request(state: &mut AppState) {
 
 /// Why the last request can't be written as a curl command, when it can't.
 /// A glob body is several files that the client combined into one array (or
-/// one NDJSON stream); curl would send the pattern's name as a file.
+/// one NDJSON stream); curl would send the pattern's name as a file. A
+/// `~string` body is a file the client wrote as a JSON string; curl would
+/// send the file as it is.
 fn curl_refusal(state: &AppState) -> Option<&'static str> {
-    let (file_body, _) = parse_body_functions(&state.prev_body);
-    let is_glob = file_body.starts_with('@') && file_body.chars().any(|c| c == '*' || c == '?' || c == '[');
+    let (file_body, functions) = parse_body_functions(&state.prev_body);
+    if !file_body.starts_with('@') {
+        return None;
+    }
+    if functions.string {
+        return Some("a ~string body can't be written as a curl command");
+    }
+    let is_glob = file_body.chars().any(|c| c == '*' || c == '?' || c == '[');
     is_glob.then_some("a glob body can't be written as a curl command")
 }
 
@@ -23759,9 +23813,9 @@ fn handle_file_tab_completion(state: &mut AppState) {
             }
             return;
         }
-        // Only complete map( on body file args
-        if !after_tilde.contains('(') && "map(".starts_with(after_tilde.as_str()) && after_tilde != "map(" {
-            let new_path = format!("{}~map(", file_part);
+        // A body file takes `map(` and `string`, and nothing else
+        if let Some(function) = body_function_starting(&after_tilde) {
+            let new_path = format!("{}~{}", file_part, function);
             replace_file_path_span(state, path_start, path_end, &new_path);
             return;
         }
@@ -24300,12 +24354,11 @@ fn get_completion_ghost(state: &AppState) -> String {
                     None => String::new(),
                 };
             }
-            // Only complete map( on body file args
-            if !after_tilde.contains('(') && "map(".starts_with(after_tilde) {
-                let ghost: String = "map(".chars().skip(after_tilde.chars().count()).collect();
-                if !ghost.is_empty() {
-                    return ghost;
-                }
+            // A body file takes `map(` and `string`, and nothing else
+            if let Some(function) = body_function_starting(after_tilde) {
+                return function.chars().skip(after_tilde.chars().count()).collect();
+            }
+            if !after_tilde.contains('(') && BODY_FUNCTIONS.contains(&after_tilde) {
                 return String::new();
             }
         }
@@ -24741,6 +24794,16 @@ fn could_become_a_keyword(partial: &str) -> bool {
 fn body_file_marker(segment: &str) -> Option<usize> {
     let body_start = find_body_start(segment)?;
     (body_start > 0 && segment[body_start..].starts_with('@')).then(|| body_start - 1)
+}
+
+/// The functions an `@file` body takes, as they are written behind its `~`:
+/// `map(` opens the name of a mapped type, `string` is whole.
+const BODY_FUNCTIONS: [&str; 2] = ["map(", "string"];
+
+/// The body function that `typed` is the start of and not yet the whole of:
+/// the first of them, so a `~` alone is `map(` and `~s` is `string`.
+fn body_function_starting(typed: &str) -> Option<&'static str> {
+    BODY_FUNCTIONS.into_iter().find(|function| function.starts_with(typed) && *function != typed)
 }
 
 /// `file~map(…` on a body file: the file, and what follows its `~`. An outfile
@@ -25181,13 +25244,39 @@ fn complete_path(state: &AppState, uri: &str) -> Vec<String> {
     endpoint_completions
 }
 
-/// Parse ~func(arg) suffixes from a body string.
-/// Returns (cleaned body, extra headers).
-/// Currently supports: ~map(name) → X-Request-Map header.
-fn parse_body_functions(body: &str) -> (String, Vec<(String, String)>) {
+/// What the functions behind an `@file` body ask for.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BodyFunctions {
+    /// `~map(name)`: the `X-Request-Map` header.
+    headers: Vec<(String, String)>,
+    /// `~string`: the file's text is sent as one JSON string.
+    string: bool,
+}
+
+impl BodyFunctions {
+    fn is_empty(&self) -> bool {
+        self.headers.is_empty() && !self.string
+    }
+}
+
+/// The function that sends a file's text as a JSON string, as it is written
+/// behind the file.
+const STRING_FUNCTION: &str = "~string";
+
+/// Parse the function suffixes from a body string.
+/// Returns (cleaned body, what they ask for).
+/// Supports: ~map(name) → X-Request-Map header, and ~string.
+fn parse_body_functions(body: &str) -> (String, BodyFunctions) {
     let mut remaining = body.to_string();
     let mut headers: Vec<(String, String)> = Vec::new();
+    let mut string = false;
     loop {
+        // More than the function alone: `@~string` names no file.
+        if !string && remaining.len() > STRING_FUNCTION.len() + 1 && remaining.ends_with(STRING_FUNCTION) {
+            string = true;
+            remaining.truncate(remaining.len() - STRING_FUNCTION.len());
+            continue;
+        }
         let Some(tilde_pos) = remaining.rfind('~') else { break };
         let after_tilde = &remaining[tilde_pos + 1..];
         let Some(paren_open) = after_tilde.find('(') else { break };
@@ -25205,11 +25294,11 @@ fn parse_body_functions(body: &str) -> (String, Vec<(String, String)>) {
         }
         remaining = remaining[..tilde_pos].to_string();
     }
-    (remaining, headers)
+    (remaining, BodyFunctions { headers, string })
 }
 
-/// What is left of an `@file` body once its `~map(name)` is read must be the
-/// path alone. A `~word(arg)` still at its end is a function the client does
+/// What is left of an `@file` body once its `~map(name)` and its `~string`
+/// are read must be the path alone. A `~word(arg)` still at its end is a function the client does
 /// not have: sending the file without it would send something else than was
 /// asked for.
 fn refuse_unknown_body_function(file_body: &str) -> Result<(), String> {
@@ -25221,7 +25310,7 @@ fn refuse_unknown_body_function(file_body: &str) -> Result<(), String> {
     if !named || !call.ends_with(')') || name == "map" {
         return Ok(());
     }
-    Err(format!("unknown body function ~{}: an @file body takes ~map(<type>) and nothing else", call))
+    Err(format!("unknown body function ~{}: an @file body takes ~map(<type>) or ~string and nothing else", call))
 }
 
 /// The bytes of a file that is a body, without the UTF-8 byte order mark
@@ -25243,6 +25332,31 @@ struct AtFileResult {
     accept_type: Option<String>,
 }
 
+/// Whether an `@<path>` body names several files: a pattern, unless a file
+/// has exactly that name (`export[1].json`) or the client built the path
+/// for an imported file.
+fn is_glob_body(path_raw: &str, expanded: &str) -> bool {
+    is_glob_pattern(expanded) && !is_literal_body(path_raw) && !std::path::Path::new(expanded).is_file()
+}
+
+/// The body of `@<path>~string`: the text of one file as one JSON string,
+/// which is what a member that holds a text takes (a template, a
+/// description). Every character of the file is in the string, its line
+/// endings and its last newline too; only a byte order mark is not.
+fn resolve_string_file_body(path_raw: &str) -> Result<Vec<u8>, String> {
+    let expanded = expand_home(path_raw);
+    if is_glob_body(path_raw, &expanded) {
+        return Err(format!("~string sends one file as a string, not `@{}`", path_raw));
+    }
+    let bytes = match fs::read(&expanded) {
+        Ok(bytes) => without_bom(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(format!("File not found: {}", path_raw)),
+        Err(e) => return Err(format!("could not read {}: {}", path_raw, e)),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| format!("~string sends text, and {} is not UTF-8", path_raw))?;
+    serde_json::to_vec(&text).map_err(|e| format!("could not read {}: {}", path_raw, e))
+}
+
 /// Resolve an `@<path>` body argument into request bytes.
 /// Supports single files and glob patterns (`*`, `?`, `[`). Multiple matched files
 /// are combined: `.ndjson`/`.njson` files (any case) concatenate as a single
@@ -25253,7 +25367,7 @@ fn resolve_at_file_body(path_raw: &str) -> Result<AtFileResult, String> {
     // A path the client built for an imported file is that file.
     // And so is a name that holds `[`, `?` or `*` and names a file as it is
     // (`export[1].json`): the file that is there is the one that was meant.
-    let is_glob = is_glob_pattern(&expanded) && !is_literal_body(path_raw) && !std::path::Path::new(&expanded).is_file();
+    let is_glob = is_glob_body(path_raw, &expanded);
 
     if !is_glob {
         // Single file — preserve existing behavior
@@ -27224,6 +27338,7 @@ mod tests {
         assert_eq!(refused("@*.json"), "a `set` line reads one JSON file, not `@*.json`");
         assert_eq!(refused("@"), "a `set` line reads one JSON file, not `@`");
         assert_eq!(refused("@a.json~map(x)"), "a `set` line's `@file` takes no `~map(…)` suffix");
+        assert_eq!(refused("@a.json~string"), "a `set` line's `@file` takes no `~string` suffix");
     }
 
     #[test]
@@ -28203,7 +28318,9 @@ mod tests {
             ("out.json", OutFormat::Json, None),
             ("out", OutFormat::Json, None),
             ("clipboard", OutFormat::Json, None),
-            ("out.txt", OutFormat::Json, None),
+            ("out.txt", OutFormat::Text, Some("text/plain")),
+            ("OUT.TXT", OutFormat::Text, Some("text/plain")),
+            ("out.text", OutFormat::Json, None),
             ("dir.csv/out", OutFormat::Json, None),
             ("out.csv", OutFormat::Csv, Some("text/csv")),
             ("OUT.CSV", OutFormat::Csv, Some("text/csv")),
@@ -28840,6 +28957,12 @@ mod tests {
             assert_eq!(build_curl(&state), None, "{glob}");
         }
         state.prev_body = r#"{"pattern":"@a/*.json"}"#.to_string();
+        assert_eq!(curl_refusal(&state), None);
+        // A `~string` body is written by the client: curl would send the file.
+        state.prev_body = "@template.receipt~string".to_string();
+        assert_eq!(curl_refusal(&state), Some("a ~string body can't be written as a curl command"));
+        assert_eq!(build_curl(&state), None);
+        state.prev_body = r#"{"note":"@a~string"}"#.to_string();
         assert_eq!(curl_refusal(&state), None);
 
         // Streaming is in the headers when the request was streamed, which
@@ -35065,6 +35188,12 @@ mod tests {
         assert_eq!(tabbed("PUT /people @data.csv~m"), "PUT /people @data.csv~map(^");
         assert_eq!(tabbed("PUT /people @~/data.csv~ma"), "PUT /people @~/data.csv~map(^");
         assert_eq!(get_completion_ghost(&completing("PUT /people @data.csv~")), "map(");
+        // And `~string`, which takes nothing.
+        assert_eq!(tabbed("PUT /x @t.receipt~s"), "PUT /x @t.receipt~string^");
+        assert_eq!(tabbed("PUT /x @~/t.receipt~str"), "PUT /x @~/t.receipt~string^");
+        assert_eq!(get_completion_ghost(&completing("PUT /x @t.receipt~s")), "tring");
+        assert_eq!(get_completion_ghost(&completing("PUT /x @t.receipt~string")), "");
+        assert_eq!(get_completion_ghost(&completing("PUT /x @t.receipt~x")), "");
         assert_eq!(get_completion_ghost(&completing("PUT /people @data.csv~map(com.heads.s")), "ql)");
         assert_eq!(get_completion_ghost(&completing("PUT /people @data.csv~map(zz")), "");
         let mut state = completing("PUT /people @data.csv~map(");
@@ -39006,13 +39135,92 @@ mod tests {
 
     #[test]
     fn body_functions_are_read_from_the_end_of_a_file_body() {
-        let map = |name: &str| vec![("X-Request-Map".to_string(), name.to_string())];
+        let map = |name: &str| BodyFunctions { headers: vec![("X-Request-Map".to_string(), name.to_string())], string: false };
+        let none = BodyFunctions::default;
         assert_eq!(parse_body_functions("@a.csv~map(com.heads.csv)"), ("@a.csv".to_string(), map("com.heads.csv")));
         assert_eq!(parse_body_functions("@~/a.csv~map(x)"), ("@~/a.csv".to_string(), map("x")));
-        assert_eq!(parse_body_functions("@~/a.csv"), ("@~/a.csv".to_string(), vec![]));
+        assert_eq!(parse_body_functions("@~/a.csv"), ("@~/a.csv".to_string(), none()));
         // Nothing to map to is no function, and is left on the path.
-        assert_eq!(parse_body_functions("@a~map()"), ("@a~map()".to_string(), vec![]));
-        assert_eq!(parse_body_functions("@a~map(x"), ("@a~map(x".to_string(), vec![]));
+        assert_eq!(parse_body_functions("@a~map()"), ("@a~map()".to_string(), none()));
+        assert_eq!(parse_body_functions("@a~map(x"), ("@a~map(x".to_string(), none()));
+        // `~string` has no argument, and is read where it ends the body.
+        let string = || BodyFunctions { headers: vec![], string: true };
+        assert_eq!(parse_body_functions("@t.receipt~string"), ("@t.receipt".to_string(), string()));
+        assert_eq!(parse_body_functions("@~/t.txt~string"), ("@~/t.txt".to_string(), string()));
+        for other in ["@~string", "@t~String", "@t~strings", "@t~string/x.txt", "@t.string"] {
+            assert_eq!(parse_body_functions(other), (other.to_string(), none()), "{other}");
+        }
+        // Beside `~map(…)` both are read, in either order, for the request
+        // to refuse.
+        for both in ["@t~string~map(x)", "@t~map(x)~string"] {
+            let (file, functions) = parse_body_functions(both);
+            assert_eq!((file.as_str(), functions.string, functions.headers.len()), ("@t", true, 1), "{both}");
+        }
+    }
+
+    #[test]
+    fn a_string_body_is_the_text_of_its_file_as_one_json_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| format!("@{}/{}", dir.path().display(), name);
+        let write = |name: &str, bytes: &[u8]| fs::write(dir.path().join(name), bytes).unwrap();
+        let parts = |body: String| RequestParts { method: "PUT".to_string(), uri: "/x".to_string(), body, outfile: None, streaming: false };
+        let config = Config { base_uri: "http://localhost:1".to_string(), ..Config::default() };
+        let built = |body: String| build_request(&config, &parts(body)).map(|built| built.request.build().unwrap());
+        let sent = |body: String| {
+            let request = built(body).unwrap();
+            let kind = request.headers()["content-type"].to_str().unwrap().to_string();
+            (String::from_utf8(request.body().unwrap().as_bytes().unwrap().to_vec()).unwrap(), kind)
+        };
+        let json = |text: &str| (text.to_string(), "application/json".to_string());
+
+        // Every character is in the string: a quote, a backslash, a tab, the
+        // line endings as they are and the last newline.
+        write("t.receipt", "Kvitto \"{{name}}\"\n\ta\\b\r\nÅäö\n".as_bytes());
+        assert_eq!(sent(at("t.receipt~string")), json(r#""Kvitto \"{{name}}\"\n\ta\\b\r\nÅäö\n""#));
+        // What the file is called says nothing of what is sent: a `.csv` and
+        // an `.ndjson` are a JSON string too, and JSON is not read as JSON.
+        write("rows.csv", b"a,b\n1,2\n");
+        assert_eq!(sent(at("rows.csv~string")), json(r#""a,b\n1,2\n""#));
+        write("lines.ndjson", b"{\"a\":1}\n");
+        assert_eq!(sent(at("lines.ndjson~string")), json(r#""{\"a\":1}\n""#));
+        // A byte order mark is not text of the file, and nothing is `""`.
+        write("bom.txt", b"\xEF\xBB\xBFhej");
+        assert_eq!(sent(at("bom.txt~string")), json(r#""hej""#));
+        write("empty.txt", b"");
+        assert_eq!(sent(at("empty.txt~string")), json(r#""""#));
+        // Without the function a file is sent as the bytes it holds.
+        assert_eq!(sent(at("bom.txt")), json("hej"));
+
+        // What can't be one string is not sent.
+        write("latin1.txt", b"caf\xE9");
+        let refused = |body: String| built(body).unwrap_err();
+        assert!(refused(at("latin1.txt~string")).ends_with("latin1.txt is not UTF-8"), "{}", refused(at("latin1.txt~string")));
+        assert!(refused(at("*.txt~string")).starts_with("~string sends one file as a string, not `@"));
+        assert!(refused(at("gone.txt~string")).starts_with("File not found: "));
+        for both in ["rows.csv~string~map(com.heads.t)", "rows.csv~map(com.heads.t)~string"] {
+            assert!(refused(at(both)).starts_with("an @file body takes ~string or ~map(<type>), not both"), "{both}");
+        }
+        // A name with a `[` is that file when it is there, as without the function.
+        write("t[1].txt", b"x");
+        assert_eq!(sent(at("t[1].txt~string")), json(r#""x""#));
+    }
+
+    #[test]
+    fn a_text_file_is_written_as_the_text_that_was_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.TXT").display().to_string();
+        let config = Config::default();
+        let to = |append: bool, path: &'static str| OutTarget { path, display: path, append };
+        // A text that could be read as JSON is not laid out as JSON.
+        assert_eq!(to(false, "t.txt").text_of(&config, r#"{"a":1}"#), r#"{"a":1}"#);
+        assert_eq!(to(false, "t.json").text_of(&config, r#"{"a":1}"#), "{\n  \"a\": 1\n}");
+        assert_eq!(to(false, "clipboard").text_of(&config, r#"{"a":1}"#), "{\n  \"a\": 1\n}");
+        // And is added as text: two answers are two texts, not one array.
+        let target = OutTarget { path: &path, display: &path, append: true };
+        for answer in ["[1]", "", "[2]\n", "three"] {
+            target.deliver(&target.text_of(&config, answer)).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[1]\n[2]\nthree");
     }
 
     #[test]

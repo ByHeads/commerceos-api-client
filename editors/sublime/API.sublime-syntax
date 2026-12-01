@@ -412,7 +412,7 @@ contexts:
     - include: trailing_comment
     - include: chain
     - include: redirect
-    # ~map(type) is the only function an @file body takes
+    # ~map(type) and ~string are the functions an @file body takes
     - match: '(~)(map)(\()([^)\s]*)(\))'
       captures:
         1: punctuation.separator.path.api
@@ -420,6 +420,10 @@ contexts:
         3: punctuation.separator.path.api
         4: string.unquoted.value.api
         5: punctuation.separator.path.api
+    - match: '(~)(string)(?=\s|$)'
+      captures:
+        1: punctuation.separator.path.api
+        2: support.function.string.api
     - match: '~\w+\([^)]*\)'
       scope: invalid.illegal.body-function.api
     - match: '[*?]'
