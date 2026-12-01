@@ -1701,45 +1701,46 @@ fn bulk_mode_supports_at_file_per_line() {
         .stdout(predicate::str::contains("alice"));
 }
 
-/// A text sent with `~string` is read back from a `.txt` outfile as the file
-/// it was sent from, byte for byte, with `--stream` as without: the server
-/// takes the JSON string and answers plain text for it.
+/// A text sent with `~string` is read back under the server's `.txt` suffix
+/// as the file it was sent from, byte for byte, with `--stream` as without
+/// and whatever the outfile is called: the server takes the JSON string and
+/// answers plain text for it, which is written as it came. The server ends
+/// every answer in a newline: a text that has none at its end gets one.
 #[test]
 fn a_file_sent_as_a_string_is_read_back_as_the_same_file() {
     require_local_cos();
     let dir = tempdir().unwrap();
-    let text = "Kvitto \"{{name}}\"\r\n\t\u{c5}\u{e4}\u{f6} \\ slut\n\n";
-    let sent = dir.path().join("t.receipt");
-    std::fs::write(&sent, text).unwrap();
-    for (flags, name) in [(&["-s"][..], "back.txt"), (&["-s", "--stream"][..], "streamed.TXT")] {
-        let back = dir.path().join(name);
-        api()
-            .args(flags)
-            .args(["PUT", "/echo-all", &format!("@{}~string", sent.display()), ">", &back.display().to_string()])
-            .assert()
-            .success();
-        assert_eq!(std::fs::read_to_string(&back).unwrap(), text, "{name}");
+    // The second is a text that could be read as JSON, and is not laid out as it.
+    for (n, text) in ["Kvitto \"{{name}}\"\r\n\t\u{c5}\u{e4}\u{f6} \\ slut\n\n", "{\"a\": [1,2]}"].into_iter().enumerate() {
+        let sent = dir.path().join(format!("t{n}.receipt"));
+        std::fs::write(&sent, text).unwrap();
+        let answered = if text.ends_with('\n') { text.to_string() } else { format!("{text}\n") };
+        let body = format!("@{}~string", sent.display());
+        for (flags, name) in [(&["-s"][..], "back.receipt"), (&["-s"][..], "back.json"), (&["-s", "--stream"][..], "streamed.receipt")] {
+            let back = dir.path().join(format!("{n}-{name}"));
+            api().args(flags).args(["PUT", "/echo-all.txt", &body, ">", &back.display().to_string()]).assert().success();
+            assert_eq!(std::fs::read_to_string(&back).unwrap(), answered, "{name}");
+        }
+        // Twice with `>>` is the text twice, not an array of two.
+        let twice = dir.path().join(format!("{n}-twice.json"));
+        let batch = dir.path().join("twice.api");
+        let line = format!("PUT /echo-all.txt {} >> {}\n", body, twice.display());
+        std::fs::write(&batch, line.repeat(2)).unwrap();
+        api().arg("-s").arg(&batch).assert().success();
+        assert_eq!(std::fs::read_to_string(&twice).unwrap(), answered.repeat(2));
     }
-    // Twice with `>>` is the text twice, not an array of two.
-    let twice = dir.path().join("twice.txt");
-    let batch = dir.path().join("twice.api");
-    let line = format!("PUT /echo-all @{}~string >> {}\n", sent.display(), twice.display());
-    std::fs::write(&batch, line.repeat(2)).unwrap();
-    api().arg("-s").arg(&batch).assert().success();
-    assert_eq!(std::fs::read_to_string(&twice).unwrap(), text.repeat(2));
 }
 
-/// Plain text is answered for a string only: anything else is a `406`,
-/// which `-f` keeps out of the file.
+/// A `.txt` outfile asks for nothing of its own: the answer is JSON, as for
+/// any name that is no `.csv`, `.sql` or `.ndjson`.
 #[test]
-fn a_txt_outfile_of_what_is_no_string_is_not_acceptable() {
+fn a_txt_outfile_asks_for_json() {
     require_local_cos();
     let dir = tempdir().unwrap();
     let out = dir.path().join("about.txt");
-    let assert = api().args(["-sf", "GET", &format!("/about > {}", out.display())]).assert().failure();
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
-    assert!(stdout.contains("\"@type\": \"not acceptable\""), "{stdout}");
-    assert!(!out.exists());
+    api().args(["-sf", "GET", &format!("/about > {}", out.display())]).assert().success();
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(written.starts_with("{\n  \"@type\": \"api version info\""), "{written}");
 }
 
 // ---------------------------------------------------------------------------

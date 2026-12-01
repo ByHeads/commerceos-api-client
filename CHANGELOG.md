@@ -2,10 +2,8 @@
 
 ## Unreleased
 
-**A `.txt` outfile asks for plain text.** A batch that writes something other than a string to a `.txt` file (`GET /people > people.txt`) is now answered `406 not acceptable`: give the file another extension.
-
 - **`@file~string` sends the text of a file as one JSON string.** `PUT /templates/com.foo.id=123/text @template.receipt~string` sets a member that holds a text from a file that holds that text, with no quote or newline escaped by hand. Every character of the file is in the string, its line endings and its last newline too; a byte order mark is not. It is sent as `application/json` whatever the file is called. It takes one file: a glob, a file that is not UTF-8 and `~string` beside `~map(…)` are errors, and the request is not sent. The editors highlight it and offer it behind the `~` of a file body, and at the prompt Tab completes `~s` to it. A request with such a body is not copied as a curl command (`ctrl+y`), which would send the file as it is.
-- **`> file.txt` asks for `text/plain`** (it asked for JSON), and so holds a string as the text it is: no quotes, a newline where the string has `\n`. What `@file~string` sent is read back byte for byte with `GET …/text > file.txt`. The answer is written as it came, also a text that could be read as JSON, and `>> file.txt` adds each answer as text. The server answers plain text for a string only.
+- **An answer that is plain text is written as it came.** The server answers `text/plain` for a string that is asked for with `.txt` behind its path (`GET /templates/com.foo.id=123/text.txt > template.receipt`), which is how what `@file~string` sent is read back (byte for byte when the text ends in a newline: the server ends every answer in one). A text that could be read as JSON (a template that is `{"a":1}`) was laid out as JSON in the outfile, and a `>>` spliced it into an array, cut its first line off as a CSV header or made a line of NDJSON of it, by the name of the target. It is now written and added as the text it is, whatever the target is called. `--export` leaves it unchanged.
 
 ## 3.5.0
 

@@ -1215,9 +1215,7 @@ fn header_rows() -> Vec<HeaderRow> {
         (&[], "GET /h > {d}/h.njson", NDJSON, JSON, "-"),
         (&[], "GET /h > {d}/h.NDJSON", NDJSON, JSON, "-"),
         (&[], "GET /h > {d}/h.sql", "application/sql", JSON, "-"),
-        (&[], "GET /h > {d}/h.txt", "text/plain", JSON, "-"),
-        (&[], "GET /h > {d}/h.TXT", "text/plain", JSON, "-"),
-        (&[], "GET /h >> {d}/h2.txt", "text/plain", JSON, "-"),
+        (&[], "GET /h > {d}/h.txt", JSON, JSON, "-"),
         (&[], "GET /h >> {d}/h2.csv", "text/csv", JSON, "-"),
         // Flags
         (&["-i"], "GET /h", "application/json;skipNulls=false", JSON, "-"),
@@ -1229,7 +1227,7 @@ fn header_rows() -> Vec<HeaderRow> {
         // A file sent as a string is JSON, whatever it is called.
         (&[], "PUT /h @data.csv~string", JSON, JSON, "-"),
         (&[], "PUT /h @rows.ndjson~string", JSON, JSON, "-"),
-        (&[], "PUT /h @data.csv~string > {d}/s.txt", "text/plain", JSON, "-"),
+        (&[], "PUT /h @data.csv~string > {d}/s.txt", JSON, JSON, "-"),
         (&[], "PUT /h @data.csv~map(com.heads.t) > {d}/o.csv", "text/csv", "text/csv", "com.heads.t"),
         (&[], "PUT /h @rows.ndjson", NDJSON, NDJSON, "-"),
         (&["-i"], "PUT /h @rows.ndjson", "application/x-ndjson;skipNulls=false", NDJSON, "-"),

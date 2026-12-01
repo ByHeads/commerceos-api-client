@@ -7375,6 +7375,9 @@ struct TransferProgress {
     /// The charset the body was decoded as, once decoding has replaced bytes
     /// that are not valid in it: see `decode_body`.
     replaced: std::sync::Mutex<Option<&'static str>>,
+    /// The body that was read is plain text (`Content-Type: text/plain`):
+    /// see `is_plain_text`.
+    plain_text: AtomicBool,
 }
 
 /// One consistent reading of a `TransferProgress`.
@@ -7394,6 +7397,7 @@ impl TransferProgress {
             received: AtomicU64::new(0),
             total: AtomicU64::new(TOTAL_UNKNOWN),
             replaced: std::sync::Mutex::new(None),
+            plain_text: AtomicBool::new(false),
         })
     }
 
@@ -7401,6 +7405,11 @@ impl TransferProgress {
     /// read was such a one.
     fn replaced(&self) -> Option<&'static str> {
         self.replaced.lock().ok().and_then(|charset| *charset)
+    }
+
+    /// Whether the body that was read is plain text.
+    fn plain_text(&self) -> bool {
+        self.plain_text.load(Ordering::Relaxed)
     }
 
     fn headers_arrived(&self, resp: &reqwest::blocking::Response) {
@@ -7497,6 +7506,14 @@ fn replaced_bytes_warning(charset: &str) -> String {
     format!("WARNING: the response held bytes that are not valid {}: each is now U+FFFD (\u{fffd})", charset)
 }
 
+/// Whether a response of this `Content-Type` is plain text: what the server
+/// answers for a string under a `.txt` suffix or `Accept: text/plain`. Such a
+/// body is a text, also where it could be read as JSON: a template that is
+/// `{"a":1}` is those seven characters, not an object to lay out.
+fn is_plain_text(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/plain"))
+}
+
 /// Read a whole response body, counting it into `progress` as it arrives.
 fn read_body_text(resp: reqwest::blocking::Response, progress: &TransferProgress) -> io::Result<String> {
     let content_type = resp
@@ -7507,6 +7524,7 @@ fn read_body_text(resp: reqwest::blocking::Response, progress: &TransferProgress
     let mut bytes = Vec::new();
     CountingReader::new(resp, progress).read_to_end(&mut bytes)?;
     let (text, replaced) = decode_body(&bytes, content_type.as_deref());
+    progress.plain_text.store(is_plain_text(content_type.as_deref()), Ordering::Relaxed);
     if let Ok(mut noted) = progress.replaced.lock() {
         *noted = replaced;
     }
@@ -7849,8 +7867,19 @@ fn csv_rows_to_append<'a>(path: &str, header: Option<&str>, payload: &'a str) ->
 /// No path ever rewrites existing content bytes. An unparseable target is
 /// always text-appended — appending must never destroy what's already there.
 fn append_to_outfile(path: &str, new_content: &str) -> io::Result<()> {
+    append_to_outfile_as(path, new_content, false)
+}
+
+/// `append_to_outfile` for an answer that is plain text when `plain` says
+/// so: it is added as the text it is, whatever the target is called and
+/// whatever it could be read as.
+fn append_to_outfile_as(path: &str, new_content: &str, plain: bool) -> io::Result<()> {
     // A note is about this append, not about one before it.
     take_append_note();
+    let write_outfile = |path: &str, content: &str| match plain {
+        true => fs::write(path, content).map(|()| content.len() as u64),
+        false => write_outfile(path, content),
+    };
     // A target that is no regular file (a fifo, `/dev/stdout`) holds nothing
     // to read and add to: reading it would wait for a writer that is this
     // process. It is written as it stands, as a `>` writes it.
@@ -7865,6 +7894,14 @@ fn append_to_outfile(path: &str, new_content: &str) -> io::Result<()> {
     };
     let existing = match String::from_utf8(existing) {
         Ok(text) => text,
+        Err(not_text) if plain => {
+            let mut bytes = not_text.into_bytes();
+            if !new_content.is_empty() && !bytes.ends_with(b"\n") {
+                bytes.push(b'\n');
+            }
+            bytes.extend_from_slice(new_content.as_bytes());
+            return fs::write(path, bytes);
+        }
         Err(not_text) => return append_to_bytes(path, not_text.as_bytes(), new_content),
     };
     // A byte order mark stays in front of the file and is no part of what
@@ -7890,7 +7927,14 @@ fn append_to_outfile(path: &str, new_content: &str) -> io::Result<()> {
     };
 
     let path_lower = path.to_lowercase();
-    let merged = if is_ndjson_path(path) {
+    let merged = if plain {
+        // Plain text is added as text, also where both sides could be read
+        // as JSON. An empty answer has nothing to add.
+        if new_content.is_empty() {
+            return Ok(());
+        }
+        text_append(&existing, new_content)
+    } else if is_ndjson_path(path) {
         // NDJSON: keep the one-value-per-line shape whatever shape the payload
         // arrived in.
         match ndjson_lines(new_content) {
@@ -7907,13 +7951,6 @@ fn append_to_outfile(path: &str, new_content: &str) -> io::Result<()> {
             return Ok(());
         }
         text_append(&existing, body)
-    } else if is_text_path(path) {
-        // Plain text is added as text, also where both sides could be read
-        // as JSON. An empty answer has nothing to add.
-        if new_content.is_empty() {
-            return Ok(());
-        }
-        text_append(&existing, new_content)
     } else {
         match (
             serde_json::from_str::<Value>(existing.trim()),
@@ -14292,8 +14329,6 @@ enum OutFormat {
     Ndjson,
     Csv,
     Sql,
-    /// Plain text (`.txt`): a string as the text it is, not as JSON.
-    Text,
 }
 
 fn outfile_format(path: &str) -> OutFormat {
@@ -14304,8 +14339,6 @@ fn outfile_format(path: &str) -> OutFormat {
         OutFormat::Csv
     } else if lower.ends_with(".sql") {
         OutFormat::Sql
-    } else if lower.ends_with(".txt") {
-        OutFormat::Text
     } else {
         OutFormat::Json
     }
@@ -14317,7 +14350,6 @@ fn accept_for_outfile(path: &str) -> Option<&'static str> {
         OutFormat::Ndjson => Some("application/x-ndjson"),
         OutFormat::Csv => Some("text/csv"),
         OutFormat::Sql => Some("application/sql"),
-        OutFormat::Text => Some("text/plain"),
         OutFormat::Json => None,
     }
 }
@@ -14756,13 +14788,6 @@ fn stream_to_outfile_with(
     result
 }
 
-/// Whether `path` names a plain text file (`.txt`, any case). What is
-/// written there is text, also where it could be read as JSON: a template
-/// that is `{"a":1}` is those seven characters, not an object to indent.
-fn is_text_path(path: &str) -> bool {
-    outfile_format(path) == OutFormat::Text
-}
-
 /// A buffered body as it is written to a file or the clipboard: JSON is
 /// indented, unless `-r` or `--ndjson` asked for it as it came. Anything
 /// that is not JSON (CSV, SQL, NDJSON of several lines) is left alone.
@@ -14790,17 +14815,21 @@ impl OutTarget<'_> {
         is_clipboard_target(self.display)
     }
 
-    /// A buffered body as it is written there: as `outfile_text` lays it
-    /// out, and as it came for a plain text file.
-    fn text_of(&self, config: &Config, body: &str) -> String {
-        if !self.is_clipboard() && is_text_path(self.path) {
-            return body.to_string();
+    /// Put a buffered body there and say how many bytes that added: as
+    /// `outfile_text` lays it out, and as it came when it is plain text.
+    fn deliver_body(&self, config: &Config, body: &str, plain: bool) -> io::Result<u64> {
+        match plain {
+            true => self.deliver_as(body, true),
+            false => self.deliver(&outfile_text(config, body)),
         }
-        outfile_text(config, body)
     }
 
     /// Put `text` there and say how many bytes that added.
     fn deliver(&self, text: &str) -> io::Result<u64> {
+        self.deliver_as(text, false)
+    }
+
+    fn deliver_as(&self, text: &str, plain: bool) -> io::Result<u64> {
         if self.is_clipboard() {
             return copy_to_clipboard(text)
                 .map(|()| text.len() as u64)
@@ -14808,7 +14837,9 @@ impl OutTarget<'_> {
         }
         if self.append {
             let before = file_len(self.path);
-            append_to_outfile(self.path, text).map(|()| file_len(self.path).saturating_sub(before))
+            append_to_outfile_as(self.path, text, plain).map(|()| file_len(self.path).saturating_sub(before))
+        } else if plain {
+            fs::write(self.path, text).map(|()| text.len() as u64)
         } else {
             write_outfile(self.path, text)
         }
@@ -17000,12 +17031,10 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
     // server said, and an error body is left as it came.
     let body_text = match &config.export_id {
         Some(id_key) if status.is_success() => {
-            let exported = export_body(
-                &body_text,
-                id_key,
-                accept.starts_with("application/x-ndjson"),
-                config.raw,
-            );
+            let exported = match progress.plain_text() {
+                true => ExportedBody { text: body_text.clone(), masked: Vec::new(), is_json: false },
+                false => export_body(&body_text, id_key, accept.starts_with("application/x-ndjson"), config.raw),
+            };
             if let Some(warning) = export_warning(&exported) {
                 errln!("{}", warning);
             }
@@ -17033,7 +17062,7 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
     if let Some(target) = &target {
         // To a file or the clipboard; in `-sa` mode too, where bodies are
         // otherwise not shown.
-        match target.deliver(&target.text_of(config, &body_text)) {
+        match target.deliver_body(config, &body_text, progress.plain_text()) {
             Ok(written) => {
                 // Match interactive output: status line already printed,
                 // now ">/>> outfile (size)" (dimmed) on the next line.
@@ -19029,12 +19058,10 @@ fn execute_request(state: &mut AppState, stdout: &mut io::Stdout) -> io::Result<
             // The verdict above was taken from what the server said.
             let body_text = match &state.config.export_id {
                 Some(id_key) if status.is_success() && matches!(delivery, BodyDelivery::Buffered) => {
-                    let exported = export_body(
-                        &body_text,
-                        id_key,
-                        accept.starts_with("application/x-ndjson"),
-                        state.config.raw,
-                    );
+                    let exported = match progress.plain_text() {
+                        true => ExportedBody { text: body_text.clone(), masked: Vec::new(), is_json: false },
+                        false => export_body(&body_text, id_key, accept.starts_with("application/x-ndjson"), state.config.raw),
+                    };
                     export_note = export_warning(&exported);
                     exported.text
                 }
@@ -19062,7 +19089,7 @@ fn execute_request(state: &mut AppState, stdout: &mut io::Stdout) -> io::Result<
                     BodyDelivery::Streamed { error: Some(ref e), .. } => Err(e.clone()),
                     BodyDelivery::Streamed { bytes, .. } => Ok(bytes),
                     BodyDelivery::Buffered => target
-                        .deliver(&target.text_of(&state.config, &body_text))
+                        .deliver_body(&state.config, &body_text, progress.plain_text())
                         .map_err(|e| target.failure(&e)),
                 };
                 match delivered {
@@ -28318,9 +28345,7 @@ mod tests {
             ("out.json", OutFormat::Json, None),
             ("out", OutFormat::Json, None),
             ("clipboard", OutFormat::Json, None),
-            ("out.txt", OutFormat::Text, Some("text/plain")),
-            ("OUT.TXT", OutFormat::Text, Some("text/plain")),
-            ("out.text", OutFormat::Json, None),
+            ("out.txt", OutFormat::Json, None),
             ("dir.csv/out", OutFormat::Json, None),
             ("out.csv", OutFormat::Csv, Some("text/csv")),
             ("OUT.CSV", OutFormat::Csv, Some("text/csv")),
@@ -39206,21 +39231,49 @@ mod tests {
     }
 
     #[test]
-    fn a_text_file_is_written_as_the_text_that_was_answered() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.TXT").display().to_string();
-        let config = Config::default();
-        let to = |append: bool, path: &'static str| OutTarget { path, display: path, append };
-        // A text that could be read as JSON is not laid out as JSON.
-        assert_eq!(to(false, "t.txt").text_of(&config, r#"{"a":1}"#), r#"{"a":1}"#);
-        assert_eq!(to(false, "t.json").text_of(&config, r#"{"a":1}"#), "{\n  \"a\": 1\n}");
-        assert_eq!(to(false, "clipboard").text_of(&config, r#"{"a":1}"#), "{\n  \"a\": 1\n}");
-        // And is added as text: two answers are two texts, not one array.
-        let target = OutTarget { path: &path, display: &path, append: true };
-        for answer in ["[1]", "", "[2]\n", "three"] {
-            target.deliver(&target.text_of(&config, answer)).unwrap();
+    fn a_plain_text_answer_is_written_as_the_text_it_is() {
+        for (kind, plain) in [
+            (Some("text/plain"), true),
+            (Some("text/plain; charset=utf-8"), true),
+            (Some("Text/Plain;charset=utf-8"), true),
+            (Some("application/json"), false),
+            (Some("text/csv"), false),
+            (Some("text/plainer"), false),
+            (None, false),
+        ] {
+            assert_eq!(is_plain_text(kind), plain, "{kind:?}");
         }
-        assert_eq!(fs::read_to_string(&path).unwrap(), "[1]\n[2]\nthree");
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).display().to_string();
+        let config = Config::default();
+        let read = |path: &str| fs::read_to_string(path).unwrap();
+        // A text that could be read as JSON is not laid out as JSON,
+        // whatever the file is called; an answer that is JSON is.
+        for name in ["t.receipt", "t.json", "t.ndjson", "t.txt"] {
+            let path = at(name);
+            let target = OutTarget { path: &path, display: &path, append: false };
+            assert_eq!(target.deliver_body(&config, "{\"a\": [1,2]}", true).unwrap(), 12, "{name}");
+            assert_eq!(read(&path), "{\"a\": [1,2]}", "{name}");
+        }
+        let path = at("j.txt");
+        let target = OutTarget { path: &path, display: &path, append: false };
+        target.deliver_body(&config, "{\"a\":1}", false).unwrap();
+        assert_eq!(read(&path), "{\n  \"a\": 1\n}");
+        // And is added as text: two answers are two texts, not one array,
+        // not rows without a header and not lines of NDJSON.
+        for name in ["twice.json", "twice.csv", "twice.ndjson", "twice.receipt"] {
+            let path = at(name);
+            let target = OutTarget { path: &path, display: &path, append: true };
+            for answer in ["[1]", "", "[1]\n", "three"] {
+                target.deliver_body(&config, answer, true).unwrap();
+            }
+            assert_eq!(read(&path), "[1]\n[1]\nthree", "{name}");
+        }
+        // Behind a target that is not UTF-8 too, whose bytes stay.
+        let path = at("latin1.txt");
+        fs::write(&path, b"caf\xE9").unwrap();
+        OutTarget { path: &path, display: &path, append: true }.deliver_body(&config, "[1]", true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"caf\xE9\n[1]");
     }
 
     #[test]

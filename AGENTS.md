@@ -172,9 +172,9 @@ that is no JSON is answered with a parse error.
   an `.ndjson` sent this way is a string, not rows.
 - It takes one file. A glob (`@*.receipt~string`), a file that is not UTF-8,
   and `~string` beside `~map(…)` are errors, and the request is not sent.
-- To read the text back as it was sent, write it to a
-  [`.txt` file](#4-output-to-file--path): `GET /templates/com.foo.id=123/text
-  > template.txt`.
+- To read the text back as it was sent, ask for it as
+  [plain text](#4-output-to-file--path), with `.txt` behind the path: `GET
+  /templates/com.foo.id=123/text.txt > template.receipt`.
 
 A name that holds `*`, `?` or `[` is a glob, unless a file has exactly that
 name: `@export[1].json` is that file when it is there. A file that is there
@@ -203,20 +203,28 @@ GET /people > people.json                # Accept: application/json
 GET /events~map(com.heads.csv) > out.csv # Accept: text/csv
 GET /events~map(com.heads.sql) > out.sql # Accept: application/sql
 GET /events > stream.ndjson              # Accept: application/x-ndjson
-GET /templates/com.foo.id=1/text > t.txt # Accept: text/plain
 GET /people >> people.json               # append (see below)
 GET /people > clipboard                  # system clipboard, case-insensitive
 ```
 
 - The extension drives the `Accept` header as above; anything else asks for JSON.
   It is read in any case (`out.CSV` is a CSV file), and `.njson` is NDJSON too.
-- **A `.txt` target asks for plain text, and holds a string as the text it
-  is**: no quotes around it, a newline where the string has `\n`. It is what
-  [`@file~string`](#file-bodies-) sent, byte for byte. The server answers
+- **`.txt` behind a path asks the server for plain text**: `GET
+  /templates/com.foo.id=1/text.txt > template.receipt` holds the string as
+  the text it is, no quotes around it and a newline where the string has
+  `\n`. It is what [`@file~string`](#file-bodies-) sent, byte for byte,
+  when the text ends in a newline: the server ends every answer in one, so a
+  text without a newline at its end comes back with one. The
+  suffix is the server's, as `.json`, `.csv`, `.ndjson` and `.sql` are, and
+  wins over the `Accept` an outfile's extension asks for. The server answers
   plain text for a string only: anything else (an object, a list, a number)
-  is `406 not acceptable`, so write those to another extension. What is
-  answered is written as it came, also a text that could be read as JSON,
-  and `>> file.txt` adds each answer as text.
+  is `406 not acceptable`. The outfile's own name asks for nothing here: `>
+  people.txt` asks for JSON.
+- **An answer that is plain text (`Content-Type: text/plain`) is written as
+  it came**, whatever the outfile is called: a text that could be read as
+  JSON is not laid out as JSON, and `>>` adds each answer as text, not as an
+  element of an array, a row or a line of NDJSON. `--export` leaves it
+  unchanged, as it leaves every answer that is not JSON.
 - An outfile that can't be written (a directory that doesn't exist, a file
   that is read-only, a full disk) is reported as `Error writing to <path>: …`,
   with `--stream` as without. For a single request and
@@ -1904,7 +1912,7 @@ Rules:
   request it is about, since the next request has the hint line at once.
 - Output is indented; `-r` prints it on one line. NDJSON (`--ndjson`, or a
   `> file.ndjson`) is rewritten line by line.
-- A response that is not JSON (a `> file.csv`, a `.sql`, a `.txt`) is written unchanged,
+- A response that is not JSON (a `> file.csv`, a `.sql`, plain text) is written unchanged,
   with `WARNING: --export left a response that is not JSON unchanged`.
 - `&&`/`||`, `assert` and `sleep while` judge what the server answered, not
   the rewritten body.
@@ -2241,7 +2249,9 @@ Run it: `api -s workshop.api`.
 - **Expecting `--describe` or `-d` to show an included file's block** → both show the block of the file named on the command line only.
 - **Expecting `--asserts` to list `assert` lines** → it lists `PUT /assert` bodies. The `assert` keyword is a request judged by truthiness and is not part of the list.
 - **A text file as a body** → `PUT /templates/x/text @template.txt` sends the file as it is, and a text that is no JSON is answered with a parse error. Send it as a string: `@template.txt~string`.
-- **`GET /people > people.txt`** → `406 not acceptable`: a `.txt` target asks for plain text, which the server answers for a string only. Up to 3.5.0 a `.txt` target asked for JSON. Write JSON to a `.json` file, or to a name with another extension.
+- **A text read back with quotes around it** → `GET /templates/x/text > template.receipt` writes the JSON string, `"line 1\nline 2"`. Ask for plain text with `.txt` behind the path: `GET /templates/x/text.txt > template.receipt`. Naming the outfile `.txt` does not do it.
+- **`GET /people.txt`** → `406 not acceptable`: plain text is answered for a string only.
+- **A text read back one byte longer than it was sent** → the server ends every answer in a newline, so a text that has none at its end is read back with one. End the file in a newline and it is read back as it is.
 - **Trailing comma in JSON** → server returns 500 with a parse error. JSON is strict; don't trail commas in objects/arrays.
 - **A `#` with a blank in front, outside a string** → a comment from there to the end of the line (`GET /x # note`). A body that is not JSON and holds ` #` (`PUT /x a # b`) loses what follows; quote it (`"a # b"`) or send it as an `@file`.
 - **A chain broken over two lines** → `GET /x ||` with the `PUT` on the next line is an error. Write the chain on one line; a body may still span lines.
@@ -2323,7 +2333,7 @@ Run it: `api -s workshop.api`.
 - Write anything you need to read back to a file (`> /tmp/step.json`); see §4.
 - Keep one logical operation per request line; let the bracket accumulator handle multi-line bodies.
 - Use `@file`/`@glob` for large bodies instead of inlining huge JSON blobs.
-- Keep a text that a member holds (a receipt template, an e-mail body) in a file of its own and send it with `@file~string`: no quote or newline has to be escaped by hand, and `GET …/text > file.txt` reads it back as the same file.
+- Keep a text that a member holds (a receipt template, an e-mail body) in a file of its own and send it with `@file~string`: no quote or newline has to be escaped by hand, and `GET …/text.txt > file` reads it back as the same file (end the file in a newline: the server ends its answer in one).
 - For repeated boilerplate, factor it into a `shared/` directory and use includes.
 - When generating files programmatically, prefer compact single-line JSON bodies — they're easier to grep and diff.
 - Use silent batch mode (`-s`) when you want to verify that a long seeding script worked without drowning in response bodies.
