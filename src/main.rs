@@ -15363,6 +15363,155 @@ fn is_compound(value: &Value) -> bool {
     value.is_object() || value.is_array()
 }
 
+/// Whether `of` says what the value it describes holds: its members, or
+/// the entries of a map.
+fn describes_parts(of: Option<&Value>) -> bool {
+    of.is_some_and(|of| of.get("members").is_some() || of.get("additionals").is_some())
+}
+
+/// Whether a value of the type `kind` may hold other values: it is not one
+/// of the types that hold one (a text, a number, a secret, one of a few
+/// literals), nor a list of those. A type that is not known may.
+fn may_hold_parts(kind: Option<&str>) -> bool {
+    let Some(kind) = kind else { return true };
+    let lower = kind.trim().to_ascii_lowercase();
+    let base = lower.trim_end_matches('?').trim_end_matches(" or null").trim_end().trim_end_matches("[]").trim_end_matches('?').trim();
+    let single = ["string", "secret", "number", "integer", "decimal", "boolean", "date", "time"].iter().any(|of| base.contains(of));
+    !single && type_alternatives(base).is_empty()
+}
+
+/// The object or the list that is being typed, as far as it is typed: what
+/// is open is closed, and a member whose value is not there yet is `null`.
+/// It is what says which members the value has before it is whole. None for
+/// anything else, and where what is typed can't be closed to JSON.
+fn typed_so_far(text: &str) -> Option<Value> {
+    let typed = text.trim();
+    if !typed.starts_with('{') && !typed.starts_with('[') {
+        return None;
+    }
+    let mut open: Vec<char> = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for of in typed.chars() {
+        match (in_string, of) {
+            (true, _) if escaped => escaped = false,
+            (true, '\\') => escaped = true,
+            (_, '"') => in_string = !in_string,
+            (false, '{') => open.push('}'),
+            (false, '[') => open.push(']'),
+            (false, '}' | ']') => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut typed = typed.to_string();
+    if escaped {
+        typed.pop();
+    }
+    if in_string {
+        typed.push('"');
+    }
+    let closed: String = open.iter().rev().collect();
+    let cut = typed.trim_end().trim_end_matches(',');
+    [format!("{}{}", cut, closed), format!("{}null{}", typed, closed), format!("{}:null{}", typed, closed)]
+        .iter()
+        .find_map(|whole| serde_json::from_str::<Value>(whole).ok())
+        .filter(is_compound)
+}
+
+/// What is typed in a field, with each secret in it as dots: the text of a
+/// string, or a number, that stands where `of` says a secret does, in the
+/// object or the list that is typed. Every character has one in its place,
+/// so the cursor stands where it stood, and what is typed need not be whole
+/// JSON yet. A `null` is no secret.
+fn typed_with_secrets_hidden(text: &str, of: Option<&Value>) -> String {
+    struct Within<'a> {
+        of: Option<&'a Value>,
+        secret: bool,
+        object: bool,
+        key: Option<String>,
+        at_key: bool,
+    }
+    let mut within: Vec<Within> = Vec::new();
+    let mut shown = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        // What is said of the value that starts here, and whether it is a
+        // secret.
+        let (said, secret) = match within.last() {
+            None => (of, false),
+            Some(top) if top.object => {
+                let said = top.key.as_deref().and_then(|key| member_described(top.of, key));
+                (said, top.secret || described_as_secret(said))
+            }
+            Some(top) => (top.of, top.secret),
+        };
+        let at_key = within.last().is_some_and(|top| top.object && top.at_key);
+        match chars[at] {
+            '{' | '[' => {
+                let object = chars[at] == '{';
+                within.push(Within { of: said, secret: secret || described_as_secret(said), object, key: None, at_key: object });
+                shown.push(chars[at]);
+                at += 1;
+            }
+            '}' | ']' => {
+                within.pop();
+                shown.push(chars[at]);
+                at += 1;
+            }
+            ',' | ':' => {
+                if let Some(top) = within.last_mut() {
+                    top.at_key = top.object && chars[at] == ',';
+                }
+                shown.push(chars[at]);
+                at += 1;
+            }
+            blank if blank.is_whitespace() => {
+                shown.push(blank);
+                at += 1;
+            }
+            '"' => {
+                let mut end = at + 1;
+                while end < chars.len() && chars[end] != '"' {
+                    end += 1 + usize::from(chars[end] == '\\' && end + 1 < chars.len());
+                }
+                let end = end.min(chars.len());
+                let closed = end < chars.len();
+                let inner: String = chars[at + 1..end].iter().collect();
+                if at_key {
+                    let name = serde_json::from_str::<String>(&format!("\"{}\"", inner)).unwrap_or_else(|_| inner.clone());
+                    if let Some(top) = within.last_mut() {
+                        top.key = Some(name);
+                    }
+                }
+                shown.push('"');
+                match secret && !at_key {
+                    true => shown.push_str(&SECRET_DOT.repeat(end - at - 1)),
+                    false => shown.push_str(&inner),
+                }
+                if closed {
+                    shown.push('"');
+                }
+                at = end + usize::from(closed);
+            }
+            _ => {
+                let mut end = at;
+                while end < chars.len() && !matches!(chars[end], ',' | ':' | '}' | ']' | '{' | '[' | '"') && !chars[end].is_whitespace() {
+                    end += 1;
+                }
+                let word: String = chars[at..end].iter().collect();
+                match secret && !at_key && word != "null" {
+                    true => shown.push_str(&SECRET_DOT.repeat(end - at)),
+                    false => shown.push_str(&word),
+                }
+                at = end;
+            }
+        }
+    }
+    shown
+}
+
 fn is_masked(value: &Value) -> bool {
     matches!(value, Value::String(text) if MASKED_VALUES.contains(&text.as_str()))
 }
@@ -15419,6 +15568,12 @@ impl ParamRow {
         if let Some(at) = self.picked {
             self.pick(at);
         }
+    }
+
+    /// Whether `value` of this field is a secret, or holds one where what
+    /// is said of the field says a secret is.
+    fn holds_secret(&self, value: &Value) -> bool {
+        self.secret || shown_in_log(value, false, self.described.as_ref()) != *value
     }
 
     /// The path of the value itself: where its metadata is read, and what a
@@ -16086,21 +16241,36 @@ fn answer_failed_assertion(
         config.param = Some(mode);
         // What the failure did not say of a value: its type, where the
         // server is from before a failure named it, and what it is.
-        let undescribed: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked() && (rows[*at].kind.is_none() || rows[*at].description.is_none())).collect();
+        // And what it holds, where it may hold other values: a secret in
+        // an object or a list that is typed is not shown either.
+        let unsaid = |row: &ParamRow| {
+            row.kind.is_none() || row.description.is_none() || (!row.secret && may_hold_parts(row.kind.as_deref()) && !describes_parts(row.described.as_ref()))
+        };
+        let undescribed: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked() && unsaid(&rows[*at])).collect();
         describe_parameters(config, &mut rows, &undescribed);
         mode = config.param.take().unwrap_or_default();
+        let mut asked: Vec<String> = undescribed.iter().map(|at| rows[*at].value_path()).collect();
         // A value is written and asserted when it is confirmed. What the
         // form sends is not in the log: the form and the assertion it
         // answers are one thing there.
         let sent = assertions_sent(body);
-        let end = ask_parameters(&mut rows, &mut |row, value| {
+        let end = ask_parameters(&mut rows, &mut |row, value, confirmed| {
+            // What an object or a list that was typed holds, below what is
+            // said of it already: a secret in it is not shown, and is not
+            // saved.
+            if !row.secret && directive_in(value).is_none() {
+                row.described = describe_whole(config, &row.value_path(), value, row.described.take(), &mut asked);
+            }
+            if !confirmed {
+                return Checked::Holds;
+            }
             let checked = check_parameter(config, &sent, row, value);
             // A value that holds is saved there and then: it is in the file
             // whatever becomes of the form, or of the run. One that was
             // found wrong takes what the file has for its path out of it:
             // the next run is not to write a value that was typed over.
             match checked {
-                Checked::Holds => save_parameters(&mut mode, &mut saved, vec![(row.value_path(), value.clone(), row.secret)], &api_path),
+                Checked::Holds => save_parameters(&mut mode, &mut saved, vec![(row.value_path(), value.clone(), row.holds_secret(value))], &api_path),
                 _ => unsave_parameter(&mut mode, &mut saved, &row.value_path(), &api_path),
             }
             checked
@@ -16115,12 +16285,17 @@ fn answer_failed_assertion(
         match end {
             Ok(FormEnd::Write) => {
                 // What is left to write: the members of an object, whole.
+                for row in rows.iter_mut().filter(|row| row.is_asked() && row.checked.is_none() && !row.secret) {
+                    if let Some(value) = row.value().filter(|value| directive_in(value).is_none()) {
+                        row.described = describe_whole(config, &row.value_path(), &value, row.described.take(), &mut asked);
+                    }
+                }
                 let typed: Vec<(&ParamRow, Value)> = rows
                     .iter()
                     .filter(|row| row.is_asked() && row.checked.is_none())
                     .filter_map(|row| row.value().map(|value| (row, value)))
                     .collect();
-                typed_values.extend(typed.iter().map(|(row, value)| (row.value_path(), value.clone(), row.secret)));
+                typed_values.extend(typed.iter().map(|(row, value)| (row.value_path(), value.clone(), row.holds_secret(value))));
                 writes = param_writes(typed);
                 of_form = true;
             }
@@ -16432,7 +16607,11 @@ fn expectation_words(key: &str) -> &str {
 /// is shown as has none. `with_was` leaves out what it was.
 fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
     let value = |value: &Value| -> Painted {
-        if row.secret && value.is_string() { vec![(MASKED_VALUES[0].to_string(), None)] } else { json_painted(&json_on_one_line(value)) }
+        // A secret a value holds is the mask too, where it stands.
+        match row.secret && value.is_string() {
+            true => vec![(MASKED_VALUES[0].to_string(), None)],
+            false => json_painted(&json_on_one_line(&shown_in_log(value, false, row.described.as_ref()))),
+        }
     };
     // Several values, as they are said: `"Ann", "Bob" or "Cy"`.
     let listed = |values: &[Value]| -> Painted {
@@ -16584,7 +16763,12 @@ fn param_form_lines_with(
             }
             let name = fit_to_width(&named(row).1, name_width);
             let pad = " ".repeat(name_width.saturating_sub(str_width(&name)));
-            let typed = if row.secret { SECRET_DOT.repeat(row.text.chars().count()) } else { row.text.clone() };
+            // A secret is dots, and so is one in an object or a list that
+            // is typed.
+            let typed = match row.secret {
+                true => SECRET_DOT.repeat(row.text.chars().count()),
+                false => typed_with_secrets_hidden(&row.text, row.described.as_ref()),
+            };
             let typed = collapse_newlines_for_log(&typed);
             // A text is drawn in the quotes of the string it is written as.
             // They are not typed and can't be left out: the type says what
@@ -16774,7 +16958,11 @@ fn rows_above_when_folded(widths: &[usize], line: usize, column: usize, width: u
 /// field. On the last field the form ends, when every field that has a
 /// value holds. A member of an object is not checked alone: an object is
 /// written whole, when the form has ended.
-fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value) -> Checked) -> io::Result<FormEnd> {
+///
+/// `check` is asked with `false` too, for an object or a list that stands
+/// in a field, as far as it is typed: it is then not written, only asked
+/// about, so that what is said of the row says where a secret is in it.
+fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &Value, bool) -> Checked) -> io::Result<FormEnd> {
     let asked: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked()).collect();
     // The cursor starts on the first field, filled in or not: a value that
     // was suggested is there to be confirmed, not to be passed over.
@@ -16800,7 +16988,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
     // of its field flashes.
     let mut flash: Option<Instant> = None;
     // Confirm the value of a field: whether the form may go on from it.
-    let mut confirm = |rows: &mut [ParamRow], at: usize, flash: &mut Option<Instant>| -> bool {
+    let confirm = |check: &mut dyn FnMut(&mut ParamRow, &Value, bool) -> Checked, rows: &mut [ParamRow], at: usize, flash: &mut Option<Instant>| -> bool {
         rows[at].changed = false;
         // What can't be the value of the field is not sent.
         if let Some(why) = rows[at].held_back() {
@@ -16814,7 +17002,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
             return true;
         }
         let row = &mut rows[at];
-        match check(row, &value) {
+        match check(row, &value, true) {
             Checked::Holds => {
                 (row.checked, row.rejected, row.note) = (Some(value), None, None);
                 return true;
@@ -16830,6 +17018,14 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
         false
     };
     let end = loop {
+        // An object or a list that stands in the field, as far as it is
+        // typed: what it holds is asked of the API, where that is not said
+        // yet, before it is drawn. A secret in it is not shown.
+        let row = &mut rows[chosen];
+        let stands = row.value().filter(is_compound).or_else(|| typed_so_far(&row.text).filter(|_| !row.textual));
+        if let Some(value) = stands.filter(|value| !row.secret && !describes_all_of(row.described.as_ref(), value)) {
+            check(row, &value, false);
+        }
         let (width, height) = terminal::size().unwrap_or((80, 24));
         let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, flash);
         // A terminal that was made narrower has folded the lines that no
@@ -16878,7 +17074,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                     KeyCode::Char('c') if ctrl => break Ok(FormEnd::Quit),
                     KeyCode::Esc => break Ok(FormEnd::GaveUp),
                     KeyCode::Enter => {
-                        if !confirm(rows, chosen, &mut flash) {
+                        if !confirm(check, rows, chosen, &mut flash) {
                             // The cursor stays in the field that is wrong.
                         } else if place + 1 < asked.len() {
                             chosen = asked[place + 1];
@@ -16886,7 +17082,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                             // A field that was passed with the arrows was
                             // not confirmed: the first that is wrong is
                             // where the cursor goes.
-                            match asked.iter().copied().find(|at| !confirm(rows, *at, &mut flash)) {
+                            match asked.iter().copied().find(|at| !confirm(check, rows, *at, &mut flash)) {
                                 Some(wrong) => chosen = wrong,
                                 None => break Ok(FormEnd::Write),
                             }
@@ -16900,7 +17096,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
                     // confirmed with the last field.
                     KeyCode::Up | KeyCode::Down => {
                         if rows[chosen].changed {
-                            confirm(rows, chosen, &mut flash);
+                            confirm(check, rows, chosen, &mut flash);
                         }
                         flash = None;
                         let step = if key.code == KeyCode::Up { asked.len() - 1 } else { 1 };
@@ -40998,6 +41194,73 @@ PUT /flags/open true   > /tmp/f.json
         // A list at the top is described through its element.
         let list = json!({"type": "thing[]", "members": {"key": {"type": "secret"}}});
         assert_eq!(shown_in_log(&json!([{"key": "k"}]), false, Some(&list)), json!([{"key": "********"}]));
+    }
+
+    /// A secret in an object or a list that is typed in the form is dots,
+    /// a character for a character, also while the value is not whole. A
+    /// key, a `null` and what is no secret are as they are typed.
+    #[test]
+    fn a_secret_in_what_is_typed_is_dots() {
+        let of = json!({ "type": "thing", "members": {
+            "name": { "type": "string" },
+            "hidden": { "type": "secret?" },
+            "pin": { "type": "secret" },
+            "inner": { "type": "inner", "members": { "hidden": { "type": "secret" } } },
+            "list": { "type": "inner[]?", "members": { "hidden": { "type": "secret" } } },
+            "keyed": { "type": "keyed", "additionals": { "key": { "type": "string" }, "value": { "type": "secret" } } },
+        } });
+        let shown = |typed: &str| typed_with_secrets_hidden(typed, Some(&of));
+        assert_eq!(shown(r#"{"name": "Ann", "hidden": "s3"}"#), r#"{"name": "Ann", "hidden": "••"}"#);
+        // Not whole yet: a string that is open, and a member with no value.
+        assert_eq!(shown(r#"{"hidden":"s3"#), r#"{"hidden":"••"#);
+        assert_eq!(shown(r#"{"hidden":"#), r#"{"hidden":"#);
+        // An escape is a character for a character.
+        assert_eq!(shown(r#"{"hidden":"a\"b","name":"x"}"#), r#"{"hidden":"••••","name":"x"}"#);
+        // A number is one, and a `null` is not: it clears the member.
+        assert_eq!(shown(r#"{"pin":1234,"hidden":null}"#), r#"{"pin":••••,"hidden":null}"#);
+        // At any depth: an object, each element of a list, an entry of a map.
+        assert_eq!(shown(r#"{"inner":{"hidden":"a","n":1}}"#), r#"{"inner":{"hidden":"•","n":1}}"#);
+        assert_eq!(shown(r#"{"list":[{"hidden":"a"},{"hidden":"bc"}]}"#), r#"{"list":[{"hidden":"•"},{"hidden":"••"}]}"#);
+        assert_eq!(shown(r#"{"keyed":{"hidden":"a","b":"cd"}}"#), r#"{"keyed":{"hidden":"•","b":"••"}}"#);
+        // A member that is a secret and is given an object: all of it.
+        assert_eq!(shown(r#"{"hidden":{"a":"b","c":[1]}}"#), r#"{"hidden":{"a":"•","c":[•]}}"#);
+        // A key named as a secret is, and a member nothing is said of, are
+        // as they are, and so is what is no object or list.
+        assert_eq!(shown(r#"{"name":"hidden","other":{"hidden":"a"}}"#), r#"{"name":"hidden","other":{"hidden":"a"}}"#);
+        assert_eq!(shown("plain text"), "plain text");
+        assert_eq!(typed_with_secrets_hidden(r#"{"hidden":"a"}"#, None), r#"{"hidden":"a"}"#);
+        // Every character has one in its place.
+        let typed = r#"{"hidden":"åäö", "list":[{"hidden":"x"#;
+        assert_eq!(shown(typed).chars().count(), typed.chars().count());
+    }
+
+    /// What is being typed is read as the object it will be, so that what
+    /// its members hold can be asked before a secret is typed in one.
+    #[test]
+    fn what_is_typed_so_far_is_read_as_what_it_will_be() {
+        assert_eq!(typed_so_far(r#"{"a":1,"creds":[{"#), Some(json!({ "a": 1, "creds": [{}] })));
+        assert_eq!(typed_so_far(r#"{"a":1,"creds":[{"user":"u"#), Some(json!({ "a": 1, "creds": [{ "user": "u" }] })));
+        assert_eq!(typed_so_far(r#"{"a":1,"inner":"#), Some(json!({ "a": 1, "inner": null })));
+        assert_eq!(typed_so_far(r#"{"a":1,"inner""#), Some(json!({ "a": 1, "inner": null })));
+        assert_eq!(typed_so_far(r#"{"a":1, "#), Some(json!({ "a": 1 })));
+        assert_eq!(typed_so_far(r#"[{"a":"x\"#), Some(json!([{ "a": "x" }])));
+        assert_eq!(typed_so_far(r#"{"a":"}"#), Some(json!({ "a": "}" })));
+        assert_eq!(typed_so_far(r#"{"a":tr"#), None);
+        assert_eq!(typed_so_far("text"), None);
+        assert_eq!(typed_so_far(""), None);
+    }
+
+    /// Only a value that may hold other values is asked about for what it
+    /// holds: a type that is not known may, and a text or a number does not.
+    #[test]
+    fn a_type_of_one_value_holds_no_parts() {
+        for kind in ["string", "strict string?", "secret?", "number?", "boolean", "string[]?", "'Active' or 'Inactive'", "date?", "secret[]"] {
+            assert!(!may_hold_parts(Some(kind)), "{kind}");
+        }
+        for kind in ["thing", "dynamic", "assigned local credentials", "inner[]?", "api version info"] {
+            assert!(may_hold_parts(Some(kind)), "{kind}");
+        }
+        assert!(may_hold_parts(None));
     }
 
     /// A description says enough of a value when it says what every object

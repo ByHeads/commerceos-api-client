@@ -1744,6 +1744,14 @@ api -m params.json PUT /assert @asserts.json
   what is typed drawn as the mask or as dots. The mask has no colour of a
   value; a `null` has the colour it has for every field. The mask itself
   is never filled in or suggested.
+  - **A secret in an object or a list that is typed is dots where it
+    stands** (`{"user": "u1", "password": "•••••••"}`), at any depth, and
+    the mask in what is said of the field. It is so while the value is
+    being typed, before it is whole. What such a value holds is the API's
+    to say: for a field whose type may hold other values `GET
+    <path>~metadata` is asked when the form opens, and at a member that
+    holds records of their own when that member is opened. A member the
+    API does not know is shown as it is typed.
 - **A secret that is written from the parameters file is the mask in the
   log of its write** (`PUT <path> "********"`), also where the path holds
   nothing yet. The server gets the value as it is.
@@ -1822,6 +1830,8 @@ api -m params.json PUT /assert @asserts.json
   - **A secret is not saved**: it is asked for on every run. `--save-secrets`
     saves it too, in plain text, and is an error without a parameters file.
     Keep such a file out of the repository.
+  - **Neither is an object or a list that holds a secret**: it is not saved
+    in part, and counts as one secret that was not saved.
   - What is saved is the value that was typed or confirmed. A suggestion
     that came from a `@resolveValue` is saved as the value it answered
     that day, and is what later runs write.

@@ -550,7 +550,9 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
         failure.insert("was".into(), was);
         failure.insert("expected".into(), expected.into());
         if path.contains("typed") {
-            failure.insert("type".into(), param_type(path.rsplit('/').next().unwrap_or("")).into());
+            // One named `whole` is an object.
+            let member = path.rsplit('/').next().unwrap_or("");
+            failure.insert("type".into(), if member.contains("whole") { "thing" } else { param_type(member) }.into());
         }
         // What a later API says of a value it asks for.
         if path.contains("told") {
@@ -14888,6 +14890,73 @@ fn param_mode_shows_nothing_of_a_secret() {
     let shown = pty::plain(&term.screen);
     assert!(!shown.contains("PUT api/"), "{shown}");
     assert!(!shown.contains("s3") && !term.screen.contains("hunter2\x1b"), "{shown}");
+}
+
+/// A secret in an object that is typed in the form is dots where it stands,
+/// in the field and in what is said of it, and the object is not saved to
+/// the parameters file without `--save-secrets`. What the object holds is
+/// the API's to say: the failure says the type of its path (`typed`) or
+/// nothing (`x`), and `creds`, records of their own, are said at their own
+/// path, which is asked when the object stands in the field whole.
+#[cfg(unix)]
+#[test]
+fn param_mode_hides_a_secret_in_an_object_that_is_typed() {
+    let whole = r#"{"name":"Ann","hidden":"hunter2","inner":{"hidden":"hunter3","n":1},"creds":[{"user":"u1","password":"hunter4"}]}"#;
+    let dots = r#"{"name":"Ann","hidden":"•••••••","inner":{"hidden":"•••••••","n":1},"creds":[{"user":"u1","password":"•••••••"}]}"#;
+    for (path, save) in [("param/typed/whole", false), ("param/x/whole", false), ("param/typed/whole", true)] {
+        let server = RecordingServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let asserted = format!(r#"PUT /assert {{"api/v1/{path}":{{"is not":null}},"api/v1/param/typed/name":{{"is not":null}}}}"#);
+        std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+        std::fs::write(d.join("params.json"), "").unwrap();
+        let mut args = vec!["-s", "-m", "params.json", "p.api"];
+        if save {
+            args.insert(1, "--save-secrets");
+        }
+        let mut term = open_param_form(&server, d, &args, 160, 30);
+        // While it is typed, a secret the description of the path says of
+        // is dots already: the object need not be whole.
+        term.send(br#"{"name":"Ann","hidden":"hunt"#);
+        term.pump(Duration::from_millis(300));
+        assert_eq!(param_typed(&param_form(&term, 160), "whole"), r#"{"name":"Ann","hidden":"••••"#, "{path}");
+        term.send(&whole.as_bytes()[r#"{"name":"Ann","hidden":"hunt"#.len()..]);
+        term.pump(Duration::from_millis(400));
+        assert_eq!(param_typed(&param_form(&term, 160), "whole"), dots, "{path}");
+        // (`name` is asked for what it is: its failure has no description.)
+        assert_eq!(server.described(), [format!("/{path}"), "/param/typed/name".to_string(), format!("/{path}/creds")], "{path}");
+        term.send(b"\rAnn\r");
+        assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+        let sent = without_checks(server.take(), &asserted);
+        assert_eq!(sent[1], format!("PUT /{path} {whole}"), "{path}");
+        let shown = pty::plain(&term.screen);
+        assert!(!shown.contains("hunter"), "{path}\n{shown}");
+        let saved = std::fs::read_to_string(d.join("params.json")).unwrap();
+        match save {
+            true => {
+                assert!(saved.contains("hunter2") && saved.contains("hunter4") && saved.contains("param/typed/name"), "{saved}");
+                assert!(shown.contains("> params.json (2 values)"), "{shown}");
+            }
+            false => {
+                assert_eq!(saved, "{\n  \"api/v1/param/typed/name\": \"Ann\"\n}\n", "{path}");
+                assert!(shown.contains("> params.json (1 value; 1 secret not saved, see --save-secrets)"), "{path}\n{shown}");
+            }
+        }
+    }
+
+    // What is said of the field: a secret in what the object was, and in
+    // what it needs to be, is the mask.
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("p.api"), "PUT /assert {\"api/v1/param/typed/whole\":{\"is in\":[{\"name\":\"Ann\",\"hidden\":\"hunter2\"}]}}\n").unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "p.api"], 160, 30);
+    let form = param_form(&term, 160);
+    assert_eq!(param_typed(&form, "whole"), r#"{"name": "Ann", "hidden": "•••••••"}"#, "{form:#?}");
+    assert!(form.iter().any(|line| line.starts_with("was null, ") && line.ends_with(r#"{"name": "Ann", "hidden": "********"}"#)), "{form:#?}");
+    assert!(!pty::plain(&term.screen).contains("hunter"), "{}", term.screen);
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
 }
 
 /// What is typed in the form and taken by the server is saved to the
