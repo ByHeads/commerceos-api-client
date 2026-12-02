@@ -2294,6 +2294,7 @@ Run it: `api -s workshop.api`.
 - **A text file as a body** → `PUT /templates/x/text @template.txt` sends the file as it is, and a text that is no JSON is answered with a parse error. Send it as a string: `@template.txt~string`.
 - **A text read back with quotes around it** → `GET /templates/x/text > template.receipt` writes the JSON string, `"line 1\nline 2"`. Ask for plain text with `.txt` behind the path: `GET /templates/x/text.txt > template.receipt`. Naming the outfile `.txt` does not do it.
 - **`GET /people.txt`** → `406 not acceptable`: plain text is answered for a string only.
+- **A text sent to an id nothing has** → `PUT /templates/com.foo.id=<a mistyped id>/text @file~string` answers `200` and creates a template that holds the text and nothing else. A mistyped id is no error. A file that sends texts asserts something else of each template afterwards (`"api/v1/templates/com.foo.id=123/name": { "is not": null }`), which a template made by the typo fails.
 - **A text read back one byte longer than it was sent** → the server ends every answer in a newline, so a text that has none at its end is read back with one. End the file in a newline and it is read back as it is.
 - **Trailing comma in JSON** → server returns 500 with a parse error. JSON is strict; don't trail commas in objects/arrays.
 - **A `#` with a blank in front, outside a string** → a comment from there to the end of the line (`GET /x # note`). A body that is not JSON and holds ` #` (`PUT /x a # b`) loses what follows; quote it (`"a # b"`) or send it as an `@file`.

@@ -542,6 +542,57 @@ fn every_kind_of_body_in_an_imported_file_is_read_from_the_import() {
     }
 }
 
+/// `@file~string` in an imported file reads the file next to the imported
+/// file, as every other `@file` there does, from a directory and from a
+/// repository: not a file of that name in the working directory. The text
+/// is one JSON string, every character in it, and a text of a few megabytes
+/// is sent whole. One that points out of the import is refused.
+#[test]
+fn a_file_sent_as_a_string_from_an_imported_file_is_read_from_the_import() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    let receipt = "Kvitto \"{{name}}\"\r\n\t\u{c5}\u{e4}\u{f6} \\ slut\n";
+    // Some three megabytes, with what a string escapes in every line.
+    let large: String = (0..40_000).map(|n| format!("rad {n}: \"citat\" \\ och \u{e5}\u{e4}\u{f6}\tslut p\u{e5} en l\u{e5}ng rad av text som fyller ut\n")).collect();
+    assert!(large.len() > 3_000_000, "{}", large.len());
+    let texts = "PUT /templates/com.x.id=1/text @texts/t.receipt~string\nPUT /templates/com.x.id=2/text @texts/large.html~string\n";
+    let files: Vec<(&str, &[u8])> = vec![
+        ("seeds/texts.api", texts.as_bytes()),
+        ("seeds/texts/t.receipt", receipt.as_bytes()),
+        ("seeds/texts/large.html", large.as_bytes()),
+        ("seeds/out.api", b"PUT /templates/com.x.id=3/text @../../outside.receipt~string\n"),
+    ];
+    // A file of the same name in the working directory must not be the one sent.
+    std::fs::create_dir_all(dir.join("texts")).unwrap();
+    std::fs::write(dir.join("texts/t.receipt"), "local").unwrap();
+    std::fs::write(dir.join("outside.receipt"), "outside").unwrap();
+    for (name, contents) in &files {
+        let path = dir.join("libdir").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    commit(&dir.join("text-repo"), &files, Some("1.0"));
+    let kinds = [
+        ("dir", "import dir lib { \"path\": \"libdir\" }".to_string()),
+        ("git", format!("import git lib {{ \"url\": \"{}\", \"ref\": \"1.0\" }}", repo_url(&dir.join("text-repo")))),
+    ];
+    for (kind, import) in kinds {
+        let ran = run_batch(&dir, server.port, "-s", &format!("{import}\nlib/seeds/texts.api\n"));
+        assert!(ran.ok, "{kind}: {}", ran.stderr);
+        let sent = server.api_requests();
+        assert_eq!(sent.len(), 2, "{kind}");
+        assert_eq!(sent[0], format!("PUT /templates/com.x.id=1/text {}", serde_json::Value::from(receipt)), "{kind}");
+        let body = sent[1].strip_prefix("PUT /templates/com.x.id=2/text ").unwrap_or_else(|| panic!("{kind}: {:.80}", sent[1]));
+        assert!(serde_json::from_str::<String>(body).ok().as_deref() == Some(large.as_str()), "{kind}: {} bytes arrived", body.len());
+        // The log names the file as its line does.
+        assert!(ran.stdout.contains("PUT /templates/com.x.id=2/text @texts/large.html~string\n"), "{kind}: {:.400}", ran.stdout);
+
+        let ran = run_batch(&dir, server.port, "-s", &format!("{import}\nlib/seeds/out.api\n"));
+        assert!(!ran.ok && ran.stderr.contains("`@../../outside.receipt` must be a relative path inside the import"), "{kind}: {}", ran.stderr);
+        assert_eq!(server.api_requests(), Vec::<String>::new(), "{kind}");
+    }
+}
+
 /// The path of an import is the client's own and is read as it is: only what
 /// a line of the imported file wrote is a pattern. A directory, or a cache,
 /// whose name holds `?`, `*` or `[` (as every canonical path on Windows
