@@ -35,8 +35,11 @@ serde = { version = "1", features = ["derive"] }
 # holds the values it came with, not the nearest `f64`.
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 
-# Terminal handling
-crossterm = "0.27"
+# Terminal handling. `use-dev-tty`: the keys are read from the terminal when
+# stdin is something else (`api -sm seed.api < /dev/null`, `api -sm -`), as
+# the form of `-m` reads them. Without it crossterm waits for `/dev/tty` with
+# kqueue, which macOS does not have for that device, and no key is read.
+crossterm = { version = "0.27", features = ["use-dev-tty"] }
 
 # Display width of a character in terminal columns (CJK and most emoji take
 # two, a combining mark none), for everything the prompt lays out. Pure Rust.

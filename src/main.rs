@@ -16611,6 +16611,13 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&ParamRow, &Value
     // The cursor starts on the first field, filled in or not: a value that
     // was suggested is there to be confirmed, not to be passed over.
     let mut chosen = asked[0];
+    // A form whose keys can't be read is not drawn: there is a terminal to
+    // draw on, and on some platform it may still be one that no key is read
+    // from while stdin is something else.
+    event::poll(Duration::ZERO).map_err(|e| match io::stdin().is_terminal() {
+        true => e,
+        false => io::Error::new(e.kind(), format!("stdin is not the terminal, and no key can be read from the terminal itself ({})", e)),
+    })?;
     let _colour = ForStderr::new();
     let mut screen = io::stderr();
     let was_raw = terminal::is_raw_mode_enabled().unwrap_or(false);

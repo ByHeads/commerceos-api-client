@@ -4698,7 +4698,20 @@ mod pty {
         }
 
         /// The prompt in a terminal `cols` wide and `rows` high.
-        pub fn open_with(mut cmd: std::process::Command, cols: u16, rows: u16) -> Self {
+        pub fn open_with(cmd: std::process::Command, cols: u16, rows: u16) -> Self {
+            Self::open_on(cmd, cols, rows, 0)
+        }
+
+        /// The client with the terminal as its controlling terminal, its
+        /// stdout and its stderr, and with the stdin `cmd` has: `/dev/null`,
+        /// a file. That is `api … < file` typed at a shell.
+        pub fn open_beside_stdin(cmd: std::process::Command, cols: u16, rows: u16) -> Self {
+            Self::open_on(cmd, cols, rows, 1)
+        }
+
+        /// The terminal as every standard stream of the client from
+        /// `first` on.
+        fn open_on(mut cmd: std::process::Command, cols: u16, rows: u16, first: i32) -> Self {
             let (mut master, mut slave) = (0, 0);
             let mut size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
             let rc = unsafe {
@@ -4709,7 +4722,7 @@ mod pty {
                 cmd.pre_exec(move || {
                     libc::setsid();
                     libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-                    for fd in 0..3 {
+                    for fd in first..3 {
                         libc::dup2(slave, fd);
                     }
                     libc::close(slave);
@@ -14080,6 +14093,45 @@ fn param_run_ended(term: &mut pty::Prompt) -> Option<bool> {
     }
     term.pump(Duration::from_millis(100));
     ended
+}
+
+/// The form reads its keys from the terminal, whatever stdin is: `/dev/null`,
+/// as under `< /dev/null`, or the program itself (`api -sm - < p.api`). On
+/// macOS the keys could not be read then, and the form was drawn and given
+/// up on at once with `Failed to initialize input reader`.
+#[cfg(unix)]
+#[test]
+fn param_mode_reads_its_keys_from_the_terminal_whatever_stdin_is() {
+    let asserted = r#"PUT /assert {"api/v1/param/x/name":{"is":"Johnny"},"api/v1/param/x/age":{"is not":null}}"#;
+    for program_on_stdin in [false, true] {
+        let server = RecordingServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+        let mut cmd = api(server.port, d);
+        if program_on_stdin {
+            cmd.args(["-s", "-m", "-"]).stdin(std::fs::File::open(d.join("p.api")).unwrap());
+        } else {
+            cmd.args(["-s", "-m", "p.api"]);
+        }
+        let mut term = pty::Prompt::open_beside_stdin(cmd, 100, 30);
+        term.wait_for("to move", Duration::from_secs(10));
+        term.pump(Duration::from_millis(200));
+        assert!(!term.screen.contains("could not ask"), "{}", term.screen);
+        // The suggestion of the first field is confirmed, and a value is
+        // typed for the second: both keys and text arrive.
+        term.send(b"\r");
+        param_seen(&mut term, &server, 3);
+        term.send(b"42\r");
+        assert_eq!(param_run_ended(&mut term), Some(true), "stdin the program: {program_on_stdin}\n{}", term.screen);
+        let sent = server.take();
+        assert!(sent.contains(&"PUT /param/x/name \"Johnny\"".to_string()) && sent.contains(&"PUT /param/x/age 42".to_string()), "{sent:#?}");
+        assert_eq!(sent.last().map(String::as_str), Some("GET /after"), "{sent:#?}");
+        let shown = pty::rows(&term.screen, 100).join("\n");
+        assert!(shown.contains("└─HTTP/1.1 200 OK") && !shown.contains("409") && !shown.contains("could not ask"), "{shown}");
+        // The terminal is as the shell had it.
+        assert!(term.is_cooked(), "{}", term.screen);
+    }
 }
 
 /// Wait until the server has seen `count` requests.
