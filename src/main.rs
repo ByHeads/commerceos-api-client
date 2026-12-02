@@ -15241,6 +15241,14 @@ struct ParamRow {
     picked: Option<usize>,
     /// The value is a secret: nothing of it is shown.
     secret: bool,
+    /// The type of the value, where the failed assertion names it (`"type"`,
+    /// as `~metadata` of the path would). A failure of a server from before
+    /// that has none, and so has a path that has no type.
+    kind: Option<String>,
+    /// What the members of the value are, by their names (`"members"` of the
+    /// failed assertion or of `~metadata`, each with its `type`): a member
+    /// that is a secret is not shown where an object is written whole.
+    members: Option<Value>,
     /// The value is a text (its type is a string): what is typed is that
     /// text, also where it could be read as JSON (`42`, `true`).
     textual: bool,
@@ -15297,6 +15305,33 @@ fn directive_in(value: &Value) -> Option<&'static str> {
     }
 }
 
+/// Whether a type, as `~metadata` and a failed assertion name it, is that
+/// of a secret (`secret`, `secret?`).
+fn is_secret_type(kind: &str) -> bool {
+    kind.to_ascii_lowercase().contains("secret")
+}
+
+/// A value as the log shows it: a secret is the mask, and so is each member
+/// of an object whose type is one, at any depth `members` describes. A
+/// `null` is no secret: it is what clears a member.
+fn shown_in_log(value: &Value, secret: bool, members: Option<&Value>) -> Value {
+    if secret && !value.is_null() {
+        return Value::String(MASKED_VALUES[0].to_string());
+    }
+    match (value, members.and_then(Value::as_object)) {
+        (Value::Object(of), Some(types)) => Value::Object(
+            of.iter()
+                .map(|(name, value)| {
+                    let member = types.get(name);
+                    let secret = member.and_then(|member| member.get("type")).and_then(Value::as_str).is_some_and(is_secret_type);
+                    (name.clone(), shown_in_log(value, secret, member.and_then(|member| member.get("members"))))
+                })
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
 fn is_masked(value: &Value) -> bool {
     matches!(value, Value::String(text) if MASKED_VALUES.contains(&text.as_str()))
 }
@@ -15327,6 +15362,32 @@ fn is_writable_path(path: &str) -> bool {
 impl ParamRow {
     fn is_asked(&self) -> bool {
         self.message.is_none() && is_writable_path(&self.path)
+    }
+
+    /// Read the value as its type says (`kind`, as `~metadata` and a failed
+    /// assertion name it): a text is taken as typed, a list as the JSON
+    /// array it is, and a secret is not shown. A type of a few values offers
+    /// them, where the assertion does not say what the value is to be.
+    fn typed_as(&mut self, kind: &str) {
+        let lower = kind.to_ascii_lowercase();
+        self.secret |= is_secret_type(kind);
+        // A text, or one of a few: the literals of an enum are strings.
+        let literals = type_alternatives(kind);
+        // A list of texts is no text: it is typed as the JSON array it is.
+        self.list = lower.trim_end_matches('?').trim_end_matches(" or null").trim_end().ends_with("[]");
+        self.textual = (lower.contains("string") && !lower.contains('[')) || literals.first().is_some_and(Value::is_string);
+        let chosen_for_it = self.expected.iter().any(|(key, _)| key == "is" || key == "is in");
+        if !self.secret && !chosen_for_it {
+            self.can_be = literals.iter().filter(|value| !self.rules_out(value)).cloned().collect();
+            self.offer(literals);
+            if self.picked.is_none() && self.text.is_empty() && self.suggestions.len() == 1 {
+                self.pick(0);
+            }
+        }
+        // The suggestion that is filled in is typed as its type is read.
+        if let Some(at) = self.picked {
+            self.pick(at);
+        }
     }
 
     /// The path of the value itself: where its metadata is read, and what a
@@ -15544,7 +15605,10 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
     let said = |description: Option<&Value>| {
         description.and_then(Value::as_str).map(markdown_as_text).filter(|text| !text.is_empty())
     };
-    let row = |path: &str, member: Option<&str>, was: Option<Value>, expected: Vec<(String, Value)>, message: Option<String>, suggested: Vec<Value>, description: Option<String>| {
+    // `described` is what the failure says the value is: its `type`, and
+    // its `members` where it has some.
+    let row = |path: &str, member: Option<&str>, was: Option<Value>, expected: Vec<(String, Value)>, message: Option<String>, suggested: Vec<Value>, description: Option<String>, described: Option<&Value>| {
+        let kind = described.and_then(|of| of.get("type")).and_then(Value::as_str).map(str::trim).filter(|kind| !kind.is_empty());
         let secret = was.as_ref().is_some_and(is_masked)
             || expected.iter().any(|(_, value)| is_masked(value))
             || suggested.iter().any(is_masked);
@@ -15558,6 +15622,8 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             can_be: Vec::new(),
             picked: None,
             secret,
+            kind: kind.map(str::to_string),
+            members: described.and_then(|of| of.get("members")).filter(|members| members.is_object()).cloned(),
             textual: false,
             list: false,
             description,
@@ -15586,6 +15652,10 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
         // else the first alternative of an `is in`.
         if !row.suggestions.is_empty() {
             row.pick(0);
+        }
+        // The value is read as the failure says its type is.
+        if let Some(kind) = kind {
+            row.typed_as(kind);
         }
         row
     };
@@ -15616,7 +15686,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             _ => None,
         };
         let Some(wanted) = wanted else {
-            rows.push(row(path, None, was, expected, message, suggested, said(failure.get("description"))));
+            rows.push(row(path, None, was, expected, message, suggested, said(failure.get("description")), Some(failure)));
             continue;
         };
         // `was` holds the members the expectation names. The ones that are
@@ -15632,7 +15702,8 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             let of_member: Vec<Value> = suggested.iter().filter_map(|value| value.get(member.as_str()).cloned()).collect();
             // What is said of the object is not said of each of its members.
             let description = said(failure.get("description").and_then(|by_member| by_member.get(member.as_str())));
-            rows.push(row(path, Some(member), there(member), vec![("is".to_string(), wanted[member].clone())], None, of_member, description));
+            let described = failure.get("members").and_then(|members| members.get(member.as_str()));
+            rows.push(row(path, Some(member), there(member), vec![("is".to_string(), wanted[member].clone())], None, of_member, description, described));
         }
     }
     Some(rows)
@@ -15739,47 +15810,28 @@ fn check_parameter(config: &mut Config, sent: &[Map<String, Value>], row: &Param
     }
 }
 
-/// Ask the API what each value that is asked for is (`GET <path>~metadata`):
-/// its description is what the form says of it, where the failed
-/// assertion had none, and its type says how what is typed is read. A text is taken as typed, and a secret is not
-/// shown. A path without metadata is asked for as it is.
-fn describe_parameters(config: &mut Config, rows: &mut [ParamRow]) {
-    for row in rows.iter_mut().filter(|row| row.is_asked()) {
+/// Ask the API what the values of `which` rows are (`GET <path>~metadata`),
+/// for what the failed assertion did not say of them: the description is
+/// what the form says of a value, and the type says how what is typed is
+/// read and whether it is a secret, which is not shown, in the form or in
+/// the log of its write. A path without metadata is left as it is.
+fn describe_parameters(config: &mut Config, rows: &mut [ParamRow], which: &[usize]) {
+    for at in which {
+        let row = &mut rows[*at];
         // Read as a poll is: nothing of it is printed, and it is no request
         // of the run for `-f` to stop at.
-        let quiet = config.quiet;
-        config.quiet = true;
-        config.last_response = None;
-        run_non_interactive(config, "GET", &format!("{}~metadata", row.value_path()), "");
-        config.quiet = quiet;
-        let Some((200..=299, body)) = config.last_response.take() else { continue };
+        let Some((200..=299, body)) = form_request(config, "GET", &format!("{}~metadata", row.value_path()), "") else { continue };
         let Ok(metadata) = serde_json::from_str::<Value>(&body) else { continue };
         let text = |key: &str| metadata.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
         // What the assertion said of the value comes first.
         if row.description.is_none() {
             row.description = text("description").map(markdown_as_text).filter(|text| !text.is_empty());
         }
-        let kind = text("type").unwrap_or("").to_ascii_lowercase();
-        row.secret |= kind.contains("secret");
-        // A text, or one of a few: the literals of an enum are strings.
-        let literals = type_alternatives(text("type").unwrap_or(""));
-        // A list of texts is no text: it is typed as the JSON array it is.
-        row.list = kind.trim_end_matches('?').trim_end_matches(" or null").trim_end().ends_with("[]");
-        row.textual = (kind.contains("string") && !kind.contains('[')) || literals.first().is_some_and(Value::is_string);
-        // A type of a few values offers them, where the assertion does not
-        // say what the value is to be.
-        let chosen_for_it = row.expected.iter().any(|(key, _)| key == "is" || key == "is in");
-        if !row.secret && !chosen_for_it {
-            let of_type = type_alternatives(text("type").unwrap_or(""));
-            row.can_be = of_type.iter().filter(|value| !row.rules_out(value)).cloned().collect();
-            row.offer(of_type);
-            if row.picked.is_none() && row.text.is_empty() && row.suggestions.len() == 1 {
-                row.pick(0);
-            }
+        if row.members.is_none() {
+            row.members = metadata.get("members").filter(|members| members.is_object()).cloned();
         }
-        // The suggestion that is filled in is typed as its type is read.
-        if let Some(at) = row.picked {
-            row.pick(at);
+        if row.kind.is_none() {
+            row.typed_as(text("type").unwrap_or(""));
         }
     }
 }
@@ -15826,7 +15878,7 @@ struct ParamWrite {
 fn param_writes(values: Vec<(&ParamRow, Value)>) -> Vec<ParamWrite> {
     let mut writes: Vec<ParamWrite> = Vec::new();
     for (row, value) in values {
-        let shown = if row.secret { Value::String(MASKED_VALUES[0].to_string()) } else { value.clone() };
+        let shown = shown_in_log(&value, row.secret, row.members.as_ref());
         let Some(member) = &row.member else {
             writes.push(ParamWrite { path: row.path.clone(), body: value, shown, values: vec![row.value_path()] });
             continue;
@@ -15904,6 +15956,24 @@ fn answer_failed_assertion(
             given.push((at, value));
         }
     }
+    // A value of the file is logged as the request it is, and a secret is
+    // not to be in the log. A failure says the type of its path. One of a
+    // server from before that does not, and neither says what the members
+    // of an object are that is written whole: the API is asked, before the
+    // write. A path it has no answer for is logged as it is.
+    let undescribed: Vec<usize> = given
+        .iter()
+        .filter(|(at, value)| {
+            let row = &rows[*at];
+            !row.secret && (row.kind.is_none() || (value.is_object() && row.members.is_none() && directive_in(value).is_none()))
+        })
+        .map(|(at, _)| *at)
+        .collect();
+    if !undescribed.is_empty() {
+        config.param = Some(mode);
+        describe_parameters(config, &mut rows, &undescribed);
+        mode = config.param.take().unwrap_or_default();
+    }
     let mut writes = param_writes(given.into_iter().map(|(at, value)| (&rows[at], value)).collect());
     // What was typed, by the path of the value itself: it is saved to the
     // parameters file once its write is taken.
@@ -15919,7 +15989,10 @@ fn answer_failed_assertion(
     let asks = writes.is_empty() && rows.iter().any(ParamRow::is_asked) && io::stderr().is_terminal() && terminal_can_answer();
     if asks {
         config.param = Some(mode);
-        describe_parameters(config, &mut rows);
+        // What the failure did not say of a value: its type, where the
+        // server is from before a failure named it, and what it is.
+        let undescribed: Vec<usize> = (0..rows.len()).filter(|at| rows[*at].is_asked() && (rows[*at].kind.is_none() || rows[*at].description.is_none())).collect();
+        describe_parameters(config, &mut rows, &undescribed);
         mode = config.param.take().unwrap_or_default();
         // A value is written and asserted when it is confirmed. What the
         // form sends is not in the log: the form and the assertion it
@@ -40750,6 +40823,70 @@ PUT /flags/open true   > /tmp/f.json
             }
         }
     }"#;
+
+    /// A failed assertion says the type of its path, and of the members of
+    /// an object it asserts: a secret is known for one before anything is
+    /// written, also where the path holds nothing.
+    #[test]
+    fn failed_parameters_reads_the_type_a_failure_says() {
+        let rows = failed_parameters(
+            r#"{"@type":"failed assertion","failures":{
+                "api/v1/config/x/privateKey":{"was":null,"expected":{"is not":null},"type":"secret?"},
+                "api/v1/config/x/tags":{"was":null,"expected":{"is not":null},"type":"string[]"},
+                "api/v1/config/x/state":{"was":null,"expected":{"is not":null},"type":"'On' or 'Off'"},
+                "api/v1/config/x/old":{"was":null,"expected":{"is not":null}},
+                "api/v1/people/com.x.id=1":{"was":{"name":"Ann","password":null},
+                    "expected":{"is":{"name":"Johnny","password":"x","nope":1}},"type":"person",
+                    "members":{"name":{"type":"string"},"password":{"type":"Secret?"}}}
+            }}"#,
+        )
+        .unwrap();
+        let of = |path: &str| rows.iter().find(|row| row.value_path() == path).unwrap();
+        let key = of("api/v1/config/x/privateKey");
+        assert!(key.secret && key.kind.as_deref() == Some("secret?") && key.suggestions.is_empty());
+        assert!(of("api/v1/config/x/tags").list && !of("api/v1/config/x/tags").textual);
+        let state = of("api/v1/config/x/state");
+        assert!(state.textual && !state.secret);
+        assert_eq!(state.can_be, [json!("On"), json!("Off")]);
+        // A failure of a server from before it said the type.
+        let old = of("api/v1/config/x/old");
+        assert!(old.kind.is_none() && !old.secret && !old.textual);
+        // Each member by its own type, and one the failure says nothing of.
+        assert!(of("api/v1/people/com.x.id=1/password").secret && !of("api/v1/people/com.x.id=1/name").secret);
+        assert!(of("api/v1/people/com.x.id=1/name").textual);
+        assert!(of("api/v1/people/com.x.id=1/nope").kind.is_none());
+        // The write of the object: the secret is the mask in what is logged.
+        let writes = param_writes(vec![
+            (of("api/v1/people/com.x.id=1/name"), json!("Johnny")),
+            (of("api/v1/people/com.x.id=1/password"), json!("hunter2")),
+            (key, json!("-----BEGIN PRIVATE KEY-----\n…")),
+        ]);
+        assert_eq!(writes[0].body, json!({"name": "Johnny", "password": "hunter2"}));
+        assert_eq!(writes[0].shown, json!({"name": "Johnny", "password": "********"}));
+        assert_eq!((&writes[1].body, &writes[1].shown), (&json!("-----BEGIN PRIVATE KEY-----\n…"), &json!("********")));
+    }
+
+    /// An object that is written whole is logged with each member that is a
+    /// secret as the mask, at any depth its members are described to.
+    #[test]
+    fn a_value_is_logged_with_its_secrets_masked() {
+        let members = json!({
+            "name": {"type": "string"},
+            "key": {"type": "secret?"},
+            "inner": {"type": "thing", "members": {"key": {"type": "secret"}, "n": {"type": "number"}}}
+        });
+        let value = json!({"name": "Ann", "key": "k1", "inner": {"key": "k2", "n": 1}, "other": {"key": "kept"}, "gone": null});
+        assert_eq!(
+            shown_in_log(&value, false, Some(&members)),
+            json!({"name": "Ann", "key": "********", "inner": {"key": "********", "n": 1}, "other": {"key": "kept"}, "gone": null})
+        );
+        // Nothing is known of its members: it is as it is.
+        assert_eq!(shown_in_log(&value, false, None), value);
+        // A secret is the mask whatever it holds, and a `null` is no secret.
+        assert_eq!(shown_in_log(&json!({"a": 1}), true, None), json!("********"));
+        assert_eq!(shown_in_log(&json!({"key": null}), false, Some(&members)), json!({"key": null}));
+        assert_eq!(shown_in_log(&Value::Null, true, None), Value::Null);
+    }
 
     #[test]
     fn failed_parameters_reads_what_the_server_said_of_each_path() {

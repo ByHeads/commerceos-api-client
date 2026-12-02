@@ -1419,8 +1419,9 @@ PUT /assert {"api/v1/people~count":{"is":3}}
 
   Every assertion holding answers `200` with `null` and the batch goes on. A
   failed one answers `409` `failed assertion`, with an entry per failed path
-  under `failures` (`was`, `expected`, and a `suggestion` where there is
-  one); a request the server can't read answers `400`. `-f` turns both into
+  under `failures` (`was`, `expected`, a `suggestion` where there is one,
+  and the `type` of the path, with `members` for the members of an object
+  that is asserted); a request the server can't read answers `400`. `-f` turns both into
   a stopped batch with that body on stdout.
 - **What an assertion may hold**, beside `is` and `is not`:
 
@@ -1600,6 +1601,13 @@ api -m params.json PUT /assert @asserts.json
     shown (for an object, an object of descriptions by member). Where the
     assertion says nothing, it is the description `GET <path>~metadata`
     answers. A field neither says anything of has no such line.
+  - **What type a value is comes from the failed assertion too**: the
+    `type` of its entry, and for an object that is asserted the `type` of
+    each member under `members`. It says how what is typed is read (a
+    text, a list, one of a few values) and whether it is a secret. A
+    failure without it, of a server from before a failure said the type,
+    leaves that to `GET <path>~metadata` as well. A field whose failure
+    says its type and has a `description` costs no request.
   - **A description is shown as plain text, on one line.** The API writes
     its descriptions in Markdown: a link is its text (`[GDPR](https://…)`
     is `GDPR`), and the marks of emphasis and of code are left out. What
@@ -1734,10 +1742,27 @@ api -m params.json PUT /assert @asserts.json
 - **A secret is not shown.** A value the server masks (`********`), or
   whose type is a secret, has what is there, what is expected of it and
   what is typed drawn as the mask or as dots. The mask has no colour of a
-  value; a `null` has the colour it has for every field. One that is written from the
-  parameters file is the mask in the log of its write (`PUT <path>
-  "********"`). The mask itself is never filled
-  in or suggested.
+  value; a `null` has the colour it has for every field. The mask itself
+  is never filled in or suggested.
+- **A secret that is written from the parameters file is the mask in the
+  log of its write** (`PUT <path> "********"`), also where the path holds
+  nothing yet. The server gets the value as it is.
+  - **Whether a value is a secret is its type's to say**, and the failed
+    assertion says the type of each path it fails on (`"type":
+    "secret?"`). The members of an object that is asserted are masked each
+    by its own type: `PUT <path> {"name":"Ann","password":"********"}`.
+  - **A failure that says no type is asked about**: `GET <path>~metadata`,
+    once for each value of the file that is written, before the write.
+    That is a server from before a failure said the type. The request is
+    not in the log.
+  - **An object the file gives whole for a path** (`"is not": null` on a
+    configuration, and the configuration in the file) is asked about the
+    same way, since the failure does not say what its members are. Each
+    member that is a secret is the mask, at any depth.
+  - **A path the API has no answer for is logged as it is.** So is a
+    value whose type is not a secret: a key in a member that is typed
+    `string` is in the log. Keep the log of such a run as you keep the
+    parameters file.
 - **A value of the parameters file is logged as the request it is**, in
   front of the assertion it was written for. That is what a run without a
   terminal leaves to read. What is typed in the form is not logged (above).

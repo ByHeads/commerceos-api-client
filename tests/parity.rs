@@ -38,6 +38,9 @@ struct RecordingServer {
     heads: Arc<Mutex<Vec<String>>>,
     /// How many tokens the token endpoint has handed out.
     tokens: Arc<std::sync::atomic::AtomicUsize>,
+    /// The paths whose `~metadata` was asked for: such a request is
+    /// housekeeping and is not in the log.
+    described: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -52,13 +55,16 @@ impl RecordingServer {
         let stop = Arc::new(AtomicBool::new(false));
         let tokens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tokens2 = Arc::clone(&tokens);
+        let described = Arc::new(Mutex::new(Vec::new()));
+        let described2 = Arc::clone(&described);
         let (log2, heads2, stop2) = (Arc::clone(&log), Arc::clone(&heads), Arc::clone(&stop));
         let handle = std::thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let (log, heads, tokens) = (Arc::clone(&log2), Arc::clone(&heads2), Arc::clone(&tokens2));
-                        std::thread::spawn(move || answer(stream, &log, &heads, &tokens));
+                        let described = Arc::clone(&described2);
+                        std::thread::spawn(move || answer(stream, &log, &heads, &tokens, &described));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -67,7 +73,7 @@ impl RecordingServer {
                 }
             }
         });
-        RecordingServer { port, log, heads, tokens, stop, handle: Some(handle) }
+        RecordingServer { port, log, heads, tokens, described, stop, handle: Some(handle) }
     }
 
     fn take(&self) -> Vec<String> {
@@ -84,6 +90,11 @@ impl RecordingServer {
 
     fn seen(&self) -> usize {
         self.log.lock().unwrap().len()
+    }
+
+    /// The paths whose `~metadata` was asked for, in the order they were.
+    fn described(&self) -> Vec<String> {
+        self.described.lock().unwrap().clone()
     }
 
     /// Wait until no request has arrived for `quiet`, or `cap` has passed.
@@ -117,6 +128,7 @@ fn answer(
     log: &Mutex<Vec<String>>,
     heads: &Mutex<Vec<String>>,
     tokens: &std::sync::atomic::AtomicUsize,
+    described: &Mutex<Vec<String>>,
 ) {
     // An accepted socket inherits the listener's non-blocking mode on macOS.
     stream.set_nonblocking(false).unwrap();
@@ -308,17 +320,13 @@ fn answer(
         // What a value is: a text, unless its path says otherwise. One
         // named `bare` has no metadata.
         let member = of.rsplit('/').next().unwrap_or("");
-        let kind = ["secret", "age", "flag", "status", "labels"].into_iter().find(|kind| member.contains(kind));
-        let kind = match kind {
-            Some("secret") => "secret?",
-            Some("age") => "number?",
-            Some("flag") => "boolean",
-            Some("status") => "'Active', 'Inactive' or 'Pending'",
-            Some("labels") => "string[]?",
-            _ => "strict string?",
-        };
+        described.lock().unwrap().push(of.strip_prefix("/api/v1").unwrap_or(of).to_string());
+        let kind = param_type(member);
         if member.contains("bare") {
             ("404 Not Found", "{}".to_string())
+        } else if member.contains("whole") {
+            // An object: what its members are, to any depth.
+            ("200 OK", format!(r#"{{"type":"thing","members":{WHOLE_MEMBERS}}}"#))
         } else {
             // The API writes its descriptions in Markdown.
             let description = match member.contains("marked") {
@@ -443,6 +451,27 @@ fn directives_read(value: &serde_json::Value) -> Option<serde_json::Value> {
     }
 }
 
+/// The type of a value of the parameter tests, by the name of its member:
+/// a text, unless the name says otherwise. It is what `~metadata` answers,
+/// and what a failed assertion says of a path named `typed`.
+fn param_type(member: &str) -> &'static str {
+    match ["secret", "hidden", "age", "flag", "status", "labels"].into_iter().find(|kind| member.contains(kind)) {
+        Some("secret") | Some("hidden") => "secret?",
+        Some("age") => "number?",
+        Some("flag") => "boolean",
+        Some("status") => "'Active', 'Inactive' or 'Pending'",
+        Some("labels") => "string[]?",
+        _ => "strict string?",
+    }
+}
+
+/// What `~metadata` says the members of a value named `whole` are.
+const WHOLE_MEMBERS: &str = r#"{"name":{"type":"strict string?"},"hidden":{"type":"secret?"},"inner":{"type":"thing","members":{"hidden":{"type":"secret"},"n":{"type":"number"}}}}"#;
+
+/// A path named `typed` is answered as a server that says the type of a
+/// failed path answers: `type` in the failure, and `members` for the
+/// members of an object that is asserted. Any other path is answered as a
+/// server from before that, which leaves the type to `~metadata`.
 fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
     let asserted: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let asserted = asserted.as_object().cloned().unwrap_or_default();
@@ -475,7 +504,14 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
                 .iter()
                 .map(|(member, value)| (member.clone(), holds.get(member).map(|_| value.clone()).unwrap_or_default()))
                 .collect();
-            failures.insert(path.clone(), serde_json::json!({ "was": was, "expected": expected, "suggestion": wanted }));
+            let mut failure = serde_json::json!({ "was": was, "expected": expected, "suggestion": wanted });
+            if path.contains("typed") {
+                let members: serde_json::Map<String, serde_json::Value> =
+                    wanted.keys().map(|member| (member.clone(), serde_json::json!({ "type": param_type(member) }))).collect();
+                failure["type"] = "thing".into();
+                failure["members"] = members.into();
+            }
+            failures.insert(path.clone(), failure);
             continue;
         }
         if takes_writes && last_write.is_some() {
@@ -497,6 +533,9 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
         };
         failure.insert("was".into(), was);
         failure.insert("expected".into(), expected.into());
+        if path.contains("typed") {
+            failure.insert("type".into(), param_type(path.rsplit('/').next().unwrap_or("")).into());
+        }
         // What a later API says of a value it asks for.
         if path.contains("told") {
             failure.insert("description".into(), "Why the told is asked for".into());
@@ -13948,6 +13987,138 @@ fn param_mode_writes_the_values_of_its_file_and_asserts_again() {
     assert_eq!(ran.code, Some(1), "{}", ran.stderr);
     assert_eq!(ran.sent, [assert_refused, "PUT /param/refused \"x\"", assert_refused]);
     assert!(ran.stdout.contains("└─HTTP/1.1 400 Bad Request"), "{}", ran.stdout);
+}
+
+/// A secret that is written from the parameters file is the mask in the log
+/// of its write, also where the path holds nothing yet: the failed assertion
+/// says the type of its path, and a member that is `null` has no mask to go
+/// by. The server gets the value as it is. The API is not asked.
+#[test]
+fn param_mode_logs_a_secret_of_its_file_as_the_mask() {
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n";
+    for (value, typed) in [(pem, true), ("hunter2-on-one-line", true), (pem, false), ("hunter2-on-one-line", false)] {
+        let server = RecordingServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // `typed`: the failure says the type. `x`: a server from before
+        // that, whose `~metadata` is asked before the value is written.
+        let path = if typed { "param/typed/hidden" } else { "param/x/hidden" };
+        let asserted = format!(r#"PUT /assert {{"api/v1/{path}":{{"is not":null}},"api/v1/param/x/plain":{{"is not":null}}}}"#);
+        std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+        let in_json = serde_json::to_string(value).unwrap();
+        std::fs::write(d.join("params.json"), format!(r#"{{"api/v1/{path}":{in_json},"api/v1/param/x/plain":"seen"}}"#)).unwrap();
+        let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
+        assert_eq!(ran.code, Some(0), "typed: {typed}\n{}\n{}", ran.stdout, ran.stderr);
+        // The server got the value itself.
+        assert_eq!(
+            ran.sent,
+            [asserted.clone(), format!("PUT /{path} {in_json}"), "PUT /param/x/plain \"seen\"".to_string(), asserted.clone(), "GET /after".to_string()],
+            "typed: {typed}"
+        );
+        // The log has the mask, and nothing of the value is anywhere.
+        assert!(ran.stdout.contains(&format!("PUT api/v1/{path} \"********\"\n└─HTTP/1.1 200 OK")), "typed: {typed}\n{}", ran.stdout);
+        assert!(ran.stdout.contains("PUT api/v1/param/x/plain \"seen\""), "{}", ran.stdout);
+        for part in ["PRIVATE KEY", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "BKcwggSjAgEAAoIBAQC7", "hunter2"] {
+            assert!(!ran.stdout.contains(part) && !ran.stderr.contains(part), "typed: {typed}, {part}\n{}\n{}", ran.stdout, ran.stderr);
+        }
+        // A failure that says the type costs no request. Without it the
+        // API is asked once for each value of the file that is written.
+        let asked: &[&str] = if typed { &["/param/x/plain"] } else { &["/param/x/hidden", "/param/x/plain"] };
+        assert_eq!(server.described(), asked, "typed: {typed}");
+    }
+}
+
+/// A path the API has no metadata for is logged as it is, and the run goes
+/// on, under `-f` too: what `~metadata` answers is no answer of the run.
+#[test]
+fn param_mode_logs_a_value_it_knows_no_type_of_as_it_is() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/x/bare":{"is not":null}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    std::fs::write(d.join("params.json"), r#"{"api/v1/param/x/bare":"in the clear"}"#).unwrap();
+    let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.sent, [asserted, "PUT /param/x/bare \"in the clear\"", asserted, "GET /after"]);
+    assert!(ran.stdout.contains("PUT api/v1/param/x/bare \"in the clear\"\n└─HTTP/1.1 200 OK"), "{}", ran.stdout);
+    assert_eq!(server.described(), ["/param/x/bare"]);
+    // The request that asked is not in the log, and neither is its 404.
+    assert!(!ran.stdout.contains("metadata") && !ran.stdout.contains("404") && ran.stderr.is_empty(), "{}\n{}", ran.stdout, ran.stderr);
+}
+
+/// The members of an object are masked each by its own type: where the
+/// object is asserted and its members are written as one `PUT`, and where
+/// the file gives the object whole for a path, at any depth.
+#[test]
+fn param_mode_masks_the_secret_members_of_an_object() {
+    // An object that is asserted: the failure says the type of each member
+    // (`typed`), or the API is asked for each (`x`).
+    for typed in [true, false] {
+        let server = RecordingServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let path = if typed { "param/typed/record" } else { "param/x/record" };
+        let asserted = format!(r#"PUT /assert {{"api/v1/{path}":{{"is":{{"name":"A","hidden":"K"}}}}}}"#);
+        std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+        std::fs::write(d.join("params.json"), format!(r#"{{"api/v1/{path}/name":"Ann","api/v1/{path}/hidden":"hunter2"}}"#)).unwrap();
+        let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
+        assert_eq!(ran.code, Some(0), "typed: {typed}\n{}\n{}", ran.stdout, ran.stderr);
+        assert_eq!(ran.sent[1], format!(r#"PUT /{path} {{"name":"Ann","hidden":"hunter2"}}"#), "typed: {typed}");
+        assert!(ran.stdout.contains(&format!(r#"PUT api/v1/{path} {{"name":"Ann","hidden":"********"}}"#)), "typed: {typed}\n{}", ran.stdout);
+        assert!(!ran.stdout.contains("hunter2") && !ran.stderr.contains("hunter2"), "typed: {typed}\n{}", ran.stdout);
+        let asked: &[&str] = if typed { &[] } else { &["/param/x/record/name", "/param/x/record/hidden"] };
+        assert_eq!(server.described(), asked, "typed: {typed}");
+    }
+
+    // An object the file gives whole: the failure says the type of the
+    // path and nothing of its members, so the API is asked what they are.
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/typed/whole":{"is not":null}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let whole = r#"{"name":"Ann","hidden":"hunter2","inner":{"hidden":"hunter3","n":1},"other":"kept"}"#;
+    std::fs::write(d.join("params.json"), format!(r#"{{"api/v1/param/typed/whole":{whole}}}"#)).unwrap();
+    let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.sent[1], format!("PUT /param/typed/whole {whole}"));
+    let shown = r#"PUT api/v1/param/typed/whole {"name":"Ann","hidden":"********","inner":{"hidden":"********","n":1},"other":"kept"}"#;
+    assert!(ran.stdout.contains(shown), "{}", ran.stdout);
+    assert!(!ran.stdout.contains("hunter") && !ran.stderr.contains("hunter"), "{}", ran.stdout);
+    assert_eq!(server.described(), ["/param/typed/whole"]);
+}
+
+/// The form reads a value by the type its failed assertion says: a secret
+/// is dots, a boolean offers its two values. The API is asked only for what
+/// the failure does not say: a description, where the assertion has none.
+#[cfg(unix)]
+#[test]
+fn param_mode_reads_a_value_by_the_type_its_failure_says() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/typed/told-hidden":{"is not":null},"api/v1/param/typed/told-flag":{"is not":null},"#,
+        r#""api/v1/param/typed/age":{"is not":null}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "p.api"], 100, 30);
+    // Only the value nothing was said of was asked about.
+    assert_eq!(server.described(), ["/param/typed/age"]);
+    term.send(b"s3");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert_eq!(form[1..5], ["api/v1/param/typed", "  └──told-hidden: ••", "  └──told-flag:", "  └──age:"], "{form:#?}");
+    assert!(form.contains(&"Why the told is asked for".to_string()), "{form:#?}");
+    // The secret is passed, and the boolean says what it can be.
+    term.send(b"\x15\x1b[B");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert!(form.contains(&"must not be null, can be true or false".to_string()), "{form:#?}");
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(server.described(), ["/param/typed/age"]);
 }
 
 /// Without a terminal and without a file there is nothing to answer a failed
