@@ -1755,13 +1755,21 @@ api -m params.json PUT /assert @asserts.json
     once for each value of the file that is written, before the write.
     That is a server from before a failure said the type. The request is
     not in the log.
-  - **An object the file gives whole for a path** (`"is not": null` on a
-    configuration, and the configuration in the file) is asked about the
-    same way, since the failure does not say what its members are. Each
-    member that is a secret is the mask, at any depth.
-  - **A path the API has no answer for is logged as it is.** So is a
-    value whose type is not a secret: a key in a member that is typed
-    `string` is in the log. Keep the log of such a run as you keep the
+  - **A value that holds other values is masked part by part**, at any
+    depth: a member of an object, an entry of a map, and the same in every
+    element of a list (`[{"user":"u1","password":"********"}]`). A list of
+    secrets is the mask whole. A `null` is as it is: it is what clears a
+    member.
+  - **What such a value holds is the API's to say.** A failure says the
+    type of its path and one level of `members`, so for an object or a
+    list the file gives (`"is not": null` on a configuration, and the
+    configuration in the file; a member that is an object itself)
+    `~metadata` is asked, before the write. Where that stops, at a member
+    that holds records of their own (the credentials of a user), it is
+    asked at that member's path too, once for a list.
+  - **A path the API has no answer for is logged as it is**, and so is a
+    member the API does not know. So is a value whose type is not a
+    secret: a key in a member that is typed `string` is in the log. Keep the log of such a run as you keep the
     parameters file.
 - **A value of the parameters file is logged as the request it is**, in
   front of the assertion it was written for. That is what a run without a

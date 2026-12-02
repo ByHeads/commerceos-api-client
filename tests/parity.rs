@@ -325,8 +325,13 @@ fn answer(
         if member.contains("bare") {
             ("404 Not Found", "{}".to_string())
         } else if member.contains("whole") {
-            // An object: what its members are, to any depth.
+            // An object: what its members are, to the depth the API goes.
             ("200 OK", format!(r#"{{"type":"thing","members":{WHOLE_MEMBERS}}}"#))
+        } else if member == "creds" {
+            // A list of records of their own: described at its own path.
+            ("200 OK", r#"{"type":"assigned creds","members":{"user":{"type":"string"},"password":{"type":"secret?"}}}"#.to_string())
+        } else if member == "inner" {
+            ("200 OK", r#"{"type":"thing","members":{"hidden":{"type":"secret"},"n":{"type":"number"}}}"#.to_string())
         } else {
             // The API writes its descriptions in Markdown.
             let description = match member.contains("marked") {
@@ -465,8 +470,19 @@ fn param_type(member: &str) -> &'static str {
     }
 }
 
-/// What `~metadata` says the members of a value named `whole` are.
-const WHOLE_MEMBERS: &str = r#"{"name":{"type":"strict string?"},"hidden":{"type":"secret?"},"inner":{"type":"thing","members":{"hidden":{"type":"secret"},"n":{"type":"number"}}}}"#;
+/// What `~metadata` says the members of a value named `whole` are: a
+/// member, an object in it, a list (described through its element), a map
+/// (`additionals`), and `creds`, records of their own, which it names the
+/// type of and says no more about.
+const WHOLE_MEMBERS: &str = concat!(
+    r#"{"name":{"type":"strict string?"},"hidden":{"type":"secret?"},"#,
+    r#""inner":{"type":"thing","members":{"hidden":{"type":"secret"},"n":{"type":"number"}}},"#,
+    r#""list":{"type":"thing[]?","members":{"hidden":{"type":"secret?"},"n":{"type":"number"}}},"#,
+    r#""pins":{"type":"secret[]?"},"labels":{"type":"string[]?"},"#,
+    r#""keyed":{"type":"keyed?","additionals":{"key":{"type":"string"},"value":{"type":"secret"}}},"#,
+    r#""keyedthings":{"type":"keyed things?","additionals":{"key":{"type":"string"},"value":{"type":"thing","members":{"hidden":{"type":"secret"}}}}},"#,
+    r#""creds":{"type":"assigned creds"}}"#
+);
 
 /// A path named `typed` is answered as a server that says the type of a
 /// failed path answers: `type` in the failure, and `members` for the
@@ -14078,15 +14094,45 @@ fn param_mode_masks_the_secret_members_of_an_object() {
     let d = dir.path();
     let asserted = r#"PUT /assert {"api/v1/param/typed/whole":{"is not":null}}"#;
     std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
-    let whole = r#"{"name":"Ann","hidden":"hunter2","inner":{"hidden":"hunter3","n":1},"other":"kept"}"#;
+    let whole = concat!(
+        r#"{"name":"Ann","hidden":"hunter2","inner":{"hidden":"hunter3","n":1},"other":"kept","#,
+        r#""list":[{"hidden":"hunter4","n":1},{"hidden":"hunter5","n":2}],"pins":["hunter6","hunter7"],"labels":["a","b"],"#,
+        r#""keyed":{"a":"hunter8","b":"hunter9"},"keyedthings":{"a":{"hidden":"hunter10"}},"#,
+        r#""creds":[{"user":"u1","password":"hunter11"},{"user":"u2","password":"hunter12"}],"unknown":{"hidden":"shown"}}"#
+    );
     std::fs::write(d.join("params.json"), format!(r#"{{"api/v1/param/typed/whole":{whole}}}"#)).unwrap();
     let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
     assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
     assert_eq!(ran.sent[1], format!("PUT /param/typed/whole {whole}"));
-    let shown = r#"PUT api/v1/param/typed/whole {"name":"Ann","hidden":"********","inner":{"hidden":"********","n":1},"other":"kept"}"#;
+    let shown = concat!(
+        r#"PUT api/v1/param/typed/whole {"name":"Ann","hidden":"********","inner":{"hidden":"********","n":1},"other":"kept","#,
+        r#""list":[{"hidden":"********","n":1},{"hidden":"********","n":2}],"pins":"********","labels":["a","b"],"#,
+        r#""keyed":{"a":"********","b":"********"},"keyedthings":{"a":{"hidden":"********"}},"#,
+        r#""creds":[{"user":"u1","password":"********"},{"user":"u2","password":"********"}],"unknown":{"hidden":"shown"}}"#
+    );
     assert!(ran.stdout.contains(shown), "{}", ran.stdout);
     assert!(!ran.stdout.contains("hunter") && !ran.stderr.contains("hunter"), "{}", ran.stdout);
-    assert_eq!(server.described(), ["/param/typed/whole"]);
+    // The API is asked where its description stops: `creds` are records of
+    // their own, said at their own path, once for the list. `unknown` is
+    // no member the API knows, and is as it is.
+    assert_eq!(server.described(), ["/param/typed/whole", "/param/typed/whole/creds", "/param/typed/whole/unknown"]);
+
+    // A member of an asserted object that is an object itself: the failure
+    // says the type of the member and not what it holds, one level down.
+    let server = RecordingServer::start();
+    let asserted = r#"PUT /assert {"api/v1/param/typed/record":{"is":{"hidden":"K","inner":{"n":1}}}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    std::fs::write(
+        d.join("params.json"),
+        r#"{"api/v1/param/typed/record/hidden":"hunter2","api/v1/param/typed/record/inner":{"hidden":"hunter3","n":1}}"#,
+    )
+    .unwrap();
+    let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.sent[1], r#"PUT /param/typed/record {"hidden":"hunter2","inner":{"hidden":"hunter3","n":1}}"#);
+    assert!(ran.stdout.contains(r#"PUT api/v1/param/typed/record {"hidden":"********","inner":{"hidden":"********","n":1}}"#), "{}", ran.stdout);
+    assert!(!ran.stdout.contains("hunter") && !ran.stderr.contains("hunter"), "{}", ran.stdout);
+    assert_eq!(server.described(), ["/param/typed/record/inner"]);
 }
 
 /// The form reads a value by the type its failed assertion says: a secret

@@ -15245,10 +15245,11 @@ struct ParamRow {
     /// as `~metadata` of the path would). A failure of a server from before
     /// that has none, and so has a path that has no type.
     kind: Option<String>,
-    /// What the members of the value are, by their names (`"members"` of the
-    /// failed assertion or of `~metadata`, each with its `type`): a member
-    /// that is a secret is not shown where an object is written whole.
-    members: Option<Value>,
+    /// What is said of the value and of what it holds: the entry of the
+    /// failed assertion (its `type`, and one level of `members`), or what
+    /// `~metadata` of the path answers, which goes on to any depth. A part
+    /// of the value that is a secret is not shown where it is written whole.
+    described: Option<Value>,
     /// The value is a text (its type is a string): what is typed is that
     /// text, also where it could be read as JSON (`42`, `true`).
     textual: bool,
@@ -15311,25 +15312,55 @@ fn is_secret_type(kind: &str) -> bool {
     kind.to_ascii_lowercase().contains("secret")
 }
 
-/// A value as the log shows it: a secret is the mask, and so is each member
-/// of an object whose type is one, at any depth `members` describes. A
-/// `null` is no secret: it is what clears a member.
-fn shown_in_log(value: &Value, secret: bool, members: Option<&Value>) -> Value {
-    if secret && !value.is_null() {
+/// What `of` says of one member of the value it describes: the member by its
+/// name (`members`), or else an entry of a map type (`additionals`).
+fn member_described<'a>(of: Option<&'a Value>, name: &str) -> Option<&'a Value> {
+    let of = of?;
+    of.get("members").and_then(|members| members.get(name)).or_else(|| of.get("additionals").and_then(|entries| entries.get("value")))
+}
+
+/// Whether `of` says the type of what it describes is a secret.
+fn described_as_secret(of: Option<&Value>) -> bool {
+    of.and_then(|of| of.get("type")).and_then(Value::as_str).is_some_and(is_secret_type)
+}
+
+/// A value as the log shows it: a secret is the mask, and so is each part of
+/// it whose type is one, at any depth `of` describes: a member of an
+/// object, an entry of a map, and the same in each element of a list, which
+/// is described through its element. A `null` is no secret: it is what
+/// clears a member.
+fn shown_in_log(value: &Value, secret: bool, of: Option<&Value>) -> Value {
+    if (secret || described_as_secret(of)) && !value.is_null() {
         return Value::String(MASKED_VALUES[0].to_string());
     }
-    match (value, members.and_then(Value::as_object)) {
-        (Value::Object(of), Some(types)) => Value::Object(
-            of.iter()
-                .map(|(name, value)| {
-                    let member = types.get(name);
-                    let secret = member.and_then(|member| member.get("type")).and_then(Value::as_str).is_some_and(is_secret_type);
-                    (name.clone(), shown_in_log(value, secret, member.and_then(|member| member.get("members"))))
-                })
-                .collect(),
-        ),
+    match value {
+        Value::Object(members) => {
+            Value::Object(members.iter().map(|(name, value)| (name.clone(), shown_in_log(value, false, member_described(of, name)))).collect())
+        }
+        Value::Array(elements) => Value::Array(elements.iter().map(|element| shown_in_log(element, false, of)).collect()),
         _ => value.clone(),
     }
+}
+
+/// Whether `of` says enough of `value` to tell the secrets in it: of every
+/// object in it what its members are, and of every list what it is a list
+/// of. A failed assertion describes one level, and `~metadata` every level.
+fn describes_all_of(of: Option<&Value>, value: &Value) -> bool {
+    if described_as_secret(of) {
+        return true;
+    }
+    match value {
+        Value::Object(members) => {
+            of.is_some_and(|of| of.get("members").is_some() || of.get("additionals").is_some())
+                && members.iter().all(|(name, value)| !is_compound(value) || describes_all_of(member_described(of, name), value))
+        }
+        Value::Array(elements) => of.is_some() && elements.iter().all(|element| !is_compound(element) || describes_all_of(of, element)),
+        _ => true,
+    }
+}
+
+fn is_compound(value: &Value) -> bool {
+    value.is_object() || value.is_array()
 }
 
 fn is_masked(value: &Value) -> bool {
@@ -15623,7 +15654,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             picked: None,
             secret,
             kind: kind.map(str::to_string),
-            members: described.and_then(|of| of.get("members")).filter(|members| members.is_object()).cloned(),
+            described: described.filter(|of| of.is_object()).cloned(),
             textual: false,
             list: false,
             description,
@@ -15820,20 +15851,83 @@ fn describe_parameters(config: &mut Config, rows: &mut [ParamRow], which: &[usiz
         let row = &mut rows[*at];
         // Read as a poll is: nothing of it is printed, and it is no request
         // of the run for `-f` to stop at.
-        let Some((200..=299, body)) = form_request(config, "GET", &format!("{}~metadata", row.value_path()), "") else { continue };
-        let Ok(metadata) = serde_json::from_str::<Value>(&body) else { continue };
+        let Some(metadata) = metadata_of(config, &row.value_path()) else { continue };
         let text = |key: &str| metadata.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
         // What the assertion said of the value comes first.
         if row.description.is_none() {
             row.description = text("description").map(markdown_as_text).filter(|text| !text.is_empty());
         }
-        if row.members.is_none() {
-            row.members = metadata.get("members").filter(|members| members.is_object()).cloned();
-        }
         if row.kind.is_none() {
             row.typed_as(text("type").unwrap_or(""));
         }
+        // It says what the value holds below the one level a failure says.
+        row.described = Some(metadata);
     }
+}
+
+/// What the API says the value at `path` is (`GET <path>~metadata`): an
+/// object with its `type` and what it holds. None where it has no answer.
+fn metadata_of(config: &mut Config, path: &str) -> Option<Value> {
+    // Read as a poll is: nothing of it is printed, and it is no request of
+    // the run for `-f` to stop at.
+    let Some((200..=299, body)) = form_request(config, "GET", &format!("{}~metadata", path), "") else { return None };
+    serde_json::from_str::<Value>(&body).ok().filter(Value::is_object)
+}
+
+/// Make `of` say what every part of `value` is, as far as the API says:
+/// where it does not say what an object or a list at `path` holds, the API
+/// is asked there. A failed assertion describes one level, and `~metadata`
+/// stops at a member whose type is a record of its own (the credentials of
+/// a user), whose own path it answers for. `asked` are the paths that were
+/// asked: each is asked once.
+fn describe_whole(config: &mut Config, path: &str, value: &Value, of: Option<Value>, asked: &mut Vec<String>) -> Option<Value> {
+    if !is_compound(value) || describes_all_of(of.as_ref(), value) {
+        return of;
+    }
+    let holds_something = |of: &Option<Value>| of.as_ref().is_some_and(|of| of.get("members").is_some() || of.get("additionals").is_some());
+    let mut of = of;
+    if !holds_something(&of) && !asked.iter().any(|was| was == path) {
+        asked.push(path.to_string());
+        if let Some(said) = metadata_of(config, path) {
+            // The type the failure said stays.
+            let kind = of.as_ref().and_then(|of| of.get("type")).cloned();
+            let mut said = said;
+            if let (Some(kind), Some(said)) = (kind, said.as_object_mut()) {
+                said.insert("type".to_string(), kind);
+            }
+            of = Some(said);
+        }
+    }
+    // The members that are objects or lists themselves, of the value or of
+    // each element of a list, which is described through its element.
+    let elements: Vec<&Value> = match value {
+        Value::Array(elements) => elements.iter().collect(),
+        other => vec![other],
+    };
+    for (name, part) in elements.iter().filter_map(|element| element.as_object()).flatten().filter(|(_, part)| is_compound(part)) {
+        let said = member_described(of.as_ref(), name).cloned();
+        if describes_all_of(said.as_ref(), part) {
+            continue;
+        }
+        let Some(said) = describe_whole(config, &format!("{}/{}", path.trim_end_matches('/'), name), part, said, asked) else { continue };
+        // Where it was said: of the member by its name, or of every entry
+        // of a map.
+        let of = of.get_or_insert_with(|| Value::Object(Map::new()));
+        let Some(of) = of.as_object_mut() else { continue };
+        let named = of.get("members").is_some_and(|members| members.get(name).is_some());
+        match of.get_mut("additionals").and_then(Value::as_object_mut).filter(|_| !named) {
+            Some(entries) => {
+                entries.insert("value".to_string(), said);
+            }
+            None => {
+                let members = of.entry("members").or_insert_with(|| Value::Object(Map::new()));
+                if let Some(members) = members.as_object_mut() {
+                    members.insert(name.clone(), said);
+                }
+            }
+        }
+    }
+    of
 }
 
 /// The values a type takes, as `~metadata` names it, where it takes a few:
@@ -15878,7 +15972,7 @@ struct ParamWrite {
 fn param_writes(values: Vec<(&ParamRow, Value)>) -> Vec<ParamWrite> {
     let mut writes: Vec<ParamWrite> = Vec::new();
     for (row, value) in values {
-        let shown = shown_in_log(&value, row.secret, row.members.as_ref());
+        let shown = shown_in_log(&value, row.secret, row.described.as_ref());
         let Some(member) = &row.member else {
             writes.push(ParamWrite { path: row.path.clone(), body: value, shown, values: vec![row.value_path()] });
             continue;
@@ -15957,23 +16051,24 @@ fn answer_failed_assertion(
         }
     }
     // A value of the file is logged as the request it is, and a secret is
-    // not to be in the log. A failure says the type of its path. One of a
-    // server from before that does not, and neither says what the members
-    // of an object are that is written whole: the API is asked, before the
-    // write. A path it has no answer for is logged as it is.
-    let undescribed: Vec<usize> = given
-        .iter()
-        .filter(|(at, value)| {
-            let row = &rows[*at];
-            !row.secret && (row.kind.is_none() || (value.is_object() && row.members.is_none() && directive_in(value).is_none()))
-        })
-        .map(|(at, _)| *at)
-        .collect();
-    if !undescribed.is_empty() {
-        config.param = Some(mode);
-        describe_parameters(config, &mut rows, &undescribed);
-        mode = config.param.take().unwrap_or_default();
+    // not to be in the log. A failure says the type of its path, and of
+    // the members of an object it asserts, one level down. One of a server
+    // from before that says neither, and none says what an object or a list
+    // holds below that level: the API is asked, before the write, for what
+    // the failure does not say of a value. A path it has no answer for is
+    // logged as it is.
+    config.param = Some(mode);
+    let untyped: Vec<usize> = given.iter().map(|(at, _)| *at).filter(|at| !rows[*at].secret && rows[*at].kind.is_none()).collect();
+    describe_parameters(config, &mut rows, &untyped);
+    let mut asked: Vec<String> = untyped.iter().map(|at| rows[*at].value_path()).collect();
+    for (at, value) in &given {
+        let row = &mut rows[*at];
+        // A directive is written as it is, and the server reads it.
+        if !row.secret && directive_in(value).is_none() {
+            row.described = describe_whole(config, &row.value_path(), value, row.described.take(), &mut asked);
+        }
     }
+    mode = config.param.take().unwrap_or_default();
     let mut writes = param_writes(given.into_iter().map(|(at, value)| (&rows[at], value)).collect());
     // What was typed, by the path of the value itself: it is saved to the
     // parameters file once its write is taken.
@@ -40866,26 +40961,67 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!((&writes[1].body, &writes[1].shown), (&json!("-----BEGIN PRIVATE KEY-----\n…"), &json!("********")));
     }
 
-    /// An object that is written whole is logged with each member that is a
-    /// secret as the mask, at any depth its members are described to.
+    /// A value that is written whole is logged with each part of it that is
+    /// a secret as the mask, at any depth it is described to: a member of an
+    /// object, an entry of a map, and the same in every element of a list.
     #[test]
     fn a_value_is_logged_with_its_secrets_masked() {
-        let members = json!({
+        let of = json!({"type": "thing", "members": {
             "name": {"type": "string"},
             "key": {"type": "secret?"},
-            "inner": {"type": "thing", "members": {"key": {"type": "secret"}, "n": {"type": "number"}}}
+            "inner": {"type": "thing", "members": {"key": {"type": "secret"}, "n": {"type": "number"}}},
+            "list": {"type": "thing[]?", "members": {"key": {"type": "secret?"}}},
+            "pins": {"type": "secret[]?"},
+            "keyed": {"type": "keyed", "additionals": {"key": {"type": "string"}, "value": {"type": "secret"}}},
+            "things": {"type": "things", "additionals": {"value": {"type": "thing", "members": {"key": {"type": "secret"}}}}}
+        }});
+        let value = json!({
+            "name": "Ann", "key": "k1", "inner": {"key": "k2", "n": 1}, "other": {"key": "kept"}, "gone": null,
+            "list": [{"key": "k3"}, {"key": "k4", "n": 2}, "odd"], "pins": ["k5"],
+            "keyed": {"a": "k6", "b": null}, "things": {"a": {"key": "k7", "n": 3}}
         });
-        let value = json!({"name": "Ann", "key": "k1", "inner": {"key": "k2", "n": 1}, "other": {"key": "kept"}, "gone": null});
         assert_eq!(
-            shown_in_log(&value, false, Some(&members)),
-            json!({"name": "Ann", "key": "********", "inner": {"key": "********", "n": 1}, "other": {"key": "kept"}, "gone": null})
+            shown_in_log(&value, false, Some(&of)),
+            json!({
+                "name": "Ann", "key": "********", "inner": {"key": "********", "n": 1}, "other": {"key": "kept"}, "gone": null,
+                "list": [{"key": "********"}, {"key": "********", "n": 2}, "odd"], "pins": "********",
+                "keyed": {"a": "********", "b": null}, "things": {"a": {"key": "********", "n": 3}}
+            })
         );
-        // Nothing is known of its members: it is as it is.
+        // Nothing is known of what it holds: it is as it is.
         assert_eq!(shown_in_log(&value, false, None), value);
+        assert_eq!(shown_in_log(&value, false, Some(&json!({"type": "thing"}))), value);
         // A secret is the mask whatever it holds, and a `null` is no secret.
         assert_eq!(shown_in_log(&json!({"a": 1}), true, None), json!("********"));
-        assert_eq!(shown_in_log(&json!({"key": null}), false, Some(&members)), json!({"key": null}));
+        assert_eq!(shown_in_log(&json!({"key": null}), false, Some(&of)), json!({"key": null}));
         assert_eq!(shown_in_log(&Value::Null, true, None), Value::Null);
+        // A list at the top is described through its element.
+        let list = json!({"type": "thing[]", "members": {"key": {"type": "secret"}}});
+        assert_eq!(shown_in_log(&json!([{"key": "k"}]), false, Some(&list)), json!([{"key": "********"}]));
+    }
+
+    /// A description says enough of a value when it says what every object
+    /// and list in it holds: a failed assertion says one level, and the API
+    /// is asked for what is below it.
+    #[test]
+    fn a_description_is_whole_when_it_says_what_every_part_holds() {
+        let one_level = json!({"type": "configuration", "members": {"label": {"type": "string?"}, "key": {"type": "secret?"}, "inner": {"type": "inner?"}, "tags": {"type": "string[]?"}}});
+        let whole = |value: Value| describes_all_of(Some(&one_level), &value);
+        assert!(whole(json!({"label": "a", "key": "k"})));
+        // A list of values is said by its type, and a secret needs no more.
+        assert!(whole(json!({"tags": ["a"], "key": {"a": 1}})));
+        // An object in it, and a list of objects, are not said.
+        assert!(!whole(json!({"inner": {"token": "t"}})));
+        assert!(!whole(json!({"tags": [{"token": "t"}]})));
+        assert!(!whole(json!({"unknown": {"token": "t"}})));
+        // A type alone says nothing of an object, and nothing at all of anything.
+        assert!(!describes_all_of(Some(&json!({"type": "inner?"})), &json!({"token": "t"})));
+        assert!(!describes_all_of(None, &json!({"token": "t"})) && !describes_all_of(None, &json!(["a"])));
+        assert!(describes_all_of(None, &json!("a")) && describes_all_of(Some(&json!({"type": "secret"})), &json!({"a": [1]})));
+        // A map says what each of its entries is.
+        let map = json!({"type": "keyed", "additionals": {"value": {"type": "inner", "members": {"token": {"type": "secret"}}}}});
+        assert!(describes_all_of(Some(&map), &json!({"a": {"token": "t"}, "b": {"token": "u"}})));
+        assert!(!describes_all_of(Some(&map), &json!({"a": {"deep": {"x": 1}}})));
     }
 
     #[test]
