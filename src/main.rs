@@ -8380,7 +8380,9 @@ enum BulkStep {
     /// its operator and the previous executed segment's outcome (see
     /// `chain_segment_should_run`). Split at parse time so `-p` preview and the
     /// URL gate see every segment.
-    Chain(Vec<(ChainOp, String)>),
+    Chain(Vec<(ChainOp, ChainPart)>),
+    /// `exit` on a line of its own: the run ends there, with exit code 0.
+    Exit,
     Sleep(Duration),
     /// `sleep [N] while [not] <request>` — poll `request` every `interval`
     /// until its outcome is falsy (or truthy, when `negate`), then continue.
@@ -8410,6 +8412,57 @@ enum BulkStep {
         /// file's place: it changes what the session itself has set.
         session: bool,
     },
+}
+
+/// One segment of a chain: what stands on one side of a `&&` or `||`.
+#[derive(Debug, Clone, PartialEq)]
+enum ChainPart {
+    Request(String),
+    /// `( … )`: lines of its own, run as the lines of a file are when the
+    /// chain reaches them. What the last request it sent answered is what a
+    /// `&&` or `||` behind its `)` goes by.
+    Group(Vec<BulkStep>),
+    /// `exit`, last in a chain: the run ends there, with exit code 0.
+    Exit,
+}
+
+impl ChainPart {
+    /// The request, of a segment that is one.
+    fn request(&self) -> Option<&str> {
+        match self {
+            ChainPart::Request(request) => Some(request),
+            _ => None,
+        }
+    }
+}
+
+/// What a chain passed over, for the note under it. An `exit` that was not
+/// reached is not said: nothing was left out of the run.
+#[derive(Default)]
+struct Skipped {
+    requests: usize,
+    groups: usize,
+}
+
+impl Skipped {
+    fn see(&mut self, part: &ChainPart) {
+        match part {
+            ChainPart::Request(_) => self.requests += 1,
+            ChainPart::Group(_) => self.groups += 1,
+            ChainPart::Exit => {}
+        }
+    }
+
+    /// `↳ skipped 1 request and 1 group`, or nothing.
+    fn note(&self) -> Option<String> {
+        let counted = |n: usize, one: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {}", one)),
+            n => Some(format!("{} {}s", n, one)),
+        };
+        let said: Vec<String> = [counted(self.requests, "request"), counted(self.groups, "group")].into_iter().flatten().collect();
+        (!said.is_empty()).then(|| format!("↳ skipped {}", said.join(" and ")))
+    }
 }
 
 /// Outcome of a single request, deciding whether a `&&` chain continues.
@@ -9048,6 +9101,8 @@ fn parse_assert_step(rest: &str) -> Result<BulkStep, String> {
         parse_condition(rest, "assert", "usage: `assert [not] <request>`")?;
     Ok(BulkStep::Assert { negate, request })
 }
+
+const EXIT_USAGE: &str = "`exit` takes no value, and stands alone on its line or last in a chain";
 
 /// Parse `confirm [message]`: ask the user for confirmation before continuing.
 /// If a message is provided, it's used as the prompt (with a `? [Y/n]` suffix if
@@ -11735,9 +11790,13 @@ fn complete_on_line(
     let keyword = |note: &'static str| move |name: &str| EditorItem { name: name.to_string(), snippet: format!("{} ", name), text: None, note };
     let mut items: Vec<EditorItem> = HTTP_METHODS.into_iter().filter(starts).map(keyword("method")).collect();
     // in the order a file has them, as the syntax lists them
-    let directives = ["sleep", "assert", "confirm", "set", "url", "import"];
+    let directives = ["sleep", "assert", "confirm", "set", "url", "import", "exit"];
     debug_assert!(directives.iter().all(|directive| DIRECTIVES.contains(directive)));
-    items.extend(directives.into_iter().filter(starts).map(keyword("directive")));
+    items.extend(directives.into_iter().filter(starts).map(keyword("directive")).map(|item| match item.name.as_str() {
+        // nothing stands behind it
+        "exit" => EditorItem::plain("exit", "directive"),
+        _ => item,
+    }));
     items.extend(includes);
     EditorCompletion::Items { typed: word.to_string(), items }
 }
@@ -11758,7 +11817,17 @@ fn editor_completion(
         EditorPlace::Nowhere => EditorCompletion::Nothing,
         EditorPlace::Block { owner, place } => complete_in_block(owner, &place, file_dir),
         // behind a `&&` or `||`
-        EditorPlace::Line { segment, first: false, paren, .. } => complete_request(segment, paren, base_dir, true, false),
+        EditorPlace::Line { segment, first: false, paren, .. } => {
+            let mut completion = complete_request(segment, paren, base_dir, true, false);
+            // where a method may stand, an `exit` may too
+            let word = segment.trim_start();
+            if let EditorCompletion::Items { items, .. } = &mut completion {
+                if !word.contains(char::is_whitespace) && !word.starts_with('/') {
+                    items.push(EditorItem::plain("exit", "directive"));
+                }
+            }
+            completion
+        }
         EditorPlace::Line { line, paren, .. } => complete_on_line(line, file_dir, base_dir, aliases, paren),
     }
 }
@@ -12162,12 +12231,12 @@ fn write_body_node(node: &BodyNode, indent: &str, expanded: bool, out: &mut Stri
 
 /// The body that opens at `start` of `text`, laid out, and where it ends.
 /// None for one that is not JSON as the formatter reads it.
-fn format_body_at(text: &str, start: usize, expanded: bool) -> Option<(String, usize)> {
+fn format_body_at(text: &str, start: usize, expanded: bool, indent: &str) -> Option<(String, usize)> {
     let mut lexer = BodyLexer { text, pos: start };
     let open = lexer.next().ok()?;
     let container = parse_body_container(&mut lexer, open.text, 0).ok()?;
     let mut out = String::new();
-    write_body_node(&BodyNode::Container(container), "", expanded, &mut out);
+    write_body_node(&BodyNode::Container(container), indent, expanded, &mut out);
     Some((out, lexer.pos))
 }
 
@@ -12175,7 +12244,9 @@ fn format_body_at(text: &str, start: usize, expanded: bool) -> Option<(String, u
 /// with its bodies, an `import`, a `set` line, a describe block. Its words
 /// stand a blank apart and each body is laid out. A body that is no JSON
 /// (`PUT /x a  b`), and what the formatter does not know, is as written.
-fn format_unit(text: &str, expanded: bool) -> String {
+/// `indent` is what the line stands in, in a group: the lines of a body are
+/// indented from there. The first line is the caller's to indent.
+fn format_unit(text: &str, expanded: bool, indent: &str) -> String {
     #[derive(PartialEq)]
     enum At {
         /// Where a request starts.
@@ -12253,7 +12324,7 @@ fn format_unit(text: &str, expanded: bool) -> String {
             }
             At::Body | At::Tail => {
                 if opens_body {
-                    match format_body_at(text, pos, expanded) {
+                    match format_body_at(text, pos, expanded, indent) {
                         Some((body, end)) => {
                             word(&mut out, &body);
                             pos = end;
@@ -12341,7 +12412,7 @@ fn format_step_line(trimmed: &str, expanded: bool) -> String {
         };
         if !request.is_empty() {
             out.push(' ');
-            out.push_str(&format_unit(request, expanded));
+            out.push_str(&format_unit(request, expanded, ""));
         }
     };
     if first.eq_ignore_ascii_case("sleep") {
@@ -12395,16 +12466,48 @@ fn format_api_text(text: &str, expanded: bool) -> String {
     let lines: Vec<&str> = body.lines().collect();
     let mut out: Vec<String> = Vec::new();
     let mut n = 0;
+    // How many groups the line stands in: its lines are indented a level each.
+    let mut groups = 0usize;
+    // Whether a chain ends in the `(` that opens a group.
+    let opens_group = |unit: &str| {
+        chain_parts(&strip_body_comments_and_count(unit).0).last().is_some_and(|(_, part)| part.starts_with('('))
+    };
     while n < lines.len() {
-        let line = lines[n];
+        let mut line = lines[n];
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            out.push(line.trim_end().to_string());
+        let mut indent = FORMAT_INDENT.repeat(groups);
+        if trimmed.is_empty() {
+            out.push(String::new());
             n += 1;
             continue;
         }
-        if is_one_line_step(trimmed) {
-            out.push(format_step_line(trimmed, expanded));
+        if trimmed.starts_with('#') {
+            // as it is written, but in a group, where it stands with the lines
+            out.push(if groups > 0 { format!("{}{}", indent, trimmed) } else { line.trim_end().to_string() });
+            n += 1;
+            continue;
+        }
+        // The `)` of a group, and what carries the chain on behind it.
+        let mut lead = String::new();
+        if let Some(behind) = trimmed.strip_prefix(')') {
+            groups = groups.saturating_sub(1);
+            indent = FORMAT_INDENT.repeat(groups);
+            let chained = behind.trim_start();
+            let operator = ["&&", "||"].into_iter().find(|op| chained.starts_with(op));
+            match operator.filter(|op| !chained[op.len()..].trim().is_empty()) {
+                Some(op) => {
+                    lead = format!(") {} ", op);
+                    line = &chained[op.len()..];
+                }
+                // alone, or with a comment behind it, lined up as it is
+                None => {
+                    out.push(format!("{}){}", indent, behind));
+                    n += 1;
+                    continue;
+                }
+            }
+        } else if is_one_line_step(trimmed) {
+            out.push(format!("{}{}", indent, format_step_line(trimmed, expanded)));
             n += 1;
             continue;
         }
@@ -12426,7 +12529,10 @@ fn format_api_text(text: &str, expanded: bool) -> String {
             out.extend(lines[n..].iter().map(|line| line.to_string()));
             break;
         }
-        out.push(format_unit(&unit, expanded));
+        out.push(format!("{}{}{}", indent, lead, format_unit(&unit, expanded, &indent)));
+        if opens_group(&unit) {
+            groups += 1;
+        }
         n = last + 1;
     }
     let mut formatted = out.join("\n");
@@ -13165,11 +13271,25 @@ fn is_assert_uri(api_path: &str, uri: &str) -> bool {
 /// them and each as it is written: one element per request, so two requests
 /// that assert the same path stay two.
 fn collect_assertions(program: &BulkProgram, api_path: &str) -> Result<Vec<serde_json::Value>, String> {
-    let requests = program.steps.iter().flat_map(|step| match step {
-        BulkStep::Request(request) => vec![request.as_str()],
-        BulkStep::Chain(segments) => segments.iter().map(|(_, request)| request.as_str()).collect(),
-        _ => Vec::new(),
-    });
+    // The requests of the steps, those of a group in a chain too.
+    fn requests_of(steps: &[BulkStep]) -> Vec<&str> {
+        steps
+            .iter()
+            .flat_map(|step| match step {
+                BulkStep::Request(request) => vec![request.as_str()],
+                BulkStep::Chain(segments) => segments
+                    .iter()
+                    .flat_map(|(_, part)| match part {
+                        ChainPart::Request(request) => vec![request.as_str()],
+                        ChainPart::Group(steps) => requests_of(steps),
+                        ChainPart::Exit => Vec::new(),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+    let requests = requests_of(&program.steps);
     let mut assertions = Vec::new();
     for request in requests {
         let Some((method, uri, body)) = parse_request_line(request) else { continue };
@@ -13336,8 +13456,39 @@ fn split_bulk_requests_inner(
     // Whatever the text came from (a file, an include, stdin), a byte order
     // mark in front of it is not part of its first line.
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let mut file = FileBeingRead::default();
+    read_api_lines(&mut contents.lines(), &mut file, false, base_dir, within, aliases, chain, program, session, included_as)?;
+    Ok(file.set)
+}
+
+/// What the lines of one file share, the lines of its groups too.
+#[derive(Default)]
+struct FileBeingRead {
+    place: DescribePlacement,
+    /// The aliases the file has declared.
+    declared: std::collections::HashSet<String>,
+    /// What the `set` lines of the file have set so far.
+    set: Settings,
+}
+
+const GROUP_USAGE: &str = "a group stands behind a `&&` or `||`, its lines under the `(` and a `)` on a line of its own: `GET /x && (`";
+
+/// Read lines into steps of `program`: all of them, or, for the lines of a
+/// group, up to the `)` that closes it. Returns what stands behind that `)`.
+#[allow(clippy::too_many_arguments)]
+fn read_api_lines(
+    lines: &mut std::str::Lines<'_>,
+    file: &mut FileBeingRead,
+    group: bool,
+    base_dir: Option<&std::path::Path>,
+    within: Option<&ImportedRepo>,
+    aliases: &mut ImportAliases,
+    chain: &mut std::collections::HashSet<std::path::PathBuf>,
+    program: &mut BulkProgram,
+    session: bool,
+    included_as: Option<&str>,
+) -> Result<Option<String>, String> {
     let mut current = String::new();
-    let mut place = DescribePlacement::default();
     // Whether `current` is a describe block.
     let mut describing = false;
     // Whether `current` is an `import` directive rather than a request. Its
@@ -13345,23 +13496,47 @@ fn split_bulk_requests_inner(
     let mut importing = false;
     // Whether `current` is a `set` line, whose object may span lines too.
     let mut setting = false;
-    let mut declared = std::collections::HashSet::new();
-    // What the `set` lines of this text have set so far.
-    let mut set = Settings::default();
 
-    for line in contents.lines() {
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if current.is_empty() {
             // Between requests: skip blank lines and comments
             if trimmed.is_empty() || trimmed.starts_with('#') {
-                place.gap();
+                file.place.gap();
                 continue;
             }
+            // The `)` that closes a group, with what carries the chain on.
+            if let Some(behind) = trimmed.strip_prefix(')') {
+                return match group {
+                    true => Ok(Some(behind.to_string())),
+                    false => Err("a `)` closes a group, and none is open".to_string()),
+                };
+            }
+            if trimmed.starts_with('(') {
+                return Err(GROUP_USAGE.to_string());
+            }
             // Decide: describe block, request line, directive (sleep/url), or include?
-            describing = place.begin(trimmed)?;
+            describing = file.place.begin(trimmed)?;
             let first_word = trimmed.split_whitespace().next().unwrap_or("");
             importing = first_word.eq_ignore_ascii_case("import");
             setting = first_word.eq_ignore_ascii_case("set");
+            // What is read before anything is sent can't depend on an answer.
+            if group {
+                let gate = first_word.eq_ignore_ascii_case("url")
+                    && matches!(parse_url_condition(without_trailing_comment(trimmed)), Ok(Some(_)));
+                let refused = match (importing, setting, gate) {
+                    (true, _, _) => Some("an `import`"),
+                    (_, true, _) => Some("a `set` line"),
+                    (_, _, true) => Some("a `url` line"),
+                    _ => None,
+                };
+                if let Some(what) = refused {
+                    return Err(format!(
+                        "{} can't stand in a group: it is read before anything is sent, whatever the group's condition answers",
+                        what
+                    ));
+                }
+            }
             if is_one_line_step(trimmed) {
                 // A `confirm` keeps its whole line: all of it is the question.
                 let trimmed = if first_word.eq_ignore_ascii_case("confirm") {
@@ -13393,6 +13568,14 @@ fn split_bulk_requests_inner(
                 if first_word.eq_ignore_ascii_case("confirm") {
                     let rest = trimmed["confirm".len()..].trim();
                     program.steps.push(parse_confirm_step(rest)?);
+                    continue;
+                }
+                // `exit` — the run ends here.
+                if first_word.eq_ignore_ascii_case("exit") {
+                    if trimmed.len() > first_word.len() {
+                        return Err(format!("{}: `{}`", EXIT_USAGE, trimmed));
+                    }
+                    program.steps.push(BulkStep::Exit);
                     continue;
                 }
                 // `url has`/`url is` — environment gate, collected globally.
@@ -13438,6 +13621,7 @@ fn split_bulk_requests_inner(
                     // that one starts with nothing set, and what it sets
                     // ends with it.
                     let nothing = Settings::default();
+                    let set = file.set.clone();
                     if set != nothing {
                         program.steps.push(BulkStep::Set { written: None, file: nothing.clone(), session: false });
                     }
@@ -13476,7 +13660,7 @@ fn split_bulk_requests_inner(
                 describing = false;
                 current.clear();
                 let (block, warnings) = check_describe_block(parse_describe_block(&assembled)?);
-                place.described = true;
+                file.place.described = true;
                 program.describe_warnings.extend(warnings.into_iter().map(|w| match included_as {
                     Some(file) => format!("describe block in {}: {}", file, w),
                     None => format!("describe block: {}", w),
@@ -13489,7 +13673,7 @@ fn split_bulk_requests_inner(
             if importing {
                 importing = false;
                 current.clear();
-                declare_import(&assembled, base_dir, within, aliases, &mut declared, program)?;
+                declare_import(&assembled, base_dir, within, aliases, &mut file.declared, program)?;
                 continue;
             }
             // `set { … }` — settings for the rest of this file, and for
@@ -13499,44 +13683,108 @@ fn split_bulk_requests_inner(
                 current.clear();
                 let line = parse_set_line(split_first_word(assembled.trim()).1, base_dir, within)?;
                 if !session {
-                    line.settings.iter().for_each(|setting| set.put(setting));
+                    line.settings.iter().for_each(|setting| file.set.put(setting));
                 }
-                program.steps.push(BulkStep::Set { written: Some(line), file: set.clone(), session });
+                program.steps.push(BulkStep::Set { written: Some(line), file: file.set.clone(), session });
                 continue;
             }
-            if chain_is_incomplete(&assembled) {
-                return Err(format!(
-                    "a `&&` or `||` needs a request on both sides, on one line: `{}`",
-                    assembled.trim()
-                ));
-            }
-            let mut segments = split_request_chain(&assembled);
-            // A file body in an imported file is a file in its repository.
-            if let Some(repo) = within {
-                for (_, segment) in segments.iter_mut() {
-                    *segment = rebase_at_body(segment, base_dir, repo)?;
+            current.clear();
+            let mut segments: Vec<(ChainOp, ChainPart)> = Vec::new();
+            // The text of the chain that is being cut: the line, and then
+            // what stands behind the `)` of each of its groups.
+            let mut text = assembled.clone();
+            // The operator such a `)` carries on with.
+            let mut lead: Option<ChainOp> = None;
+            loop {
+                if chain_is_incomplete(&text) || (lead.is_some() && text.trim().is_empty()) {
+                    return Err(format!(
+                        "a `&&` or `||` needs a request on both sides, on one line: `{}`",
+                        if lead.is_some() { format!(") {} {}", lead.map_or("", ChainOp::as_str), text.trim()) } else { text.trim().to_string() }.trim()
+                    ));
                 }
-            }
-            if segments.len() > 1 {
-                // A directive can't be chained: it would otherwise be dropped
-                // on the quiet, or worse, taken for the previous request.
-                if let Some((_, bad)) = segments.iter().find(|(_, s)| parse_request_line(s).is_none()) {
-                    return Err(format!("chain segment is not a request: `{}`", bad.trim()));
+                let parts = split_request_chain(&text);
+                let count = parts.len();
+                let chained = count > 1 || lead.is_some();
+                let mut opens = None;
+                for (i, (op, part)) in parts.into_iter().enumerate() {
+                    let op = match (i, lead) {
+                        (0, Some(lead)) => lead,
+                        _ => op,
+                    };
+                    if let Some(behind) = part.strip_prefix('(') {
+                        let behind = behind.trim();
+                        if i + 1 != count || !(behind.is_empty() || behind.starts_with('#')) {
+                            return Err(GROUP_USAGE.to_string());
+                        }
+                        opens = Some(op);
+                    } else if chained && split_first_word(&part).0.eq_ignore_ascii_case("exit") {
+                        if part.trim().len() > "exit".len() {
+                            return Err(format!("{}: `{}`", EXIT_USAGE, part.trim()));
+                        }
+                        segments.push((op, ChainPart::Exit));
+                    } else {
+                        // A file body in an imported file is a file in its repository.
+                        let part = match within {
+                            Some(repo) => rebase_at_body(&part, base_dir, repo)?,
+                            None => part,
+                        };
+                        // A directive can't be chained: it would otherwise be dropped
+                        // on the quiet, or worse, taken for the previous request.
+                        if chained && parse_request_line(&part).is_none() {
+                            return Err(format!("chain segment is not a request: `{}`", part.trim()));
+                        }
+                        refuse_request(&part)?;
+                        segments.push((op, ChainPart::Request(part)));
+                    }
                 }
+                let Some(op) = opens else { break };
+                // The lines of the group, to its `)`: steps of their own.
+                let outer = std::mem::take(&mut program.steps);
+                let closed = read_api_lines(lines, file, true, base_dir, within, aliases, chain, program, session, included_as);
+                let inner = std::mem::replace(&mut program.steps, outer);
+                let behind = closed?.unwrap_or_default();
+                segments.push((op, ChainPart::Group(inner)));
+                let behind = behind.trim();
+                if behind.is_empty() || behind.starts_with('#') {
+                    break;
+                }
+                let (op, tail) = match (behind.strip_prefix("&&"), behind.strip_prefix("||")) {
+                    (Some(tail), _) => (ChainOp::And, tail),
+                    (_, Some(tail)) => (ChainOp::Or, tail),
+                    _ => return Err(format!("behind the `)` of a group stands a `&&`, a `||` or nothing: `) {}`", behind)),
+                };
+                lead = Some(op);
+                // What stands behind it, with the lines its body goes on over.
+                let mut whole = tail.to_string();
+                text = loop {
+                    let (cleaned, depth) = strip_body_comments_and_count(&whole);
+                    if depth <= 0 {
+                        break escape_newlines_in_strings(&cleaned);
+                    }
+                    let Some(next) = lines.next() else {
+                        return Err(format!("unclosed body at end of bulk file (depth {})", depth));
+                    };
+                    whole.push('\n');
+                    whole.push_str(next);
+                };
             }
-            for (_, segment) in &segments {
-                refuse_request(segment)?;
+            // Nothing of a chain is reached behind the end of the run.
+            if segments.iter().rev().skip(1).any(|(_, part)| *part == ChainPart::Exit) {
+                return Err(format!("{}: `{}`", EXIT_USAGE, assembled.trim()));
             }
-            place.request(if segments.len() > 1 { "" } else { &assembled });
-            program.steps.push(if segments.len() > 1 {
-                BulkStep::Chain(segments)
-            } else {
-                match (within, segments.pop()) {
-                    (Some(_), Some((_, rebased))) => BulkStep::Request(rebased),
-                    _ => BulkStep::Request(assembled),
+            let one_request = matches!(&segments[..], [(_, ChainPart::Request(_))]);
+            file.place.request(if one_request { &assembled } else { "" });
+            program.steps.push(match (segments.len(), within, segments.pop()) {
+                (0, _, _) => BulkStep::Request(assembled),
+                (1, Some(_), Some((_, ChainPart::Request(rebased)))) => BulkStep::Request(rebased),
+                // In a group a line is indented, which is not its request's.
+                (1, None, Some((_, ChainPart::Request(_)))) if group => BulkStep::Request(assembled.trim_start().to_string()),
+                (1, None, Some((_, ChainPart::Request(_)))) => BulkStep::Request(assembled),
+                (_, _, last) => {
+                    segments.extend(last);
+                    BulkStep::Chain(segments)
                 }
             });
-            current.clear();
         }
     }
 
@@ -13550,8 +13798,11 @@ fn split_bulk_requests_inner(
             depth
         ));
     }
+    if group {
+        return Err("a group is never closed: a `)` on a line of its own closes it".to_string());
+    }
 
-    Ok(set)
+    Ok(None)
 }
 
 /// Split a multi-line bulk file into an ordered program of requests and `sleep`
@@ -14011,31 +14262,7 @@ fn run_bulk_program(config: &mut Config, contents: &str, base_dir: Option<&std::
             .import_notes
             .iter()
             .map(|note| note.text.clone())
-            .chain(program.steps.iter().flat_map(|step| match step {
-                BulkStep::Request(r) => parse_request_line(r)
-                    .map(|(method, uri, body)| format_request_preview(&method, &uri, &body))
-                    .into_iter()
-                    .collect::<Vec<_>>(),
-                // Show every segment, marked with its operator so it's clear the
-                // later ones are conditional on the earlier ones.
-                BulkStep::Chain(segments) => segments
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, (op, r))| {
-                        parse_request_line(r).map(|(method, uri, body)| {
-                            let line = format_request_preview(&method, &uri, &body);
-                            if i == 0 { line } else { format!("{} {}", op.as_str(), line) }
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-                BulkStep::Sleep(d) => vec![format!("sleep {}", format_duration(*d))],
-                BulkStep::SleepWhile { interval, negate, request } => {
-                    vec![format_sleep_while(*interval, *negate, request)]
-                }
-                BulkStep::Assert { negate, request } => vec![format_assert(*negate, request)],
-                BulkStep::Confirm(message) => vec![format_confirm(message)],
-                BulkStep::Set { written, .. } => written.iter().map(|line| line.shown.clone()).collect(),
-            }))
+            .chain(preview_of_steps(&program.steps))
             .collect();
         if !confirm_preview(&preview_lines, &config.base_uri) {
             return;
@@ -14058,7 +14285,59 @@ fn run_bulk_program(config: &mut Config, contents: &str, base_dir: Option<&std::
         }
     }
 
-    for step in &program.steps {
+    run_bulk_steps(config, &program.steps, &mut None);
+}
+
+/// The lines of the `-p` preview for `steps`: a request as it is logged, a
+/// chain a line a segment, and the lines of a group indented under its `(`.
+fn preview_of_steps(steps: &[BulkStep]) -> Vec<String> {
+    let request = |r: &str| parse_request_line(r).map(|(method, uri, body)| format_request_preview(&method, &uri, &body));
+    steps
+        .iter()
+        .flat_map(|step| match step {
+            BulkStep::Request(r) => request(r).into_iter().collect::<Vec<_>>(),
+            // Show every segment, marked with its operator so it's clear the
+            // later ones are conditional on the earlier ones.
+            BulkStep::Chain(segments) => segments
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (op, part))| {
+                    let marked = |line: String| if i == 0 { line } else { format!("{} {}", op.as_str(), line) };
+                    match part {
+                        ChainPart::Request(r) => request(r).map(marked).into_iter().collect::<Vec<_>>(),
+                        ChainPart::Exit => vec![marked("exit".to_string())],
+                        ChainPart::Group(steps) => std::iter::once(marked("(".to_string()))
+                            .chain(preview_of_steps(steps).into_iter().map(|line| format!("  {}", line)))
+                            .chain(std::iter::once(")".to_string()))
+                            .collect(),
+                    }
+                })
+                .collect::<Vec<_>>(),
+            BulkStep::Exit => vec!["exit".to_string()],
+            BulkStep::Sleep(d) => vec![format!("sleep {}", format_duration(*d))],
+            BulkStep::SleepWhile { interval, negate, request } => {
+                vec![format_sleep_while(*interval, *negate, request)]
+            }
+            BulkStep::Assert { negate, request } => vec![format_assert(*negate, request)],
+            BulkStep::Confirm(message) => vec![format_confirm(message)],
+            BulkStep::Set { written, .. } => written.iter().map(|line| line.shown.clone()).collect(),
+        })
+        .collect()
+}
+
+/// An `exit` that was reached: the line in the log of a silent batch.
+fn say_exit(config: &Config) {
+    if config.bulk_silent {
+        outln!("{}", "exit".dimmed());
+    }
+}
+
+/// Run `steps` in order: those of a program, or of a group in a chain.
+/// Returns `false` when the run ends there (an `exit`, a declined `confirm`).
+/// `last` is given what the last request they sent answered, which is what a
+/// group is to the chain it stands in.
+fn run_bulk_steps(config: &mut Config, steps: &[BulkStep], last: &mut Option<RequestOutcome>) -> bool {
+    for step in steps {
         match step {
             BulkStep::Sleep(d) => {
                 if config.bulk_silent {
@@ -14067,21 +14346,27 @@ fn run_bulk_program(config: &mut Config, contents: &str, base_dir: Option<&std::
                 thread::sleep(*d);
             }
             BulkStep::Request(request) => {
-                run_bulk_request(config, request);
+                if let Some(outcome) = run_bulk_request(config, request) {
+                    *last = Some(outcome);
+                }
+            }
+            BulkStep::Exit => {
+                say_exit(config);
+                return false;
             }
             BulkStep::SleepWhile { interval, negate, request } => {
                 if !run_sleep_while(config, *interval, *negate, request) {
-                    return;
+                    return false;
                 }
             }
             BulkStep::Assert { negate, request } => {
                 if !run_assert(config, *negate, request) {
-                    return;
+                    return false;
                 }
             }
             BulkStep::Confirm(message) => {
                 if !run_confirm(config, message) {
-                    return;
+                    return false;
                 }
             }
             BulkStep::Set { written, file, .. } => {
@@ -14097,12 +14382,33 @@ fn run_bulk_program(config: &mut Config, contents: &str, base_dir: Option<&std::
                 // Outcome of the last EXECUTED segment; skipped segments leave
                 // it alone (that's what makes `a && b || c` an if-then-else).
                 let mut prev: Option<RequestOutcome> = None;
-                let mut skipped = 0usize;
-                for (i, (op, segment)) in segments.iter().enumerate() {
+                let mut skipped = Skipped::default();
+                for (i, (op, part)) in segments.iter().enumerate() {
                     if !chain_segment_should_run(prev, *op) {
-                        skipped += 1;
+                        skipped.see(part);
                         continue;
                     }
+                    let segment = match part {
+                        ChainPart::Request(segment) => segment,
+                        ChainPart::Exit => {
+                            note_skipped_chain(config, &skipped);
+                            say_exit(config);
+                            return false;
+                        }
+                        // The lines of a group run as lines do: a failed one
+                        // is logged and the next runs. The group is to the
+                        // chain what its last request answered, and a yes
+                        // where it sent none. One that got no answer is
+                        // neither: the rest of the chain is passed over.
+                        ChainPart::Group(steps) => {
+                            let mut sent = None;
+                            if !run_bulk_steps(config, steps, &mut sent) {
+                                return false;
+                            }
+                            prev = Some(sent.unwrap_or(RequestOutcome::Truthy));
+                            continue;
+                        }
+                    };
                     // A segment with something after it is a condition, and a
                     // condition may answer "no". The last one is just a request.
                     config.expect_falsy = i + 1 < segments.len();
@@ -14125,10 +14431,14 @@ fn run_bulk_program(config: &mut Config, contents: &str, base_dir: Option<&std::
                         Some(RequestOutcome::Aborted) => break,
                     }
                 }
-                note_skipped_chain(config, skipped);
+                if prev.is_some() {
+                    *last = prev;
+                }
+                note_skipped_chain(config, &skipped);
             }
         }
     }
+    true
 }
 
 /// Run an `assert [not] <request>` step. The request goes out like any other
@@ -14265,12 +14575,8 @@ fn run_bulk_request(config: &mut Config, request: &str) -> Option<RequestOutcome
 
 /// Report that a falsy condition cut a chain short, so a skipped write is never
 /// silent. Goes to whichever stream carries that run's log.
-fn note_skipped_chain(config: &Config, skipped: usize) {
-    if skipped == 0 {
-        return;
-    }
-    let plural = if skipped == 1 { "request" } else { "requests" };
-    let note = format!("↳ skipped {} {}", skipped, plural);
+fn note_skipped_chain(config: &Config, skipped: &Skipped) {
+    let Some(note) = skipped.note() else { return };
     if config.bulk_silent {
         outln!("{}", note.dimmed());
     } else {
@@ -18349,6 +18655,10 @@ fn handle_key_event(
             } else {
                 let input = state.input.trim().to_string();
                 let input = if input.is_empty() { "GET /".to_string() } else { input };
+                // `exit`, typed: the session ends, as a run of a file does.
+                if input.eq_ignore_ascii_case("exit") {
+                    return Ok((true, None));
+                }
 
                 // The line is read the way a `.api` file is read, so the same
                 // text means the same thing here. One request keeps the
@@ -18357,7 +18667,7 @@ fn handle_key_event(
                 // lines at once, a typo — runs as a program.
                 let (request, segments) = match classify_prompt_line(&input) {
                     PromptLine::Request(r) => (r, Vec::new()),
-                    PromptLine::Chain(s) => (s[0].1.clone(), s),
+                    PromptLine::Chain(s) => (s[0].1.request().unwrap_or_default().to_string(), s),
                     PromptLine::Program => {
                         state.history.push(input.clone());
                         append_history(&input);
@@ -18394,7 +18704,7 @@ fn handle_key_event(
                             // The per-segment restore keeps the full chain on the
                             // input line throughout, so it can be re-sent or edited
                             // without retyping — no post-hoc restore needed.
-                            execute_request_chain(state, stdout, &segments, &input)?;
+                            execute_request_chain(state, stdout, &segments, &input, &mut None)?;
                         } else {
                             execute_request(state, stdout)?;
                         }
@@ -19623,23 +19933,47 @@ fn execute_request(state: &mut AppState, stdout: &mut io::Stdout) -> io::Result<
 fn execute_request_chain(
     state: &mut AppState,
     stdout: &mut io::Stdout,
-    segments: &[(ChainOp, String)],
+    segments: &[(ChainOp, ChainPart)],
     full_chain: &str,
+    // Given what the last request of the chain answered.
+    last: &mut Option<RequestOutcome>,
 ) -> io::Result<bool> {
     // Published so every per-segment input restore shows the whole chain.
     state.chain_input = Some(full_chain.to_string());
-    let result: io::Result<(usize, bool, bool)> = (|| {
+    let result: io::Result<(Skipped, bool, bool)> = (|| {
         // Outcome of the last EXECUTED segment; skipped segments leave it
         // alone (that's what makes `a && b || c` an if-then-else).
         let mut prev: Option<RequestOutcome> = None;
-        let mut skipped = 0usize;
+        let mut skipped = Skipped::default();
         let mut cut_short = false;
         let mut fail_fast = false;
-        for (i, (op, segment)) in segments.iter().enumerate() {
+        for (i, (op, part)) in segments.iter().enumerate() {
             if !chain_segment_should_run(prev, *op) {
-                skipped += 1;
+                skipped.see(part);
                 continue;
             }
+            let segment = match part {
+                ChainPart::Request(segment) => segment,
+                // The program this chain is part of ends here.
+                ChainPart::Exit => {
+                    log_directive_line(state, stdout, "exit".dimmed().to_string())?;
+                    cut_short = true;
+                    break;
+                }
+                // As in a batch: the group is what its last request
+                // answered, and a yes where it sent none.
+                ChainPart::Group(steps) => {
+                    let mut sent = None;
+                    let stopped = run_program_steps(state, stdout, steps, &mut sent)?.is_some();
+                    state.chain_input = Some(full_chain.to_string());
+                    if stopped {
+                        cut_short = true;
+                        break;
+                    }
+                    prev = Some(sent.unwrap_or(RequestOutcome::Truthy));
+                    continue;
+                }
+            };
             parse_input(state, segment);
             // A segment with something after it is a condition, and a
             // condition may answer "no". The last one is just a request.
@@ -19660,18 +19994,21 @@ fn execute_request_chain(
                 // Errored or aborted ends the chain — a following `||` does
                 // NOT catch it. The reason is already on screen.
                 RequestOutcome::Errored => {
-                    skipped += segments.len() - i - 1;
+                    segments[i + 1..].iter().for_each(|(_, part)| skipped.see(part));
                     cut_short = true;
                     break;
                 }
                 // The abort is what the hint line says: nothing was
                 // skipped that the user did not stop.
                 RequestOutcome::Aborted => {
-                    skipped = 0;
+                    skipped = Skipped::default();
                     cut_short = true;
                     break;
                 }
             }
+        }
+        if prev.is_some() {
+            *last = prev;
         }
         Ok((skipped, cut_short, fail_fast))
     })();
@@ -19681,9 +20018,8 @@ fn execute_request_chain(
     let (skipped, cut_short, fail_fast) = result?;
     if fail_fast {
         show_fail_fast_stop(state, stdout)?;
-    } else if skipped > 0 {
-        let plural = if skipped == 1 { "request" } else { "requests" };
-        state.status_msg = format!("↳ skipped {} {}", skipped, plural);
+    } else if let Some(note) = skipped.note() {
+        state.status_msg = note;
         state.status_msg_at = Some(Instant::now());
         render(stdout, state)?;
     }
@@ -19695,7 +20031,7 @@ enum PromptLine {
     /// Exactly one request, its text normalised as a file's would be.
     Request(String),
     /// Exactly one `&&`/`||` chain.
-    Chain(Vec<(ChainOp, String)>),
+    Chain(Vec<(ChainOp, ChainPart)>),
     /// Anything else, including a line that doesn't parse — `run_program_line`
     /// reports that.
     Program,
@@ -19727,7 +20063,9 @@ fn classify_prompt_line(input: &str) -> PromptLine {
         Ok(mut program) if program.url_conditions.is_empty() && program.steps.len() == 1 => {
             match program.steps.pop() {
                 Some(BulkStep::Request(r)) => PromptLine::Request(r),
-                Some(BulkStep::Chain(s)) => PromptLine::Chain(s),
+                // A chain with a group or an `exit` is a program: its
+                // lines are a file's lines.
+                Some(BulkStep::Chain(s)) if s.iter().all(|(_, part)| part.request().is_some()) => PromptLine::Chain(s),
                 _ => PromptLine::Program,
             }
         }
@@ -19802,7 +20140,7 @@ fn run_program_line(state: &mut AppState, stdout: &mut io::Stdout, line: &str) -
     // Published so every per-request input restore shows the typed line.
     state.chain_input = Some(line.to_string());
     *gates_in_force() = program_gates(&program);
-    let result = run_program_steps(state, stdout, &program.steps);
+    let result = run_program_steps(state, stdout, &program.steps, &mut None);
     gates_in_force().clear();
     // Stopped inside a file or not: what a file had set was that file's.
     state.config.file = Settings::default();
@@ -20065,9 +20403,17 @@ fn run_program_steps(
     state: &mut AppState,
     stdout: &mut io::Stdout,
     steps: &[BulkStep],
+    // Given what the last request of the steps answered: what a group is to
+    // the chain it stands in.
+    last: &mut Option<RequestOutcome>,
 ) -> io::Result<Option<usize>> {
     for (at, step) in steps.iter().enumerate() {
         let keep_going = match step {
+            // The program ends here, and the session stays.
+            BulkStep::Exit => {
+                log_directive_line(state, stdout, "exit".dimmed().to_string())?;
+                false
+            }
             BulkStep::Request(request) => {
                 parse_input(state, request);
                 // A plain line that is answered with an error status is
@@ -20075,7 +20421,9 @@ fn run_program_steps(
                 // whose outfile could not be written (which `-f` stops at).
                 // What got no answer at all (esc, no connection) stops the
                 // program.
-                let answered = match execute_request(state, stdout)? {
+                let outcome = execute_request(state, stdout)?;
+                *last = Some(outcome);
+                let answered = match outcome {
                     RequestOutcome::Truthy | RequestOutcome::Falsy => true,
                     RequestOutcome::Errored => {
                         (state.write_failed && !state.config.fail_fast)
@@ -20092,7 +20440,7 @@ fn run_program_steps(
             }
             BulkStep::Chain(segments) => {
                 let full = state.chain_input.clone().unwrap_or_default();
-                let ok = execute_request_chain(state, stdout, segments, &full)?;
+                let ok = execute_request_chain(state, stdout, segments, &full, last)?;
                 // The chain runner clears this on exit; the program still needs it.
                 state.chain_input = Some(full);
                 ok
@@ -24957,7 +25305,7 @@ struct FilePathContext {
     words: Vec<String>,
 }
 
-const DIRECTIVES: [&str; 6] = ["sleep", "assert", "confirm", "url", "import", "set"];
+const DIRECTIVES: [&str; 7] = ["sleep", "assert", "confirm", "url", "import", "set", "exit"];
 
 /// The include path being typed, when the line can only be one: a single line
 /// that is no chain and whose first word is no method, directive or `/path`.
@@ -31612,8 +31960,8 @@ mod tests {
             [
                 BulkStep::Request("GET /first".to_string()),
                 BulkStep::Chain(vec![
-                    (ChainOp::And, "PUT /a {\n  \"x\": 1, \n  \"y\": \"l1\\nl2\"\n}".to_string()),
-                    (ChainOp::And, "GET /b".to_string()),
+                    (ChainOp::And, ChainPart::Request("PUT /a {\n  \"x\": 1, \n  \"y\": \"l1\\nl2\"\n}".to_string())),
+                    (ChainOp::And, ChainPart::Request("GET /b".to_string())),
                 ]),
                 BulkStep::Request("GET /last".to_string()),
             ]
@@ -32154,10 +32502,11 @@ mod tests {
         match &prog.steps[0] {
             BulkStep::Chain(segments) => {
                 assert_eq!(segments.len(), 2, "got: {segments:?}");
-                assert_eq!(segments[0], (ChainOp::And, "GET /people/123".to_string()));
+                assert_eq!(segments[0], (ChainOp::And, ChainPart::Request("GET /people/123".to_string())));
                 assert_eq!(segments[1].0, ChainOp::And);
-                assert!(segments[1].1.starts_with("PUT /people/123 {"), "got: {}", segments[1].1);
-                assert!(segments[1].1.contains("Joe"));
+                let put = segments[1].1.request().unwrap();
+                assert!(put.starts_with("PUT /people/123 {"), "got: {}", put);
+                assert!(put.contains("Joe"));
             }
             other => panic!("expected a chain, got: {other:?}"),
         }
@@ -32279,7 +32628,7 @@ mod tests {
             .iter()
             .flat_map(|step| match step {
                 BulkStep::Request(r) => vec![r.clone()],
-                BulkStep::Chain(segments) => segments.iter().map(|(_, s)| s.clone()).collect(),
+                BulkStep::Chain(segments) => segments.iter().filter_map(|(_, s)| s.request().map(str::to_string)).collect(),
                 _ => Vec::new(),
             })
             .collect()
@@ -36394,7 +36743,7 @@ mod tests {
         // In a chain the comment ends the line, not a segment.
         assert_eq!(
             steps("GET /a && GET /b # both"),
-            [BulkStep::Chain(vec![(ChainOp::And, "GET /a".to_string()), (ChainOp::And, "GET /b".to_string())])]
+            [BulkStep::Chain(vec![(ChainOp::And, ChainPart::Request("GET /a".to_string())), (ChainOp::And, ChainPart::Request("GET /b".to_string()))])]
         );
         // Directives.
         assert_eq!(steps("sleep 2 # wait"), [BulkStep::Sleep(Duration::from_secs(2))]);
@@ -37340,8 +37689,8 @@ mod tests {
         assert_eq!(
             steps,
             [BulkStep::Chain(vec![
-                (ChainOp::And, "GET /a\t> out.json".to_string()),
-                (ChainOp::And, "GET /b\t>> b.json".to_string())
+                (ChainOp::And, ChainPart::Request("GET /a\t> out.json".to_string())),
+                (ChainOp::And, ChainPart::Request("GET /b\t>> b.json".to_string()))
             ])]
         );
     }
@@ -40898,7 +41247,7 @@ mod tests {
             .map(|step| match step {
                 BulkStep::Request(request) => format!("request {:?}", words_read(request)),
                 BulkStep::Chain(segments) => {
-                    let segments: Vec<_> = segments.iter().map(|(op, request)| (op, words_read(request))).collect();
+                    let segments: Vec<_> = segments.iter().map(|(op, request)| (op, words_read(request.request().unwrap_or_default()))).collect();
                     format!("chain {:?}", segments)
                 }
                 BulkStep::SleepWhile { interval, negate, request } => {
@@ -42163,4 +42512,167 @@ PUT /flags/open true   > /tmp/f.json
         "was \"x\", needs to be \"y\"",
         "↑/↓ to move, tab for suggestions, enter to confir…",
     ];
+
+    /// The steps of `text`, a chain as its operators and parts.
+    fn parts_read(text: &str) -> Vec<BulkStep> {
+        split_bulk_requests(text, None).unwrap_or_else(|e| panic!("{}:\n{}", e, text)).steps
+    }
+
+    fn part(request: &str) -> ChainPart {
+        ChainPart::Request(request.to_string())
+    }
+
+    #[test]
+    fn a_group_is_a_segment_of_its_chain_with_steps_of_its_own() {
+        let get = |uri: &str| BulkStep::Request(format!("GET {}", uri));
+        assert_eq!(
+            parts_read("GET /a && (\n  GET /b\n  sleep 1\n  exit\n)\nGET /c\n"),
+            [
+                BulkStep::Chain(vec![
+                    (ChainOp::And, part("GET /a")),
+                    (ChainOp::And, ChainPart::Group(vec![get("/b"), BulkStep::Sleep(Duration::from_secs(1)), BulkStep::Exit])),
+                ]),
+                get("/c"),
+            ]
+        );
+        // the chain goes on behind the `)`, with a group or with a request
+        // whose body spans lines
+        assert_eq!(
+            parts_read("GET /a && (\nGET /b\n) || (\nGET /c\n) && PUT /d {\n  \"x\": 1\n} # done\nGET /e"),
+            [
+                BulkStep::Chain(vec![
+                    (ChainOp::And, part("GET /a")),
+                    (ChainOp::And, ChainPart::Group(vec![get("/b")])),
+                    (ChainOp::Or, ChainPart::Group(vec![get("/c")])),
+                    (ChainOp::And, part("PUT /d {\n  \"x\": 1\n}")),
+                ]),
+                get("/e"),
+            ]
+        );
+        // groups nest, a comment may stand behind a `(` and a `)`, and a
+        // group may hold nothing
+        assert_eq!(
+            parts_read("GET /a && (   # dev\n  # note\n  GET /b || (\n    GET /c\n  )   # inner\n)\nGET /d && (\n)"),
+            [
+                BulkStep::Chain(vec![
+                    (ChainOp::And, part("GET /a")),
+                    (
+                        ChainOp::And,
+                        ChainPart::Group(vec![BulkStep::Chain(vec![
+                            (ChainOp::And, part("GET /b")),
+                            (ChainOp::Or, ChainPart::Group(vec![get("/c")])),
+                        ])])
+                    ),
+                ]),
+                BulkStep::Chain(vec![(ChainOp::And, part("GET /d")), (ChainOp::And, ChainPart::Group(vec![]))]),
+            ]
+        );
+        // the parentheses of a URI operator are the URI's
+        assert_eq!(parts_read("GET /a~where(x=1) && GET /b~where(\"(\"=y)").len(), 1);
+    }
+
+    #[test]
+    fn exit_is_a_line_of_its_own_or_the_last_of_a_chain() {
+        assert_eq!(parts_read("GET /a\nexit\nGET /b"), [BulkStep::Request("GET /a".into()), BulkStep::Exit, BulkStep::Request("GET /b".into())]);
+        assert_eq!(parts_read("EXIT   # done"), [BulkStep::Exit]);
+        assert_eq!(
+            parts_read("GET /a && GET /b || exit"),
+            [BulkStep::Chain(vec![(ChainOp::And, part("GET /a")), (ChainOp::And, part("GET /b")), (ChainOp::Or, ChainPart::Exit)])]
+        );
+        for (text, says) in [
+            ("exit 1", "`exit` takes no value"),
+            ("exit now", "`exit` takes no value"),
+            ("GET /a && exit 1", "`exit` takes no value"),
+            ("GET /a && exit && GET /b", "`exit` takes no value"),
+            ("exit && GET /a", "`exit` takes no value"),
+            ("assert exit", "assert condition is not a request"),
+            ("sleep while exit", "sleep while condition is not a request"),
+        ] {
+            let said = split_bulk_requests(text, None).unwrap_err();
+            assert!(said.contains(says), "{text}: {said}");
+        }
+        // a file of that name is still included, by a path
+        let said = split_bulk_requests("./exit", None).unwrap_err();
+        assert!(said.contains("include not found"), "{said}");
+    }
+
+    #[test]
+    fn a_group_that_is_not_written_as_one_stops_the_file() {
+        for (text, says) in [
+            ("(\nGET /a\n)", "a group stands behind a `&&` or `||`"),
+            ("( GET /a )", "a group stands behind a `&&` or `||`"),
+            ("GET /a && ( GET /b )", "a group stands behind a `&&` or `||`"),
+            ("GET /a && ( && GET /b", "a group stands behind a `&&` or `||`"),
+            (")", "a `)` closes a group, and none is open"),
+            ("GET /a && (\nGET /b\n)\n)", "a `)` closes a group, and none is open"),
+            ("GET /a && (\nGET /b", "a group is never closed"),
+            ("GET /a && (\nGET /b && (\nGET /c\n)", "a group is never closed"),
+            ("GET /a && (\nGET /b\n) GET /c", "behind the `)` of a group stands a `&&`, a `||` or nothing: `) GET /c`"),
+            ("GET /a && (\nGET /b\n) ||", "needs a request on both sides"),
+            ("GET /a && (\nGET /b\n) || sleep 1", "chain segment is not a request: `sleep 1`"),
+            ("GET /a && (\nPUT /b {\n)", "unclosed body"),
+            ("GET /a && (\nset {\"raw\":true}\n)", "a `set` line can't stand in a group"),
+            ("GET /a && (\nurl has x\n)", "a `url` line can't stand in a group"),
+            ("GET /a && (\nimport dir d {\"path\":\".\"}\n)", "an `import` can't stand in a group"),
+            ("GET /a && (\n{\"title\":{}}\n)", "a describe block must come before the first request"),
+        ] {
+            let said = split_bulk_requests(text, None).unwrap_err();
+            assert!(said.contains(says), "{text}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_group_and_an_exit_are_in_the_preview_and_what_a_group_asserts_is_listed() {
+        let program = split_bulk_requests(
+            "GET /a && (\n  PUT /b {\"x\": 1}\n  GET /c || (\n    exit\n  )\n  PUT /assert {\"api/v1/a\":{\"is\":1}}\n) || exit\nexit",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            preview_of_steps(&program.steps),
+            [
+                "GET /a",
+                "&& (",
+                "  PUT /b {\"x\":1}",
+                "  GET /c",
+                "  || (",
+                "    exit",
+                "  )",
+                "  PUT /assert {\"api/v1/a\":{\"is\":1}}",
+                ")",
+                "|| exit",
+                "exit",
+            ]
+        );
+        assert_eq!(collect_assertions(&program, "/api/v1").unwrap(), [serde_json::json!({"api/v1/a": {"is": 1}})]);
+    }
+
+    #[test]
+    fn what_a_chain_passed_over_is_said_by_what_it_was() {
+        let note = |parts: &[ChainPart]| {
+            let mut skipped = Skipped::default();
+            parts.iter().for_each(|part| skipped.see(part));
+            skipped.note()
+        };
+        assert_eq!(note(&[]), None);
+        assert_eq!(note(&[ChainPart::Exit]), None);
+        assert_eq!(note(&[part("GET /a")]).as_deref(), Some("↳ skipped 1 request"));
+        assert_eq!(note(&[part("GET /a"), part("GET /b")]).as_deref(), Some("↳ skipped 2 requests"));
+        assert_eq!(note(&[ChainPart::Group(vec![])]).as_deref(), Some("↳ skipped 1 group"));
+        assert_eq!(
+            note(&[part("GET /a"), ChainPart::Group(vec![]), ChainPart::Group(vec![]), ChainPart::Exit]).as_deref(),
+            Some("↳ skipped 1 request and 2 groups")
+        );
+    }
+
+    #[test]
+    fn format_indents_the_lines_of_a_group() {
+        let text = "GET /about/env/==dev   &&   (\ndev.api\n     # a note\n\n  PUT /x {\n\"a\": [1,\n2], \"s\": \"raw\n  text\"\n} > /tmp/x.json\n  GET /a && (\nsleep   1\nexit\n)   # inner\n      exit   # done\n)   ||   (\nPUT /fallback {\"a\":1}\n) && PUT /after {\n\"b\": 2\n}\nGET /b   &&   exit\n  # top\nGET /end\n";
+        let formatted = "GET /about/env/==dev && (\n  dev.api\n  # a note\n\n  PUT /x {\n    \"a\": [\n      1,\n      2\n    ],\n    \"s\": \"raw\n  text\"\n  } > /tmp/x.json\n  GET /a && (\n    sleep 1\n    exit\n  )   # inner\n  exit   # done\n) || (\n  PUT /fallback {\"a\": 1}\n) && PUT /after {\n  \"b\": 2\n}\nGET /b && exit\n  # top\nGET /end\n";
+        assert_eq!(format_api_text(text, false), formatted);
+        assert_eq!(format_api_text(formatted, false), formatted);
+        // and the file is the file it was, but for a file that is not there
+        let read = |text: &str| preview_of_steps(&parts_read(&text.replace("dev.api", "sleep 3")));
+        assert_eq!(read(formatted), read(text));
+    }
 }

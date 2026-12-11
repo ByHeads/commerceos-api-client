@@ -692,6 +692,7 @@ fn prepare(dir: &Path) {
     std::fs::write(dir.join("body.json"), r#"{"from":"file"}"#).unwrap();
     std::fs::write(dir.join("t.receipt"), "Kvitto \"{{name}}\"\n  rad två\n").unwrap();
     std::fs::write(dir.join("seed.api"), "GET /inc1\nGET /inc2\n").unwrap();
+    std::fs::write(dir.join("stop.api"), "GET /inc1\nexit\nGET /never\n").unwrap();
     std::fs::create_dir_all(dir.join("inc")).unwrap();
     std::fs::write(dir.join("inc/a.api"), "GET /g1\n").unwrap();
     std::fs::write(dir.join("inc/b.api"), "GET /g2\n").unwrap();
@@ -1135,6 +1136,46 @@ fn cases(dir: &Path) -> Vec<Case> {
         case("stops after a failed assert", "assert /missing\nGET /never", None, &["GET /missing"]).fails("assertion failed"),
         case("stops after an error status", "GET /a && GET /boom && GET /never", None, &["GET /a", "GET /boom"])
             .fails("500 Internal Server Error"),
+        // A group: lines of their own behind a `&&` or `||`
+        case("a group runs on a yes", "GET /a && (\n  GET /b\n  PUT /c {\n    \"x\": 1\n  }\n)\nGET /d", None, &[
+            "GET /a",
+            "GET /b",
+            "PUT /c {\n    \"x\": 1\n  }",
+            "GET /d",
+        ]),
+        case("a group is passed over on a no", "GET /missing && (\n  GET /never\n)\nGET /d", None, &["GET /missing", "GET /d"]),
+        case("a group as the else", "GET /missing && (\nGET /never\n) || (\nGET /else\n)", None, &["GET /missing", "GET /else"]),
+        case("the else is passed over on a yes", "GET /a && (\nGET /b\n) || (\nGET /never\n)\nGET /d", None, &["GET /a", "GET /b", "GET /d"]),
+        case("a group is what its last request answered", "GET /a && (\nGET /b\nGET /missing\n) || GET /else", None, &[
+            "GET /a",
+            "GET /b",
+            "GET /missing",
+            "GET /else",
+        ]),
+        case("a failed line in a group does not end it", "GET /a && (\nGET /missing\nGET /b\n) && GET /c", None, &[
+            "GET /a",
+            "GET /missing",
+            "GET /b",
+            "GET /c",
+        ]),
+        case("a group in a group, and an include", "GET /a && (\n  GET /zero || (\n    seed.api\n  )\n  GET /b\n)", None, &[
+            "GET /a",
+            "GET /zero",
+            "GET /inc1",
+            "GET /inc2",
+            "GET /b",
+        ]),
+        case("a group that is never closed", "GET /a && (\nGET /b", None, &[]).fails("a group is never closed"),
+        case("a set line in a group", "GET /a && (\nset {\"raw\":true}\n)", None, &[]).fails("a `set` line can't stand in a group"),
+        // `exit`: the run ends there, and it is no failure
+        case("exit ends the run", "GET /a\nexit\nGET /never", None, &["GET /a"]),
+        case("exit in capitals, with a comment", "GET /a\nEXIT   # done\nGET /never", None, &["GET /a"]),
+        case("exit last in a chain", "GET /a && exit\nGET /never", Some(&["GET", "/a", "&&", "exit"]), &["GET /a"]),
+        case("an exit that is not reached", "GET /missing && exit\nGET /d", None, &["GET /missing", "GET /d"]),
+        case("exit as the else", "GET /missing && GET /never || exit\nGET /never", None, &["GET /missing"]),
+        case("exit in a group", "GET /a && (\n  GET /b\n  exit\n)\nGET /never", None, &["GET /a", "GET /b"]),
+        case("exit in an included file ends the run", "stop.api\nGET /never", None, &["GET /inc1"]),
+        case("exit with a value", "GET /a\nexit 1", None, &[]).fails("`exit` takes no value"),
     ]
 }
 
@@ -15412,4 +15453,72 @@ fn param_mode_fits_its_form_to_the_terminal() {
         let after = pty::rows(&term.screen, cols as usize).join("\n");
         assert!(!after.contains("to move") && !after.contains("Add the missing values"), "{size}\n{after}");
     }
+}
+
+/// What a silent batch logs of a group and of an `exit`, and what `-f` does
+/// in a group: a line of a group is a plain line.
+#[test]
+fn a_group_and_an_exit_in_the_log_of_a_batch() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("g.api"),
+        "GET /missing && GET /never && (\n  GET /never\n) || (\n  GET /b\n) || exit\nGET /a && (\n  GET /missing\n  GET /c\n  exit\n)\nGET /never\n",
+    )
+    .unwrap();
+    let got = run_in(&server, dir.path(), &["-s", "g.api"]);
+    assert_eq!(got.code, Some(0), "{}", got.stderr);
+    assert_eq!(got.sent, ["GET /missing", "GET /b", "GET /a", "GET /missing", "GET /c"]);
+    let log: Vec<&str> = got.stdout.lines().filter(|line| !line.starts_with("└─")).collect();
+    assert_eq!(
+        log[1..],
+        ["GET /missing", "GET /b", "↳ skipped 1 request and 1 group", "GET /a", "GET /missing", "GET /c", "exit"],
+        "{}",
+        got.stdout
+    );
+
+    // `-f` stops at a failed line of a group, as at any plain line
+    let got = run_in(&server, dir.path(), &["-sf", "g.api"]);
+    assert_eq!(got.code, Some(1), "{}", got.stdout);
+    assert_eq!(got.sent, ["GET /missing", "GET /b", "GET /a", "GET /missing"]);
+
+    // a group that sent nothing is a yes, and a request that got no answer
+    // in a group is no answer for the chain either
+    std::fs::write(dir.path().join("e.api"), "GET /a && (\n  sleep 1ms\n) || GET /never\nGET /a && (\n  GET /boom\n) || GET /never\nGET /d\n").unwrap();
+    let got = run_in(&server, dir.path(), &["-s", "e.api"]);
+    assert_eq!(got.sent, ["GET /a", "GET /a", "GET /boom", "GET /d"], "{}", got.stdout);
+    assert_eq!(got.code, Some(0));
+
+    // one line, as arguments: nothing is sent behind the exit, and it is no failure
+    let got = run_in(&server, dir.path(), &["-s", "GET /a && exit"]);
+    assert_eq!((got.code, &got.sent[..]), (Some(0), &["GET /a".to_string()][..]), "{}", got.stdout);
+    let got = run_in(&server, dir.path(), &["exit"]);
+    assert_eq!((got.code, got.sent.len()), (Some(0), 0), "{}", got.stderr);
+}
+
+/// `exit` typed at the prompt ends the session. In a block or a file run
+/// from the prompt it ends that program, and the session stays.
+#[cfg(unix)]
+#[test]
+fn exit_typed_at_the_prompt_ends_the_session() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut prompt = open_prompt(&server, dir.path(), &[]);
+
+    let (sent, shown) = run_pasted(&mut prompt, &server, "GET /a && (\n  GET /b\n  exit\n)\nGET /never");
+    assert_eq!(sent, ["GET /a", "GET /b"], "{shown}");
+    assert!(shown.contains("exit"), "{shown}");
+    assert_eq!(prompt.exited(), None, "{shown}");
+    let (sent, shown) = run_pasted(&mut prompt, &server, "GET /missing && (\n  GET /never\n)");
+    assert_eq!(sent, ["GET /missing"], "{shown}");
+    assert!(shown.contains("↳ skipped 1 group"), "{shown}");
+
+    press(&mut prompt, &["exit"]);
+    prompt.send(b"\r");
+    let start = Instant::now();
+    while prompt.exited().is_none() && start.elapsed() < Duration::from_secs(5) {
+        prompt.pump(Duration::from_millis(100));
+    }
+    assert_eq!(prompt.exited(), Some(true), "{}", screen_tail(&prompt));
+    assert_eq!(server.take(), Vec::<String>::new());
 }

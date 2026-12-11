@@ -22,7 +22,8 @@ the three files to that folder
 |---|---|
 | `GET` `HEAD` `OPTIONS` / `PUT` `POST` `PATCH` / `DELETE`, in any case | `keyword.control.http.read.api` / `.write.api` / `.delete.api` |
 | URI, its separators, `*` | `meta.url.api`, `punctuation.separator.path.api`, `constant.character.wildcard.api` |
-| `sleep`, `assert`, `confirm`, `set`, `url` | `keyword.control.command.api` |
+| `sleep`, `assert`, `confirm`, `set`, `url`, `exit` | `keyword.control.command.api` |
+| The `(` and `)` of a group | `punctuation.section.group.begin.api`, `punctuation.section.group.end.api` |
 | `while`, `not` | `keyword.control.loop.api` |
 | `url has` / `url is` and the value | `keyword.operator.api`, `string.unquoted.value.api` |
 | `confirm` message | `string.unquoted.message.api` |
@@ -38,7 +39,9 @@ the three files to that folder
 | A body that is one bare JSON scalar (`PUT /x true`, `PUT /x 42`) | `constant.language.json`, `constant.numeric.json` |
 
 Marked `invalid.illegal.*`, since each stops a batch: a `&&`/`||` with nothing
-on one side, a directive or include in a chain, a `>` with no path, a chain or
+on one side, a directive or include in a chain (but an `exit` that is last
+in it), an `exit` with something behind it, anything but a chain behind the
+`)` of a group, a `>` with no path, a chain or
 outfile in an `assert` or `sleep while`, a `set` line in words (`set
 include-nulls`) or with anything behind its object, an unknown
 import kind, an alias that is a method or directive, a body function other than

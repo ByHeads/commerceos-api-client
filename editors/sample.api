@@ -76,6 +76,22 @@ PUT /things {
   "n": 1.5, "ok": true
 } || POST /things [1, 2]
 GET /a && PATCH /b { "seen": true } || POST /c { "seen": false }
+GET /about/env/==dev && (   # the dev seeds
+  cl/sv.api
+  PUT /people/com.mi6.id=008 { "name": "Bill" }
+  GET /a || (
+    exit
+  )
+  exit   # done
+) || (
+  GET /b
+) && PUT /c {
+  "seen": true
+}
+GET /about/env/==prod && exit
+GET /a && exit 1
+exit now
+) maybe
 GET /a && sleep 2
 GET /a ||
 PUT /people/x

@@ -17,7 +17,7 @@ METHOD URI [BODY] [> OUTFILE]
 - `BODY` and `OUTFILE` are optional. If both are present, `BODY` comes first; the `> path` suffix is parsed off the end. A ` >` inside a JSON string, inside brackets or inside the parentheses of a URI operator is not an outfile: `PUT /x {"a":"b > c"}` and `GET /x~where(name="a > b")` are sent as written.
 - The `>` needs a blank in front of it, a space or a tab, and a path behind it. A `>` or `>>` that names no file (`GET /x >`) stops the batch before anything is sent: ``a `>` or `>>` needs a path to write to``. That holds for a plain line, a chain segment, an `assert` and a `sleep while`.
 - A body starts on the request line. A `{` that starts a line of its own is a [describe block](#describe-block), which belongs at the top of the file.
-- A line may hold several requests joined by `&&` / `||`, see [chaining](#5-chaining).
+- A line may hold several requests joined by `&&` / `||`, see [chaining](#5-chaining). Behind one of them a `(` opens a [group](#groups---): lines of their own, run when the chain reaches them.
 
 ```
 # Smallest possible file
@@ -347,8 +347,10 @@ GET /people~where(givenName=Test)~count && DELETE /people~where(givenName=Test)
   they inside the parentheses of a URI operator: `GET /x~where(a=1||b=2)` is
   one request. Multi-line bodies work in any segment, and a `> outfile`
   belongs to the segment it follows.
-- Every segment must be a request. A directive or an include in a chain
+- Every segment must be a request, a [group](#groups---) or, last in its
+  chain, an [`exit`](#exit). Any other directive or an include in a chain
   (`GET /a && sleep 2`) is an error, not a step that is quietly dropped.
+  Put it in a group.
 - A chain is one line. A `&&` or `||` with nothing behind it (`GET /a ||`,
   with the write on the next line) stops the batch before anything is sent:
   ``a `&&` or `||` needs a request on both sides, on one line``. An `assert`
@@ -356,6 +358,64 @@ GET /people~where(givenName=Test)~count && DELETE /people~where(givenName=Test)
   refused the same way.
 
 The same truthiness rule drives `sleep while` and `assert` below.
+
+### Groups (`( … )`)
+
+A `(` behind a `&&` or `||` opens a group: the lines under it, up to a `)`
+on a line of its own, run when the chain reaches them and are passed over
+when it does not. It is how one answer decides over several lines:
+
+```
+GET /about/env/==dev && (
+  dev.api
+  PUT /people/com.mi6.id=008 { "name": "Bill" }
+  exit
+)
+
+GET /about/env/==production && (
+  prod.api
+) || (
+  PUT /fallback { "env": "other" }
+)
+```
+
+- **The `(` ends its line and the `)` starts one.** A ` # comment` may stand
+  behind either. Behind the `)` the chain may go on, with a request or with
+  another group: `) || (`, `) && PUT /x {…}`. Anything else there is an
+  error.
+- **The lines of a group are lines of a file.** Each runs as it does at the
+  top level: a request that is answered with an error status is logged and
+  the next line runs, `-f` stops at it, an `assert` that fails ends the run.
+  What a line of a group answers does not decide whether the next one runs.
+- **A group holds** requests, chains, includes, `sleep`, `sleep while`,
+  `assert`, `confirm`, [`exit`](#exit) and groups of its own. Indentation
+  is free; [`--format`](#laying-a-file-out---format-file) writes two blanks
+  a level.
+- **Not a `set` line, a `url` line, an `import` or a describe block.** They
+  are read before anything is sent and can't depend on an answer, so in a
+  group each stops the batch before anything is sent: ``a `set` line can't
+  stand in a group``. An included file is read the same way whether its
+  group runs or not: its imports are fetched and its `url` lines are part
+  of the gate.
+- **To the chain it stands in, a group is what the last request it sent
+  answered**, by the chain rule: in `A && ( … ) || ( … )` the second group
+  runs when `A` answered "no", and also when the last request of the first
+  group did. A group that sent no request is a "yes". One whose last
+  request got a status that is never an answer (a 500 on a plain line,
+  which a batch carries on past) is neither: what is left of the chain is
+  passed over.
+- **A group that is passed over is said**, as a request is: `↳ skipped 1
+  group`, `↳ skipped 1 request and 1 group`.
+- **The `-p` preview lists a group's lines** indented under `&& (`, and
+  counts their requests. [`--asserts`](#listing-a-files-assertions---asserts-file)
+  lists a `PUT /assert` of a group, whether or not a run would reach it.
+- **What stops the batch** (exit 1, before anything is sent): a group that
+  is never closed (``a group is never closed: a `)` on a line of its own
+  closes it``), a `)` with no group open, and a `(` that is not behind a
+  `&&` or `||` or does not end its line (`GET /a && ( GET /b )`).
+- At the prompt a group is pasted, or typed over several lines (`ctrl+n`),
+  and runs as it does in a file. As an argument it is several lines in one
+  quoted argument.
 
 ## 6. Includes
 
@@ -840,12 +900,12 @@ an editor matches as it matches everywhere (`nulls` finds `include-nulls`).
 
 | Where | What is offered |
 |---|---|
-| The start of a line | the methods, the directives, and what can be included: directories, `.api` files and import aliases |
+| The start of a line | the methods, the directives, and what can be included: directories, `.api` files and import aliases. In a [group](#groups---) too |
 | In `set { … }` | the settings the object does not have yet; behind a `:`, the values the setting takes |
 | Behind `import` | `git`, `dir`, `archive` |
 | In the object of an `import` | the keys of its kind; for an `import dir`, the directories its `"path"` may name |
 | In a describe block | `title`, `description`, `docsLink`; in the first two, locales |
-| Behind `url`, `sleep`, `assert`, `while`, `&&`, `\|\|` | `has` / `is`, `while`, `not`, the methods |
+| Behind `url`, `sleep`, `assert`, `while`, `&&`, `\|\|` | `has` / `is`, `while`, `not`, the methods; behind `&&` and `\|\|` also `exit` |
 | Behind a `~` of a URI | the operators the prompt completes |
 | Behind `>` | `clipboard` (not behind `>>`) and paths |
 | Behind `@` | paths; behind a `~` there, `map(` and `string` |
@@ -905,6 +965,9 @@ needed, and the file itself is not written to.
 - **A line starts in the first column**, and its words stand one blank
   apart: the method, the URI, the body, `>` and its file, `&&` and `||`, and
   the keywords of a directive (`sleep 20 while not GET /x`).
+- **The lines of a [group](#groups---) are indented by two blanks a level**,
+  a comment among them and the lines of a body too, and its `)` stands
+  under the line that opened it (`) || (`).
 - **Comments and blank lines stay.** A comment between requests is as it is
   written, and the blanks in front of a ` # comment` behind a line are kept:
   such comments are often lined up. In a body a comment keeps its line, or
@@ -1014,11 +1077,12 @@ after that client has moved.
 
 The grammars and what each covers are in `editors/`.
 
-## 7. Directives: `sleep`, `sleep while`, `assert`, `confirm`, `set`, `url`
+## 7. Directives: `sleep`, `sleep while`, `assert`, `confirm`, `exit`, `set`, `url`
 
 Besides requests and includes, a few control lines are recognised. `sleep while`
 and `assert` send a request whose answer is only judged, never printed as data.
-`confirm` pauses and asks for user confirmation before continuing.
+`confirm` pauses and asks for user confirmation before continuing, and `exit`
+ends the run.
 
 ### `sleep N`
 
@@ -1115,6 +1179,43 @@ POST /deploy { "go": true }
   there is nothing left there to answer with, so without a terminal a `confirm`
   in it always stops the run.
 
+### `exit`
+
+End the run there, with exit code 0. Nothing after it is sent.
+
+```
+GET /about/env/==dev && (
+  dev.api
+  exit
+)
+GET /about/env/==production && (
+  prod.api
+  exit
+)
+PUT /neither { "env": "unknown" }
+```
+
+- **A line of its own**, at the top level or in a [group](#groups---), or
+  **the last segment of a chain**: `GET /about/env/==production && exit`,
+  `GET /people/com.mi6.id=007 || exit`. In a chain it runs by the chain
+  rule, as a request there would.
+- **It ends the whole run**, also from an included or an imported file: not
+  that file alone.
+- **It is no failure.** The exit code is 0, under `-f` too, and a silent
+  batch logs the line `exit` where the run ended. An `exit` that a chain
+  did not reach is not in the `↳ skipped` note.
+- **It takes nothing.** `exit 1`, and an `exit` with a segment behind it
+  (`exit && GET /x`), stop the batch before anything is sent: `` `exit`
+  takes no value, and stands alone on its line or last in a chain``. A
+  ` # comment` may stand behind it. To end a run as a failure, use an
+  `assert`.
+- It is not a condition: `assert exit` and `sleep while exit` are errors.
+- The `-p` preview lists it and does not count it as a request.
+- **At the prompt, `exit` typed alone ends the session.** In a pasted block
+  or a file run from the prompt it ends that program, and the session stays
+  open, as after a failed `assert`.
+- A file called `exit` is included by a path: `./exit`.
+
 ### `set <object>`
 
 Change settings for the requests that follow in this file, as their options
@@ -1192,8 +1293,8 @@ GET /people~count > /tmp/count.json          # as the server answers, nulls incl
   include-nulls` and `set export off`. Such a line stops the batch, with what
   to write in its place: ``a `set` line takes a JSON object: write `set {
   "include-nulls": true }` ``.
-- A `set` line is a line of its own. In a `&&`/`||` chain it stops the batch
-  before anything is sent.
+- A `set` line is a line of its own. In a `&&`/`||` chain, and in a
+  [group](#groups---), it stops the batch before anything is sent.
 - The `-p` preview and the batch log list the line where it is written, the
   object on one line as a body is shown (`set
   {"export":"com.heads.seedID","include-nulls":true}`) and an `@file` by its
@@ -1283,7 +1384,8 @@ url is https://cos.example.com
 
 - A `url` line is a line of its own. In a `&&`/`||` chain (`url has x && PUT
   /y {…}`) it stops the batch before anything is sent, as every directive in
-  a chain does.
+  a chain does, and so it does in a [group](#groups---): the gate is checked
+  before the first request, and can't wait for an answer.
 - `url has <text>` is a substring match against the base URL as the client
   has it (`http://localhost:5000`: scheme in lower case, no trailing `/`, no
   `/api/v1`). The text is compared as written, so `url has localhost:5000/`
@@ -1352,8 +1454,10 @@ so is one with no value behind it (`--export needs a value`).
 - `n` prints `aborted`, sends nothing and exits 0.
 - The header counts the requests of the program and lists their methods:
   `Preview — 3 requests | GET PUT [http://localhost:5000]`. The request of an
-  `assert` and of a `sleep while` is one of them; a `sleep`, a `confirm` and
-  a `set` line are listed and not counted.
+  `assert` and of a `sleep while` is one of them; a `sleep`, a `confirm`, an
+  `exit` and a `set` line are listed and not counted. The lines of a
+  [group](#groups---) are listed under its `&& (`, indented, and their
+  requests are counted, whether or not the run would reach them.
 - The answer is read like a `confirm`'s: from the terminal, or from stdin when
   there is none. A question nobody answered (end of input) sends nothing,
   prints `aborted (could not read confirmation)` and exits 1.
@@ -2298,7 +2402,14 @@ Run it: `api -s workshop.api`.
 - **A text read back one byte longer than it was sent** → the server ends every answer in a newline, so a text that has none at its end is read back with one. End the file in a newline and it is read back as it is.
 - **Trailing comma in JSON** → server returns 500 with a parse error. JSON is strict; don't trail commas in objects/arrays.
 - **A `#` with a blank in front, outside a string** → a comment from there to the end of the line (`GET /x # note`). A body that is not JSON and holds ` #` (`PUT /x a # b`) loses what follows; quote it (`"a # b"`) or send it as an `@file`.
-- **A chain broken over two lines** → `GET /x ||` with the `PUT` on the next line is an error. Write the chain on one line; a body may still span lines.
+- **A chain broken over two lines** → `GET /x ||` with the `PUT` on the next line is an error. Write the chain on one line; a body may still span lines. Several lines behind a `&&` or `||` are a group: `GET /x || (`, the lines, `)`.
+- **`GET /env/==test && PUT /a {…} && PUT /b {…} && exit`** → each `PUT` is a condition for what follows it. One that answers `null`, an empty body or a `404` skips the rest, the `exit` too, and the batch carries on with the next line; and a `404` from it does not trip `-f`. Put the lines in a group: `GET /env/==test && (`, the two `PUT` lines, `exit`, `)`.
+- **A group on one line** → `GET /a && ( GET /b )` is an error. The `(` ends its line, the lines of the group stand under it, and the `)` starts a line of its own.
+- **`set`, `url` or `import` in a group** → an error: they are read before anything is sent, so no answer can decide over them. Put the requests that need a setting in a file of their own, with the `set` line in it, and include that file in the group.
+- **Expecting `|| ( … )` to run only when the condition said "no"** → it also runs when the last request of the group in front of it answered "no" (a `404`, a `null`). End that group with a request that answers "yes", or with `exit`.
+- **`exit 1`** → an error: `exit` takes no value and always ends the run with exit code 0. A run that should fail ends with an `assert`.
+- **`exit` in an included file to leave that file** → it ends the whole run. To skip the rest of a file, put that rest in a group.
+- **`exit` typed at the prompt** → it ends the session, as two `ctrl+c` do.
 - **Piping a body that is not UTF-8** → `error: could not read the body from stdin`, exit 1, nothing sent. Send it as an `@file`.
 - **Piping a JSON body with comments, or with a raw newline in a string** → it is sent as piped, and the server answers with a parse error. Only a body argument and a body in a `.api` file have comments stripped and newlines escaped. Give such a body as an argument, or put the request in a `.api` file.
 - **Piping a body to a `GET`** → it is not sent. Stdin is read as a body only for `POST`, `PUT` and `PATCH` without a body argument. And `echo '{…}' | api -p PUT /x` with no terminal is an error: stdin can't be the body and the answer to `-p`. Give the body as an argument or an `@file`.
@@ -2379,6 +2490,7 @@ Run it: `api -s workshop.api`.
 - Use `@file`/`@glob` for large bodies instead of inlining huge JSON blobs.
 - Keep a text that a member holds (a receipt template, an e-mail body) in a file of its own and send it with `@file~string`: no quote or newline has to be escaped by hand, and `GET …/text.txt > file` reads it back as the same file (end the file in a newline: the server ends its answer in one).
 - For repeated boilerplate, factor it into a `shared/` directory and use includes.
+- To do one thing per environment, branch on a request with a group for each case and end each with `exit`: `GET /about/env/==dev && (`, the lines, `exit`, `)`. What stands under the last group is then what runs when none of them did.
 - When generating files programmatically, prefer compact single-line JSON bodies — they're easier to grep and diff.
 - Use silent batch mode (`-s`) when you want to verify that a long seeding script worked without drowning in response bodies.
 - To move data between environments, read it with `--export com.heads.seedID` (or under a `set { "export": "com.heads.seedID" }` line in the `.api` file) into a file and `PUT` the file. Use the same identifier name every time, so a record exported twice is one record. The same file can be written back where it was read: a record is found by its identifiers, and one that had only a key by its `key?`.

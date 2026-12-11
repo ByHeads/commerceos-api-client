@@ -102,6 +102,9 @@ fn sample_errors() -> BTreeSet<(usize, String)> {
         ("set { \"raw\": true } maybe", "maybe"),
         ("GET /x >", ">"),
         ("PUT /x @backup~old(1)", "~old(1)"),
+        ("GET /a && exit 1", "exit1"),
+        ("exit now", "now"),
+        (") maybe", "maybe"),
         ("GET /a && sleep 2", "sleep2"),
         ("GET /a ||", "||"),
         ("{ \"name\": \"body on the line under its request\" }", "{"),
@@ -175,6 +178,21 @@ fn the_sublime_syntax_scopes_each_construct_of_the_sample() {
         ("} || POST /things [1, 2]", "||", "keyword.operator.logical.api"),
         ("} || POST /things [1, 2]", "POST", "keyword.control.http.write.api"),
         ("DELETE /people/com.mi6.id=006", "DELETE", "keyword.control.http.delete.api"),
+        ("GET /about/env/==dev && (   # the dev seeds", "(", "punctuation.section.group.begin.api"),
+        ("GET /about/env/==dev && (   # the dev seeds", "# the dev seeds", "comment.line.number-sign.api"),
+        ("  cl/sv.api", "cl/sv.api", "meta.include.api"),
+        ("  PUT /people/com.mi6.id=008 { \"name\": \"Bill\" }", "PUT", "keyword.control.http.write.api"),
+        ("  GET /a || (", "(", "punctuation.section.group.begin.api"),
+        ("    exit", "exit", "keyword.control.command.api"),
+        ("  )", ")", "punctuation.section.group.end.api"),
+        ("  exit   # done", "exit", "keyword.control.command.api"),
+        ("  exit   # done", "# done", "comment.line.number-sign.api"),
+        (") || (", ")", "punctuation.section.group.end.api"),
+        (") || (", "||", "keyword.operator.logical.api"),
+        (") || (", "(", "punctuation.section.group.begin.api"),
+        (") && PUT /c {", "PUT", "keyword.control.http.write.api"),
+        ("  \"seen\": true", "true", "constant.language.json"),
+        ("GET /about/env/==prod && exit", "exit", "keyword.control.command.api"),
         ("url is https://cos.example.com", "is", "keyword.operator.api"),
         ("  \"token_env\": \"AR_TOKEN\",", "token_env", "meta.property-name.import.api"),
         ("  \"description\": { \"sv-SE\": \"Ett exempel\" },", "description", "meta.property-name.describe.api"),
@@ -522,6 +540,21 @@ fn the_vim_syntax_gives_each_construct_of_the_sample_its_group() {
         ("} || POST /things [1, 2]", "||", "apiChain"),
         ("} || POST /things [1, 2]", "POST", "apiSegWrite"),
         ("DELETE /people/com.mi6.id=006", "DELETE", "apiMethodDelete"),
+        ("GET /about/env/==dev && (   # the dev seeds", "(", "apiGroupOpen"),
+        ("GET /about/env/==dev && (   # the dev seeds", "# the", "apiTrailComment"),
+        ("  cl/sv.api", "cl/", "apiInclude"),
+        ("  PUT /people/com.mi6.id=008 { \"name\": \"Bill\" }", "PUT", "apiMethodWrite"),
+        ("  GET /a || (", "(", "apiGroupOpen"),
+        ("    exit", "exit", "apiDirective"),
+        ("  )", ")", "apiGroupClose"),
+        ("  exit   # done", "exit", "apiDirective"),
+        ("  exit   # done", "# done", "apiTrailComment"),
+        (") || (", ")", "apiGroupClose"),
+        (") || (", "||", "apiChain"),
+        (") || (", "(", "apiGroupOpen"),
+        (") && PUT /c {", "PUT", "apiSegWrite"),
+        ("  \"seen\": true", "true", "apiJsonConst"),
+        ("GET /about/env/==prod && exit", "exit", "apiSegExit"),
     ];
     for (line, stretch, group) in expected {
         let number = sample.lines().position(|l| l == line).unwrap_or_else(|| panic!("no line `{}`", line));
@@ -672,8 +705,16 @@ fn complete_offers_the_words_of_a_line() {
     let empty = at("|");
     let names = names_of(&empty);
     assert_eq!(names[..7], METHODS);
-    assert_eq!(names[7..13], ["sleep", "assert", "confirm", "set", "url", "import"]);
-    assert_eq!(names[13..], ["cloddy/", "shared/", "work/", "seed.api"]);
+    assert_eq!(names[7..14], ["sleep", "assert", "confirm", "set", "url", "import", "exit"]);
+    assert_eq!(names[14..], ["cloddy/", "shared/", "work/", "seed.api"]);
+    // nothing stands behind an `exit`, so no blank is written behind it
+    assert_eq!(item_of(&empty, "exit")["snippet"], "exit");
+    // in a group a line is a line, and behind a `&&` an `exit` may stand
+    assert_eq!(names_of(&at("GET /a && (\n  de|")), ["DELETE"]);
+    assert_eq!(names_of(&at("GET /a && (\n  ex|")), ["exit"]);
+    assert_eq!(names_of(&at("GET /a && |")), METHODS.into_iter().chain(["exit"]).collect::<Vec<_>>());
+    assert_eq!(names_of(&at("GET /a && (\n  GET /b\n) || e|")), METHODS.into_iter().chain(["exit"]).collect::<Vec<_>>());
+    assert!(at("GET /a && exit |").is_null());
     assert_eq!(item_of(&empty, "GET")["snippet"], "GET ");
     assert_eq!(item_of(&empty, "GET")["note"], "method");
     assert_eq!(item_of(&empty, "sleep")["note"], "directive");
@@ -690,7 +731,6 @@ fn complete_offers_the_words_of_a_line() {
     assert_eq!(names_of(&at("sleep while |")), with_not);
     assert_eq!(names_of(&at("assert |")), with_not);
     assert_eq!(names_of(&at("assert not |")), METHODS);
-    assert_eq!(names_of(&at("GET /a && |")), METHODS);
 
     // the operators are the ones the prompt completes
     let all = at("GET /people~|");

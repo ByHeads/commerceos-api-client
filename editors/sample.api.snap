@@ -764,6 +764,133 @@
 #                                                         ^^^^^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json constant.language.json
 #                                                              ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json
 #                                                               ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json punctuation.section.mapping.end.json
+>GET /about/env/==dev && (   # the dev seeds
+#^^^ source.api meta.request.api keyword.control.http.read.api
+#   ^ source.api meta.request.api
+#    ^ source.api meta.request.api punctuation.separator.path.api
+#     ^^^^^ source.api meta.request.api
+#          ^ source.api meta.request.api punctuation.separator.path.api
+#           ^^^ source.api meta.request.api
+#              ^ source.api meta.request.api punctuation.separator.path.api
+#               ^ source.api meta.request.api punctuation.separator.path.api
+#                ^ source.api meta.request.api punctuation.separator.path.api
+#                 ^^^^ source.api meta.request.api
+#                     ^^ source.api meta.request.api keyword.operator.logical.api
+#                       ^ source.api meta.request.api
+#                        ^ source.api meta.request.api punctuation.section.group.begin.api
+#                         ^^^ source.api meta.request.api
+#                            ^^^^^^^^^^^^^^^ source.api meta.request.api comment.line.number-sign.api
+>  cl/sv.api
+#^^ source.api
+#  ^^^^^^^^^ source.api meta.include.api
+>  PUT /people/com.mi6.id=008 { "name": "Bill" }
+#^^ source.api meta.request.api
+#  ^^^ source.api meta.request.api keyword.control.http.write.api
+#     ^ source.api meta.request.api
+#      ^ source.api meta.request.api punctuation.separator.path.api
+#       ^^^^^^ source.api meta.request.api
+#             ^ source.api meta.request.api punctuation.separator.path.api
+#              ^^^ source.api meta.request.api
+#                 ^ source.api meta.request.api punctuation.separator.path.api
+#                  ^^^ source.api meta.request.api
+#                     ^ source.api meta.request.api punctuation.separator.path.api
+#                      ^^ source.api meta.request.api
+#                        ^ source.api meta.request.api punctuation.separator.path.api
+#                         ^^^^ source.api meta.request.api
+#                             ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json punctuation.section.mapping.begin.json
+#                              ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json
+#                               ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.key.json string.quoted.double.json support.type.property-name.json punctuation.definition.string.begin.json
+#                                ^^^^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.key.json string.quoted.double.json support.type.property-name.json
+#                                    ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.key.json string.quoted.double.json support.type.property-name.json punctuation.definition.string.end.json
+#                                     ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json punctuation.separator.key-value.json
+#                                      ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json
+#                                       ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json string.quoted.double.json punctuation.definition.string.begin.json
+#                                        ^^^^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json string.quoted.double.json
+#                                            ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json string.quoted.double.json punctuation.definition.string.end.json
+#                                             ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json
+#                                              ^ source.api meta.request.api meta.embedded.block.json meta.mapping.json punctuation.section.mapping.end.json
+>  GET /a || (
+#^^ source.api meta.request.api
+#  ^^^ source.api meta.request.api keyword.control.http.read.api
+#     ^ source.api meta.request.api
+#      ^ source.api meta.request.api punctuation.separator.path.api
+#       ^^ source.api meta.request.api
+#         ^^ source.api meta.request.api keyword.operator.logical.api
+#           ^ source.api meta.request.api
+#            ^ source.api meta.request.api punctuation.section.group.begin.api
+>    exit
+#^^^^ source.api
+#    ^^^^ source.api keyword.control.command.api
+>  )
+#^^ source.api
+#  ^ source.api punctuation.section.group.end.api
+>  exit   # done
+#^^ source.api
+#  ^^^^ source.api keyword.control.command.api
+#      ^^^ source.api
+#         ^^^^^^ source.api comment.line.number-sign.api
+>) || (
+#^ source.api punctuation.section.group.end.api
+# ^ source.api
+#  ^^ source.api keyword.operator.logical.api
+#    ^ source.api
+#     ^ source.api punctuation.section.group.begin.api
+>  GET /b
+#^^ source.api meta.request.api
+#  ^^^ source.api meta.request.api keyword.control.http.read.api
+#     ^ source.api meta.request.api
+#      ^ source.api meta.request.api punctuation.separator.path.api
+#       ^ source.api meta.request.api
+>) && PUT /c {
+#^ source.api punctuation.section.group.end.api
+# ^ source.api
+#  ^^ source.api keyword.operator.logical.api
+#    ^ source.api
+#     ^^^ source.api keyword.control.http.write.api
+#        ^ source.api
+#         ^ source.api punctuation.separator.path.api
+#          ^^ source.api
+#            ^ source.api meta.embedded.block.json meta.mapping.json punctuation.section.mapping.begin.json
+>  "seen": true
+#^^ source.api meta.embedded.block.json meta.mapping.json
+#  ^ source.api meta.embedded.block.json meta.mapping.json meta.mapping.key.json string.quoted.double.json support.type.property-name.json punctuation.definition.string.begin.json
+#   ^^^^ source.api meta.embedded.block.json meta.mapping.json meta.mapping.key.json string.quoted.double.json support.type.property-name.json
+#       ^ source.api meta.embedded.block.json meta.mapping.json meta.mapping.key.json string.quoted.double.json support.type.property-name.json punctuation.definition.string.end.json
+#        ^ source.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json punctuation.separator.key-value.json
+#         ^ source.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json
+#          ^^^^ source.api meta.embedded.block.json meta.mapping.json meta.mapping.value.json constant.language.json
+>}
+#^ source.api meta.embedded.block.json meta.mapping.json punctuation.section.mapping.end.json
+>GET /about/env/==prod && exit
+#^^^ source.api meta.request.api keyword.control.http.read.api
+#   ^ source.api meta.request.api
+#    ^ source.api meta.request.api punctuation.separator.path.api
+#     ^^^^^ source.api meta.request.api
+#          ^ source.api meta.request.api punctuation.separator.path.api
+#           ^^^ source.api meta.request.api
+#              ^ source.api meta.request.api punctuation.separator.path.api
+#               ^ source.api meta.request.api punctuation.separator.path.api
+#                ^ source.api meta.request.api punctuation.separator.path.api
+#                 ^^^^^ source.api meta.request.api
+#                      ^^ source.api meta.request.api keyword.operator.logical.api
+#                        ^ source.api meta.request.api
+#                         ^^^^ source.api meta.request.api keyword.control.command.api
+>GET /a && exit 1
+#^^^ source.api meta.request.api keyword.control.http.read.api
+#   ^ source.api meta.request.api
+#    ^ source.api meta.request.api punctuation.separator.path.api
+#     ^^ source.api meta.request.api
+#       ^^ source.api meta.request.api keyword.operator.logical.api
+#         ^ source.api meta.request.api
+#          ^^^^^^ source.api meta.request.api invalid.illegal.segment.api
+>exit now
+#^^^^ source.api keyword.control.command.api
+#    ^ source.api
+#     ^^^ source.api invalid.illegal.trailing.api
+>) maybe
+#^ source.api punctuation.section.group.end.api
+# ^ source.api
+#  ^^^^^ source.api invalid.illegal.group.api
 >GET /a && sleep 2
 #^^^ source.api meta.request.api keyword.control.http.read.api
 #   ^ source.api meta.request.api

@@ -239,6 +239,8 @@ GET /people~take(5) > /tmp/people.json
 | `sleep [N] while [not] <request>` | poll every N seconds (default 5) until the answer flips |
 | `assert [not] <request>` | exit 1 unless the answer is truthy (falsy with `not`) |
 | `confirm [message]` | pause and ask for confirmation before continuing |
+| `exit` | end the run there, with exit code 0; also last in a chain (`GET /x && exit`) |
+| `<request> && (` … `)` | a group: the lines up to the `)` run when the chain reaches them, as lines of a file. `) \|\| (` carries the chain on. No `set`, `url` or `import` in one |
 | `set { … }` / `set @file.json` | settings for the requests below it in this file, as a JSON object whose members are named as the long options: `"export": "<external-id>"`, `"include-nulls"`, `"fail-fast"`, `"ndjson"`, `"raw"`, `"stream"` (`true`), `"timeout": <seconds>`. `null` or `false` turns one off, and one that is not named is left as it is. An option on the command line holds for the whole run |
 | `url has <text>` / `url is <url>` | allowlist of base URLs; no match aborts before anything runs |
 

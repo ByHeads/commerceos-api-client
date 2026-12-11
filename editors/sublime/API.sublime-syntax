@@ -7,7 +7,7 @@ scope: source.api
 
 variables:
   method: '(?i:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)'
-  directive: '(?i:sleep|url|assert|confirm|set|import)'
+  directive: '(?i:sleep|url|assert|confirm|set|import|exit)'
   word_end: '(?=\s|$)'
   # end of what a line says: the line's end, or a ` # comment`
   line_end: '(?=\s*$|\s+#)'
@@ -68,6 +68,16 @@ contexts:
       captures:
         1: keyword.control.command.api
       push: set_source
+    # `exit` ends the run, and nothing stands behind it
+    - match: '^\s*((?i:exit)){{word_end}}'
+      captures:
+        1: keyword.control.command.api
+      push: line_end
+    # the `)` of a group, and the chain that may go on behind it
+    - match: '^\s*(\))'
+      captures:
+        1: punctuation.section.group.end.api
+      push: group_tail
     - match: '^\s*((?i:import)){{word_end}}'
       captures:
         1: keyword.control.import.api
@@ -336,9 +346,27 @@ contexts:
       set: path
     - match: '(?=/)'
       set: path
+    # `&& (`: a group, whose lines stand under it
+    - match: '\({{line_end}}'
+      scope: punctuation.section.group.begin.api
+      set: line_end
+    # `&& exit`, last in its chain
+    - match: '((?i:exit)){{line_end}}'
+      captures:
+        1: keyword.control.command.api
+      set: line_end
     # a directive or an include in a chain is an error
     - match: '(?=\S)'
       set: segment_error
+
+  # behind the `)` of a group: a `&&`, a `||` or nothing
+  group_tail:
+    - match: '\s*$'
+      pop: true
+    - include: trailing_comment
+    - include: chain
+    - match: '\S+'
+      scope: invalid.illegal.group.api
 
   segment_error:
     - meta_scope: invalid.illegal.segment.api

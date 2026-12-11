@@ -25,6 +25,8 @@
         { "include": "#confirm" },
         { "include": "#set" },
         { "include": "#import" },
+        { "include": "#exit" },
+        { "include": "#group-end" },
         { "include": "#include" }
       ]
     },
@@ -123,6 +125,30 @@
       }
     },
 
+    "exit": {
+      "comment": "`exit` ends the run, and nothing stands behind it.",
+      "begin": "^\\s*((?i:exit))(?=\\s|$)",
+      "beginCaptures": { "1": { "name": "keyword.control.command.api" } },
+      "end": "$",
+      "patterns": [
+        { "include": "#trailing-comment" },
+        { "match": "\\S+", "name": "invalid.illegal.trailing.api" }
+      ]
+    },
+    "group-end": {
+      "comment": "The `)` of a group, and the chain that may go on behind it: a `&&`, a `||` or nothing.",
+      "begin": "^\\s*(\\))",
+      "beginCaptures": { "1": { "name": "punctuation.section.group.end.api" } },
+      "end": "$",
+      "patterns": [
+        {
+          "match": "\\G\\s*((?!&&|\\|\\||#)\\S+)",
+          "captures": { "1": { "name": "invalid.illegal.group.api" } }
+        },
+        { "include": "#request-parts" }
+      ]
+    },
+
     "set": {
       "comment": "set { … }   or   set @file.json",
       "begin": "^\\s*((?i:set))(?=\\s|$)",
@@ -163,7 +189,7 @@
 
     "import": {
       "comment": "import git|dir|archive <alias> { … }   or   … @file.json",
-      "begin": "^\\s*((?i:import))(?=\\s|$)(?:\\s+(?:((?i:git|dir|archive))|(\\S+))(?=\\s|$))?(?:\\s+(?:((?i:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|sleep|url|assert|confirm|set|import))|([A-Za-z0-9_-]+)|([^\\s{@]\\S*))(?=\\s|$))?",
+      "begin": "^\\s*((?i:import))(?=\\s|$)(?:\\s+(?:((?i:git|dir|archive))|(\\S+))(?=\\s|$))?(?:\\s+(?:((?i:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|sleep|url|assert|confirm|set|import|exit))|([A-Za-z0-9_-]+)|([^\\s{@]\\S*))(?=\\s|$))?",
       "beginCaptures": {
         "1": { "name": "keyword.control.import.api" },
         "2": { "name": "storage.type.import.api" },
@@ -298,6 +324,22 @@
       "comment": "`&&` / `||` between the requests of one line.",
       "patterns": [
         { "match": "(?:&&|\\|\\|)(?=\\s*$|\\s+#)", "name": "invalid.illegal.chain.api" },
+        {
+          "comment": "`&& (`: a group, whose lines stand under it",
+          "match": "(&&|\\|\\|)\\s*(\\()(?=\\s*$|\\s+#)",
+          "captures": {
+            "1": { "name": "keyword.operator.logical.api" },
+            "2": { "name": "punctuation.section.group.begin.api" }
+          }
+        },
+        {
+          "comment": "`&& exit`, last in its chain",
+          "match": "(&&|\\|\\|)\\s*((?i:exit))(?=\\s*$|\\s+#)",
+          "captures": {
+            "1": { "name": "keyword.operator.logical.api" },
+            "2": { "name": "keyword.control.command.api" }
+          }
+        },
         {
           "match": "(&&|\\|\\|)\\s*(?:(?i:(GET|HEAD|OPTIONS)|(PUT|POST|PATCH)|(DELETE))(?=\\s|$)|(?=/))",
           "captures": {

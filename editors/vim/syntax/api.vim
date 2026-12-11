@@ -56,10 +56,13 @@ syn match  apiOutfile /\S\+/ contained nextgroup=apiChain,apiTrailComment skipwh
 syn match  apiClipboard /\cclipboard\ze\%(\s\|$\)/ contained nextgroup=apiChain,apiTrailComment skipwhite
 
 " `&&` / `||`, and the request behind one
-syn match  apiChain /&&\|||/ contained nextgroup=apiUri,apiSegRead,apiSegWrite,apiSegDelete skipwhite
+syn match  apiChain /&&\|||/ contained nextgroup=apiUri,apiSegRead,apiSegWrite,apiSegDelete,apiGroupOpen,apiSegExit skipwhite
 syn match  apiSegRead   /\c\%(GET\|HEAD\|OPTIONS\)\ze\%(\s\|$\)/ contained nextgroup=apiUri skipwhite
 syn match  apiSegWrite  /\c\%(PUT\|POST\|PATCH\)\ze\%(\s\|$\)/ contained nextgroup=apiUri skipwhite
 syn match  apiSegDelete /\cDELETE\ze\%(\s\|$\)/ contained nextgroup=apiUri skipwhite
+" `&& (` opens a group, whose lines stand under it; `&& exit` ends the run
+syn match  apiGroupOpen /(\ze\s*\%(#.*\)\=$/ contained nextgroup=apiTrailComment skipwhite
+syn match  apiSegExit   /\cexit\ze\s*\%(#.*\)\=$/ contained nextgroup=apiTrailComment skipwhite
 
 " --------------------------------------------------------------------- lines
 
@@ -89,6 +92,12 @@ syn match  apiNot /\cnot\ze\%(\s\|$\)/ contained nextgroup=apiUri,apiSegRead,api
 " confirm [message]: all of the line is the question
 syn match  apiDirective /^\s*\zs\cconfirm\ze\%(\s\|$\)/ nextgroup=apiMessage skipwhite
 syn match  apiMessage /.*$/ contained
+
+" exit: the run ends there
+syn match  apiDirective /^\s*\zs\cexit\ze\%(\s\|$\)/ nextgroup=apiTrailComment skipwhite
+
+" the `)` of a group, and the chain that may go on behind it
+syn match  apiGroupClose /^\s*\zs)/ nextgroup=apiChain,apiTrailComment skipwhite
 
 " set { … }  or  set @file.json
 syn match  apiDirective /^\s*\zs\cset\ze\%(\s\|$\)/ nextgroup=apiBodyObject,apiInfile skipwhite
@@ -124,6 +133,9 @@ hi def link apiRedirect     Operator
 hi def link apiInfileOp     Operator
 hi def link apiUriPunct     Delimiter
 hi def link apiBrace        Delimiter
+hi def link apiGroupOpen    Delimiter
+hi def link apiGroupClose   Delimiter
+hi def link apiSegExit      apiDirective
 hi def link apiUriString    String
 hi def link apiWildcard     Special
 hi def link apiClipboard    Special
