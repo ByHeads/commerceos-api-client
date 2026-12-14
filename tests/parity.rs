@@ -534,6 +534,10 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
             continue;
         }
         let suggest = expected.remove("suggest");
+        // A default is given back as it was resolved, and not where it
+        // resolved to nothing. Where the assertion suggests nothing itself,
+        // it is the suggestion too.
+        let default = expected.remove("default").filter(|value| !value.is_null());
         let mut failure = serde_json::Map::new();
         if path.contains("unread") {
             failure.insert("message".into(), "The path could not be read.".into());
@@ -545,8 +549,11 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
         let candidates: Vec<serde_json::Value> = match suggest {
             Some(serde_json::Value::Array(several)) => several,
             Some(one) => vec![one],
-            None => expected.get("is").cloned().into_iter().collect(),
+            None => default.clone().or_else(|| expected.get("is").cloned()).into_iter().collect(),
         };
+        if let Some(default) = default {
+            failure.insert("default".into(), default);
+        }
         failure.insert("was".into(), was);
         failure.insert("expected".into(), expected.into());
         if path.contains("typed") {
@@ -14046,6 +14053,198 @@ fn param_mode_writes_the_values_of_its_file_and_asserts_again() {
     assert_eq!(ran.code, Some(1), "{}", ran.stderr);
     assert_eq!(ran.sent, [assert_refused, "PUT /param/refused \"x\"", assert_refused]);
     assert!(ran.stdout.contains("└─HTTP/1.1 400 Bad Request"), "{}", ran.stdout);
+}
+
+/// The lines of a silent batch's log without their status lines.
+fn log_lines(stdout: &str) -> Vec<&str> {
+    stdout.lines().filter(|line| !line.starts_with('└') && !line.starts_with('[')).collect()
+}
+
+/// A path the parameters file has no value for gets the `default` its failed
+/// assertion answers: written without asking, with no terminal, and said to
+/// be a default under its write. A value of the file comes first, and
+/// nothing is saved to the file.
+#[test]
+fn param_mode_writes_the_default_of_an_assertion() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/typed/n1":{"is not in":[null,0],"default":1000000},"#,
+        r#""api/v1/param/typed/n2":{"is not in":[null,0],"default":1000000},"#,
+        r#""api/v1/param/typed/site":{"is not":null,"default":{"@resolveValue":"api/v1/cfg/chain"}}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    let file = r#"{ "api/v1/param/typed/n1": 500000 }"#;
+    std::fs::write(d.join("params.json"), file).unwrap();
+    let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.sent,
+        [asserted, "PUT /param/typed/n1 500000", "PUT /param/typed/n2 1000000", "PUT /param/typed/site \"pbx\"", asserted, "GET /after"]
+    );
+    // The default is noted under its status line, and the file's value is not.
+    assert_eq!(
+        log_lines(&ran.stdout),
+        [
+            "PUT api/v1/param/typed/n1 500000",
+            "PUT api/v1/param/typed/n2 1000000",
+            "↳ default",
+            "PUT api/v1/param/typed/site \"pbx\"",
+            "↳ default",
+            asserted,
+            "GET /after",
+        ],
+        "{}",
+        ran.stdout
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    let write = lines.iter().position(|line| *line == "PUT api/v1/param/typed/n2 1000000").unwrap();
+    assert!(lines[write + 1].starts_with("└─HTTP/1.1 200 OK") && lines[write + 2] == "↳ default", "{}", ran.stdout);
+    assert_eq!(ran.stdout.matches("409").count(), 0, "{}", ran.stdout);
+    // The failure said the type of each path: the API was not asked. And
+    // nothing was saved: the file holds what the tenant said.
+    assert!(server.described().is_empty(), "{:?}", server.described());
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), file);
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+
+    // `-m` alone, with no file and no terminal: every path gets its default.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-sf", "-m", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.sent,
+        [asserted, "PUT /param/typed/n1 1000000", "PUT /param/typed/n2 1000000", "PUT /param/typed/site \"pbx\"", asserted, "GET /after"]
+    );
+    assert_eq!(ran.stdout.matches("↳ default").count(), 3, "{}", ran.stdout);
+
+    // Without `-m` nothing is written: the `409` stands, and shows the default.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-sf", "p.api"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(ran.sent, [asserted]);
+    assert!(ran.stdout.contains("\"default\": 1000000") && !ran.stdout.contains("↳ default"), "{}", ran.stdout);
+
+    // Without `-s` the note is on stderr, with the request and its status.
+    let server = RecordingServer::start();
+    let one = r#"PUT /assert {"api/v1/param/typed/n1":{"is not":null,"default":7}}"#;
+    let ran = run_in(&server, d, &["-m", one]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.sent, [one, "PUT /param/typed/n1 7", one]);
+    assert!(ran.stderr.contains("↳ default") && !ran.stdout.contains("↳ default"), "{}\n{}", ran.stdout, ran.stderr);
+}
+
+/// A default that does not come to hold is written once, and its path is
+/// then one without a default: with no terminal the `409` stands. So it is
+/// for a default the path refuses.
+#[test]
+fn param_mode_writes_a_default_once() {
+    for (name, status) in [("stuck", "200 OK"), ("refused", "400 Bad Request")] {
+        let server = RecordingServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let asserted = format!(r#"PUT /assert {{"api/v1/param/typed/{name}":{{"is not":null,"default":5}}}}"#);
+        std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+        let ran = run_in(&server, d, &["-s", "-m", "p.api"]);
+        assert_eq!(ran.code, Some(0), "{name}: {}", ran.stderr);
+        assert_eq!(ran.sent, [asserted.clone(), format!("PUT /param/typed/{name} 5"), asserted.clone(), "GET /after".to_string()], "{name}");
+        assert!(ran.stdout.contains(&format!("PUT api/v1/param/typed/{name} 5\n└─HTTP/1.1 {status}")), "{name}: {}", ran.stdout);
+        assert_eq!(ran.stdout.matches("↳ default").count(), 1, "{name}: {}", ran.stdout);
+        assert!(ran.stdout.contains(&format!("{asserted}\n└─HTTP/1.1 409 Conflict")), "{name}: {}", ran.stdout);
+
+        // Under `-f` that `409` ends the run, not the write that was refused.
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, &["-sf", "-m", "p.api"]);
+        assert_eq!(ran.code, Some(1), "{name}: {}", ran.stderr);
+        assert_eq!(ran.sent, [asserted.clone(), format!("PUT /param/typed/{name} 5"), asserted.clone()], "{name}");
+    }
+}
+
+/// A value of the parameters file that does not come to hold is not followed
+/// by the default: the tenant said a value, and the `409` says that it did
+/// not hold.
+#[test]
+fn param_mode_does_not_write_a_default_over_a_value_of_its_file() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/typed/stuck":{"is not":null,"default":5}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    std::fs::write(d.join("params.json"), r#"{"api/v1/param/typed/stuck":9}"#).unwrap();
+    let ran = run_in(&server, d, &["-s", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.sent, [asserted, "PUT /param/typed/stuck 9", asserted]);
+    assert!(!ran.stdout.contains("↳ default"), "{}", ran.stdout);
+}
+
+/// What is no value to write unasked is not written: the default of a
+/// secret, whether the failure says its type or the API does, a default
+/// that resolved to nothing, a directive the server did not read, and the
+/// default of a path that was not compared.
+#[test]
+fn param_mode_writes_no_default_that_is_not_a_value_to_write() {
+    for (path, default, asked) in [
+        ("param/typed/hidden", r#""hunter2""#, None),
+        ("param/x/hidden", r#""hunter2""#, Some("/param/x/hidden")),
+        ("param/secret", r#""hunter2""#, None),
+        ("param/typed/plain", r#"{"@resolveValue":"api/v1/cfg/nothing"}"#, None),
+        ("param/typed/plain", r#"{"@value":5,"@if":"false"}"#, None),
+        ("param/typed/plain", "null", None),
+        ("param/stale/plain", r#"{"@resolveValue":"api/v1/cfg/chain"}"#, None),
+        ("param/typed/unread", "5", None),
+        ("param/typed/plain", r#""********""#, None),
+    ] {
+        let server = RecordingServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let asserted = format!(r#"PUT /assert {{"api/v1/{path}":{{"is not":null,"default":{default}}}}}"#);
+        std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+        let ran = run_in(&server, d, &["-s", "-m", "p.api"]);
+        assert_eq!(ran.code, Some(0), "{path} {default}: {}", ran.stderr);
+        assert_eq!(ran.sent, [asserted.clone()], "{path} {default}");
+        assert!(ran.stdout.contains(&format!("{asserted}\n└─HTTP/1.1 409 Conflict")), "{path} {default}: {}", ran.stdout);
+        assert_eq!(server.described(), asked.into_iter().collect::<Vec<_>>(), "{path} {default}");
+    }
+    // A default whose type the API says, and is no secret, is written.
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/x/plain":{"is not":null,"default":"seen"}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let ran = run_in(&server, d, &["-s", "-m", "p.api"]);
+    assert_eq!(ran.sent, [asserted, "PUT /param/x/plain \"seen\"", asserted], "{}", ran.stdout);
+    assert_eq!(server.described(), ["/param/x/plain"]);
+}
+
+/// At a terminal a default is written without asking too. One that does not
+/// come to hold is then asked for, filled in, with what became of it.
+#[cfg(unix)]
+#[test]
+fn param_mode_asks_for_a_default_that_did_not_hold() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/typed/held":{"is not":null,"default":"kept"},"#,
+        r#""api/v1/param/typed/stuck":{"is not":null,"default":"dflt","suggest":"other"}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "p.api"], 100, 30);
+    // Both were written before anything was asked, and the one that holds
+    // is not in the form.
+    assert_eq!(server.take(), [asserted, "PUT /param/typed/held \"kept\"", "PUT /param/typed/stuck \"dflt\"", asserted]);
+    let form = param_form(&term, 100);
+    assert_eq!(form[1..3], ["api/v1/param/typed", "  └──stuck: \"dflt\""], "{form:#?}");
+    assert!(form.contains(&"written, and it is still not as asserted".to_string()), "{form:#?}");
+    assert!(!form.iter().any(|line| line.contains("held")), "{form:#?}");
+    // The assertion's own suggestion is the next that tab offers.
+    term.send(b"\t");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_typed(&param_form(&term, 100), "stuck"), "\"other\"");
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    let shown = pty::plain(&term.screen);
+    assert_eq!(shown.matches("↳ default").count(), 2, "{shown}");
 }
 
 /// A secret that is written from the parameters file is the mask in the log

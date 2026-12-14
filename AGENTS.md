@@ -1552,6 +1552,11 @@ PUT /assert {"api/v1/people~count":{"is":3}}
     list) say what to write where the assertion fails; `same as` and `not
     same as` take one selector each; `description` is handed back in the
     failure, as written.
+  - `default` (one value, or a directive) is the value the path gets where
+    nobody says another: a suggestion is offered in the form of `-m`, and
+    [a default is written without asking](#setting-what-an-assertion-fails-on--m---param-file).
+    It stands beside `is not` or `is not in`, which fail on a path that
+    holds nothing. A server that does not know the key passes it over.
   - **Where a value stands, a directive may stand**: in `is`, `is not`, `is
     in`, `is not in` and `suggest`, as the whole value, as one alternative
     of a list, or as a member at any depth. `{ "@resolveValue":
@@ -1665,7 +1670,55 @@ api -m params.json PUT /assert @asserts.json
   (`…/com.heads.foo=123/name`), or the file gives the object for the path.
   A value may be a directive (`{ "@resolveValue": "api/v1/…" }`): it is
   written as it is, and the server reads it where it is written.
-- **What the file has no value for is asked for at the terminal**, in a
+- **What the file has no value for gets the `default` of its assertion**,
+  where the failed assertion answers one. It is written as a value of the
+  file is: once, without asking, with a terminal or without one.
+
+  ```
+  PUT /assert {
+    "api/v1/config/root-order/customerReturnSerial/nextOrdinal": { "is not in": [null, 0], "default": 1000000 },
+    "api/v1/config/webshop/siteURL": { "is not": null, "default": { "@resolveValue": "api/v1/config/api/publicBaseURL" } }
+  }
+  ```
+
+  - **The default is the author's to say, and the server's to answer.** An
+    assertion carries `default` beside `is not` or `is not in`: one value,
+    or a directive. The server resolves it where the assertion fails and
+    answers it in the failure, as `"default": 1000000`, and the client
+    writes what it answered. A server that does not know the key answers no
+    default, and the path is asked for like any other.
+  - **A value of the file comes first**, and is all that is written to its
+    path: where it is refused, or leaves the assertion failing, the default
+    is not written behind it.
+  - **A default that is refused, or that leaves its assertion failing, is a
+    path without one**: it is asked for in the form, with the default
+    filled in, or the `409` stands where there is no terminal. In the form
+    it is the first that is filled in, in front of a `suggestion`.
+  - **The default of a secret is not written**, and not filled in: a secret
+    is asked for. Neither is a default the server left out (it resolved to
+    nothing), a `null`, the mask, a directive the server sent back as
+    written, one the assertion itself rules out (`0` beside `"is not in":
+    [null, 0]`), and one of a path that was not compared or that no value
+    can be put at.
+  - **It is not saved to the parameters file**: that file holds what was
+    said for this environment.
+  - **The log says which write it was**, in a note under its status:
+
+    ```
+    PUT api/v1/config/root-order/outgoingTradeOrderSerial/nextOrdinal 500000
+    └─HTTP/1.1 200 OK 0.01s
+    PUT api/v1/config/root-order/customerReturnSerial/nextOrdinal 1000000
+    └─HTTP/1.1 200 OK 0.01s
+    ↳ default
+    ```
+
+  - **A default that reads what another path of the same request gets** is
+    not there the first time: the server leaves out a default that
+    resolves to nothing, and its path is asked for. Assert the path it
+    reads in a `PUT /assert` of its own, above.
+  - Without `-m` nothing is written: the `409` stands, and its failure
+    shows the default.
+- **What neither has a value for is asked for at the terminal**, in a
   form that is drawn on stderr and reads its keys from the terminal,
   whatever stdin is:
 
@@ -1943,9 +1996,10 @@ api -m params.json PUT /assert @asserts.json
     A file that can't be written to is a warning, and the run goes on.
   - `-m` alone saves nowhere, and without a terminal nothing is typed, so
     a run in CI never writes to the file.
-- **Without a terminal nothing is asked.** The file's values are written,
-  the assertion is sent once more, and what it answers then is the answer.
-  `-m` without a file does nothing there.
+- **Without a terminal nothing is asked.** The file's values and the
+  defaults are written, the assertion is sent once more, and what it answers
+  then is the answer. `-m` without a file writes the defaults there, and
+  nothing where there are none.
 - **`-m` may stand in front of what is run.** A word behind it is the
   parameters file only when it is named `.json`: `api -sm seed.api` runs
   `seed.api`. `--param=<file>` is a file whatever its name. Among other
@@ -2437,7 +2491,10 @@ Run it: `api -s workshop.api`.
 - **A body that ends in `…` in the log of `-s`** → the log is at a terminal, where a request is one row. The whole body was sent. Read it with `-p`, or pipe the log (`api -s seed.api | cat`).
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
-- **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file are written, and what the assertion answers after that stands. Give every value in the file, and run with `-f` so that a value that is missing stops the run.
+- **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file and the defaults of the assertions are written, and what the assertion answers after that stands. Give every other value in the file, and run with `-f` so that a value that is missing stops the run.
+- **A `default` beside `"is not in": ["Pending"]`** → the assertion fails on a value that is there, and `-m` writes the default over it. Beside a `default`, name only what the path holds when it holds nothing: `null`, and `0` for a number that reads `0` then.
+- **A `default` in a file run without `-m`** → nothing writes it: the run stops at the `409` under `-f`, or carries on past it. A file whose assertions carry defaults is run with `-m`.
+- **A `default` that is asked for in the form although it was written** → it was refused, or its assertion still fails with it (`written, and it is still not as asserted`). Or the server answered none: it is from before the key, or the default resolved to nothing.
 - **Enter through the form of `-m` with suggestions filled in** → each is written as its field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
 - **Esc in the form of `-m` to take back what was typed** → a value is written when its field is confirmed, and esc does not write the old one back. It only leaves the fields that were not confirmed as they are.
 - **A field of `-m` that flashes for every value** → its assertion can't hold for that path alone: it compares with another value that is not set yet (`same as`, a `$prior` selector). Pass the field with `↓`, set the other one, and come back.
@@ -2498,7 +2555,7 @@ Run it: `api -s workshop.api`.
 - Add `-f` (`-sf`) so a failed request stops the batch: check the exit code, and on failure read the error body from the end of stdout (everything after the last `└─HTTP/1.1 …` line; it is usually several lines of JSON). Without it a batch exits 0 however many plain requests failed.
 - Open a file with a [describe block](#describe-block) (`title`, `description`, `docsLink`) so a tool or a person can tell what it does; read one with `api --describe file.api`, which sends nothing.
 - A parameters file need not be written by hand: `touch params.json` and one run of `api -sm params.json file.api` at a terminal saves what is typed in the form to it.
-- To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing.
+- To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing. A value with a sensible default need not be in that file: give its assertion a `default`, and name the path in the file only where an environment wants another value.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.
 - When someone asks for `.api` highlighting or completions in their editor, it is `api --install-editor <editor>`. Don't copy a grammar out of `editors/` by hand: the client holds the one that matches it.

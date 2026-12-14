@@ -3955,7 +3955,7 @@ fn assert_flag_lists_every_put_assert_body_in_one_array() {
     std::fs::create_dir(dir.path().join("shared")).unwrap();
     std::fs::write(
         dir.path().join("shared/more.api"),
-        "GET /a && PUT v1/assert {\n  \"api/v1/now\": { \"is not\": null } // chained\n}\n",
+        "GET /a && PUT v1/assert {\n  \"api/v1/now\": { \"is not\": null, \"default\": { \"@resolveValue\": \"api/v1/then\" } } // chained\n}\n",
     )
     .unwrap();
     std::fs::write(dir.path().join("asserts.json"), "{ \"api/v1/file\": { \"is\": 1 } }").unwrap();
@@ -3970,7 +3970,8 @@ fn assert_flag_lists_every_put_assert_body_in_one_array() {
         .stdout(concat!(
             r#"[{"api/v1/people~count":{"is":3}},"#,
             r#"{"api/v1/people~count":{"is":4}},"#,
-            r#"{"api/v1/now":{"is not":null}},"#,
+            // A `default` is printed as the rest of an assertion is.
+            r#"{"api/v1/now":{"is not":null,"default":{"@resolveValue":"api/v1/then"}}},"#,
             r#"{"api/v1/file":{"is":1}}]"#,
             "\n"
         ));
