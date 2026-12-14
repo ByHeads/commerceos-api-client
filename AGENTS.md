@@ -1671,8 +1671,9 @@ api -m params.json PUT /assert @asserts.json
   A value may be a directive (`{ "@resolveValue": "api/v1/…" }`): it is
   written as it is, and the server reads it where it is written.
 - **What the file has no value for gets the `default` of its assertion**,
-  where the failed assertion answers one. It is written as a value of the
-  file is: once, without asking, with a terminal or without one.
+  where the failed assertion answers one and the path held nothing. It is
+  written as a value of the file is: once, without asking, with a terminal
+  or without one.
 
   ```
   PUT /assert {
@@ -1687,13 +1688,29 @@ api -m params.json PUT /assert @asserts.json
     answers it in the failure, as `"default": 1000000`, and the client
     writes what it answered. A server that does not know the key answers no
     default, and the path is asked for like any other.
+  - **A default is never written over a value.** It is written where the
+    failure says the path held nothing: its `was` is `null`, a number that
+    is zero, `""`, `[]` or `{}`. `false` is a value, since somebody may
+    have set it, and so are `"0"` and a text of blanks. A failure that does
+    not say what the path held (no `was`) gets no default written.
+  - **A default that is not written for that reason is a path without
+    one**: it is asked for in the form, or the `409` stands where there is
+    no terminal, and stderr says why its default was not used, under `-s`
+    too: `warning: the default of api/v1/orders/com.x.id=1/status was not
+    written: the path holds a value`. In the form such a default is not
+    filled in, since enter alone would write it over the value: `tab`
+    offers it, first where the assertion suggests nothing itself and else
+    behind its suggestions.
   - **A value of the file comes first**, and is all that is written to its
     path: where it is refused, or leaves the assertion failing, the default
-    is not written behind it.
+    is not written behind it. It is written whatever the path held: the
+    tenant said it.
   - **A default that is refused, or that leaves its assertion failing, is a
-    path without one**: it is asked for in the form, with the default
-    filled in, or the `409` stands where there is no terminal. In the form
-    it is the first that is filled in, in front of a `suggestion`.
+    path without one**: it is asked for in the form, or the `409` stands
+    where there is no terminal. One that was refused is filled in, in front
+    of a `suggestion`: the path still holds nothing. One that was written
+    and left the assertion failing is what the path holds by then, and is
+    offered like any default over a value.
   - **The default of a secret is not written**, and not filled in: a secret
     is asked for. Neither is a default the server left out (it resolved to
     nothing), a `null`, the mask, a directive the server sent back as
@@ -2492,7 +2509,8 @@ Run it: `api -s workshop.api`.
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file and the defaults of the assertions are written, and what the assertion answers after that stands. Give every other value in the file, and run with `-f` so that a value that is missing stops the run.
-- **A `default` beside `"is not in": ["Pending"]`** → the assertion fails on a value that is there, and `-m` writes the default over it. Beside a `default`, name only what the path holds when it holds nothing: `null`, and `0` for a number that reads `0` then.
+- **A `default` beside `"is not in": ["Pending"]`** → the assertion fails on a value that is there, and the default is not written over it: `warning: the default of … was not written: the path holds a value`, and the `409` stands. Beside a `default`, name only what the path holds when it holds nothing: `null`, `0`, `""`, `[]` or `{}`.
+- **A `default` of `true` for a switch that reads `false`** → not written: `false` is a value somebody may have set. Give the value in the parameters file.
 - **A `default` in a file run without `-m`** → nothing writes it: the run stops at the `409` under `-f`, or carries on past it. A file whose assertions carry defaults is run with `-m`.
 - **A `default` that is asked for in the form although it was written** → it was refused, or its assertion still fails with it (`written, and it is still not as asserted`). Or the server answered none: it is from before the key, or the default resolved to nothing.
 - **Enter through the form of `-m` with suggestions filled in** → each is written as its field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.

@@ -15569,8 +15569,8 @@ struct ParamRow {
     note: Option<ParamNote>,
     /// The value the assertion says the path gets where nobody says another
     /// (`default`, as its failure answers it): it is written without asking
-    /// to a path the parameters file has no value for. None for a secret,
-    /// which is asked for.
+    /// to a path the parameters file has no value for, where the path held
+    /// nothing (`default_to_write`). None for a secret, which is asked for.
     default: Option<Value>,
     /// The pattern the value is to match, where the assertion as written
     /// says so: `"is": { "@resolveValue": "$this/!!<pattern>" }`.
@@ -15850,9 +15850,50 @@ fn is_writable_path(path: &str) -> bool {
     last_segment_start(path).is_some()
 }
 
+/// Whether `was` of a failed assertion says its path held nothing: `null`, a
+/// number that is zero, an empty text, an empty list or an empty object.
+/// `false` is a value: somebody may have set it. So is a text of blanks.
+fn held_nothing(was: &Value) -> bool {
+    match was {
+        Value::Null => true,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => text.is_empty(),
+        Value::Array(list) => list.is_empty(),
+        Value::Object(members) => members.is_empty(),
+        Value::Bool(_) => false,
+    }
+}
+
 impl ParamRow {
     fn is_asked(&self) -> bool {
         self.message.is_none() && is_writable_path(&self.path)
+    }
+
+    /// The failure says the path held nothing. One that does not say what
+    /// the path held does not say that.
+    fn was_empty(&self) -> bool {
+        self.was.as_ref().is_some_and(held_nothing)
+    }
+
+    /// The default to write unasked: the one the failure says, where the
+    /// path held nothing. A default is never written over a value.
+    fn default_to_write(&self) -> Option<&Value> {
+        self.default.as_ref().filter(|_| self.was_empty())
+    }
+
+    /// The path has a default that is not written, since it holds a value:
+    /// it is offered, and not filled in.
+    fn default_withheld(&self) -> bool {
+        self.default.is_some() && !self.was_empty()
+    }
+
+    /// Fill in the first of what is offered. Not a default that is
+    /// withheld: enter alone would write it over the value.
+    fn fill_in(&mut self) {
+        let withheld = self.default_withheld() && self.suggestions.first() == self.default.as_ref();
+        if !self.suggestions.is_empty() && !withheld {
+            self.pick(0);
+        }
     }
 
     /// Read the value as its type says (`kind`, as `~metadata` and a failed
@@ -15867,9 +15908,7 @@ impl ParamRow {
             if let Some(at) = self.default.take().and_then(|default| self.suggestions.iter().position(|of| *of == default)) {
                 self.suggestions.remove(at);
                 (self.picked, self.text) = (None, String::new());
-                if !self.suggestions.is_empty() {
-                    self.pick(0);
-                }
+                self.fill_in();
             }
         }
         // A text, or one of a few: the literals of an enum are strings.
@@ -15882,7 +15921,7 @@ impl ParamRow {
             self.can_be = literals.iter().filter(|value| !self.rules_out(value)).cloned().collect();
             self.offer(literals);
             if self.picked.is_none() && self.text.is_empty() && self.suggestions.len() == 1 {
-                self.pick(0);
+                self.fill_in();
             }
         }
         // The suggestion that is filled in is typed as its type is read.
@@ -16145,13 +16184,20 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
             text: String::new(),
             caret: None,
         };
-        // The default is the first of what is offered: it is what is filled
-        // in where it was written and its path is asked for after all.
+        // The default is the first of what is offered, where the path held
+        // nothing: it is what is filled in where it was refused and its path
+        // is asked for after all. Where the path holds a value the default
+        // is not written, and is offered behind what the assertion suggests.
         // The default of a secret is neither: a secret is asked for.
         let default = default.filter(|_| !secret);
-        row.offer(default.clone());
-        row.default = default.filter(|value| row.suggestions.first() == Some(value));
-        row.offer(suggested);
+        if row.was_empty() {
+            row.offer(default.clone());
+            row.offer(suggested);
+        } else {
+            row.offer(suggested);
+            row.offer(default.clone());
+        }
+        row.default = default.filter(|value| row.suggestions.contains(value));
         // The alternatives of an `is in` are what the value can be.
         let alternatives: Vec<Value> = row
             .expected
@@ -16164,9 +16210,7 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
         // The first of what the assertion offers is filled in, to be
         // confirmed or gone on from with tab: what the server suggests, and
         // else the first alternative of an `is in`.
-        if !row.suggestions.is_empty() {
-            row.pick(0);
-        }
+        row.fill_in();
         // The value is read as the failure says its type is.
         if let Some(kind) = kind {
             row.typed_as(kind);
@@ -16531,6 +16575,8 @@ fn answer_failed_assertion(
     let mut given: Vec<(usize, Value)> = Vec::new();
     // The rows of `given` whose value is the default of their assertion.
     let mut defaulted: Vec<usize> = Vec::new();
+    // The paths whose default is not written: they hold a value.
+    let mut withheld: Vec<String> = Vec::new();
     for (at, row) in rows.iter_mut().enumerate() {
         row.note = mode.notes.get(&resolved(&row.value_path())).cloned();
         if row.note.is_some() || !row.is_asked() {
@@ -16544,10 +16590,13 @@ fn answer_failed_assertion(
         };
         if let Some(value) = own.or_else(of_object) {
             given.push((at, value));
-        } else if let Some(value) = row.default.clone() {
-            // What the file has no value for gets the assertion's default.
+        } else if let Some(value) = row.default_to_write().cloned() {
+            // What the file has no value for gets the assertion's default,
+            // where the path held nothing.
             given.push((at, value));
             defaulted.push(at);
+        } else if row.default_withheld() {
+            withheld.push(row.value_path());
         }
     }
     // A value of the file is logged as the request it is, and a secret is
@@ -16664,6 +16713,11 @@ fn answer_failed_assertion(
     if gave_up || (writes.is_empty() && held_paths.is_empty()) {
         say_saved(&mode, &saved);
         say_what_stands(config);
+        // Why a default the `409` shows was not written. On stderr: under
+        // `-f` the body of the `409` is what follows its status on stdout.
+        for path in withheld.iter().filter(|path| !held_paths.contains(path)) {
+            errln!("warning: the default of {} was not written: the path holds a value", path);
+        }
         config.param = Some(mode);
         return None;
     }
@@ -41558,6 +41612,46 @@ PUT /flags/open true   > /tmp/f.json
         assert!(row("set").secret && row("set").text.is_empty());
         // A path no value can be put at has a default nobody writes.
         assert!(!row("~count").is_asked());
+
+        // A default is written only where the path held nothing: over a
+        // value, and where the failure does not say what the path held, it
+        // is offered behind what is suggested, and not filled in.
+        let rows = failed_parameters(
+            r#"{"@type":"failed assertion","failures":{
+                "api/v1/d/null":{"was":null,"expected":{"is not":null},"default":1},
+                "api/v1/d/zero":{"was":0,"expected":{"is not in":[null,0]},"default":1},
+                "api/v1/d/nought":{"was":-0.0,"expected":{"is not in":[null,0]},"default":1},
+                "api/v1/d/blank":{"was":"","expected":{"is not in":[null,""]},"default":"a"},
+                "api/v1/d/list":{"was":[],"expected":{"is not in":[null,[]]},"default":["a"]},
+                "api/v1/d/object":{"was":{},"expected":{"is not in":[null,{}]},"default":{"a":1}},
+                "api/v1/d/pending":{"was":"Pending","expected":{"is not in":["Pending"]},"default":"Open","suggestion":"Open"},
+                "api/v1/d/suggested":{"was":"Pending","expected":{"is not in":["Pending"]},"default":"Open","suggestion":"Other"},
+                "api/v1/d/space":{"was":" ","expected":{"is not":" "},"default":"a"},
+                "api/v1/d/text0":{"was":"0","expected":{"is not":"0"},"default":"1"},
+                "api/v1/d/false":{"was":false,"expected":{"is not":false},"default":true},
+                "api/v1/d/five":{"was":5,"expected":{"is not in":[5]},"default":6},
+                "api/v1/d/unsaid":{"expected":{"is not":null},"default":6}
+            }}"#,
+        )
+        .unwrap();
+        let row = |name: &str| rows.iter().find(|row| row.path.ends_with(name)).unwrap();
+        for written in ["null", "zero", "nought", "blank", "list", "object"] {
+            assert_eq!(row(written).default_to_write(), row(written).default.as_ref(), "{written}");
+            assert!(row(written).default.is_some() && !row(written).default_withheld() && row(written).picked == Some(0), "{written}");
+        }
+        for kept in ["pending", "suggested", "space", "text0", "false", "five", "unsaid"] {
+            assert_eq!(row(kept).default_to_write(), None, "{kept}");
+            assert!(row(kept).default_withheld(), "{kept}");
+        }
+        assert_eq!((row("pending").suggestions.clone(), row("pending").text.as_str(), row("pending").picked), (vec![json!("Open")], "", None));
+        assert_eq!((row("suggested").suggestions.clone(), row("suggested").text.as_str()), (vec![json!("Other"), json!("Open")], "Other"));
+        // A type that is said later does not fill it in either.
+        let mut rows = failed_parameters(
+            r#"{"@type":"failed assertion","failures":{"api/v1/d/late":{"was":"Pending","expected":{"is not in":["Pending"]},"default":"Open"}}}"#,
+        )
+        .unwrap();
+        rows[0].typed_as("strict string?");
+        assert_eq!((rows[0].text.as_str(), rows[0].picked, rows[0].default_withheld()), ("", None, true));
 
         // A type that is learned later (`~metadata`, for a server from
         // before a failure said it) takes the default of a secret away too,

@@ -545,7 +545,30 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
             failures.insert(path.clone(), failure.into());
             continue;
         }
-        let was = if path.contains("secret") { serde_json::json!("********") } else { serde_json::Value::Null };
+        // What the path held: nothing, the mask for a secret, what was
+        // written to a `typed` path whose assertion goes on failing
+        // (`stuck`), and for a path named `was…` what the name says.
+        // `wasless` says none.
+        let named = [
+            ("wasset", serde_json::json!("Pending")),
+            ("waszero", serde_json::json!(0)),
+            ("wasnought", serde_json::json!(0.0)),
+            ("wasblank", serde_json::json!("")),
+            ("wasspace", serde_json::json!(" ")),
+            ("waslist", serde_json::json!([])),
+            ("wasobj", serde_json::json!({})),
+            ("wasfalse", serde_json::json!(false)),
+            ("wasfive", serde_json::json!(5)),
+        ];
+        let was = if path.contains("secret") {
+            serde_json::json!("********")
+        } else if let Some((_, was)) = named.iter().find(|(name, _)| path.contains(name)) {
+            was.clone()
+        } else if path.contains("stuck") && path.contains("typed") {
+            last_write.and_then(|body| serde_json::from_str(body).ok()).unwrap_or_default()
+        } else {
+            serde_json::Value::Null
+        };
         let candidates: Vec<serde_json::Value> = match suggest {
             Some(serde_json::Value::Array(several)) => several,
             Some(one) => vec![one],
@@ -554,7 +577,9 @@ fn param_assert(body: &str, log: &[String]) -> (&'static str, String) {
         if let Some(default) = default {
             failure.insert("default".into(), default);
         }
-        failure.insert("was".into(), was);
+        if !path.contains("wasless") {
+            failure.insert("was".into(), was);
+        }
         failure.insert("expected".into(), expected.into());
         if path.contains("typed") {
             // One named `whole` is an object.
@@ -14217,7 +14242,10 @@ fn param_mode_writes_no_default_that_is_not_a_value_to_write() {
 }
 
 /// At a terminal a default is written without asking too. One that does not
-/// come to hold is then asked for, filled in, with what became of it.
+/// come to hold is then asked for, with what became of it. It is what the
+/// path holds by then, and is not filled in again: it is offered, behind
+/// what the assertion suggests. One that was refused is filled in: the path
+/// still holds nothing.
 #[cfg(unix)]
 #[test]
 fn param_mode_asks_for_a_default_that_did_not_hold() {
@@ -14234,17 +14262,132 @@ fn param_mode_asks_for_a_default_that_did_not_hold() {
     // is not in the form.
     assert_eq!(server.take(), [asserted, "PUT /param/typed/held \"kept\"", "PUT /param/typed/stuck \"dflt\"", asserted]);
     let form = param_form(&term, 100);
-    assert_eq!(form[1..3], ["api/v1/param/typed", "  └──stuck: \"dflt\""], "{form:#?}");
+    assert_eq!(form[1..3], ["api/v1/param/typed", "  └──stuck: \"other\""], "{form:#?}");
     assert!(form.contains(&"written, and it is still not as asserted".to_string()), "{form:#?}");
     assert!(!form.iter().any(|line| line.contains("held")), "{form:#?}");
-    // The assertion's own suggestion is the next that tab offers.
+    // The default is the next that tab offers.
     term.send(b"\t");
     term.pump(Duration::from_millis(300));
-    assert_eq!(param_typed(&param_form(&term, 100), "stuck"), "\"other\"");
+    assert_eq!(param_typed(&param_form(&term, 100), "stuck"), "\"dflt\"");
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     let shown = pty::plain(&term.screen);
     assert_eq!(shown.matches("↳ default").count(), 2, "{shown}");
+    assert!(!shown.contains("was not written"), "{shown}");
+
+    // A default the path refused: the path holds nothing, and the default
+    // is filled in, to be corrected.
+    let server = RecordingServer::start();
+    let asserted = r#"PUT /assert {"api/v1/param/typed/refused":{"is not":null,"default":"dflt"}}"#;
+    std::fs::write(d.join("r.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "r.api"], 100, 30);
+    assert_eq!(server.take(), [asserted, "PUT /param/typed/refused \"dflt\"", asserted]);
+    assert_eq!(param_typed(&param_form(&term, 100), "refused"), "\"dflt\"");
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+}
+
+/// A default is written only where the failure says the path held nothing:
+/// its `was` is `null`, a zero, an empty text, an empty list or an empty
+/// object. Over anything else it is not written, and neither where the
+/// failure does not say what the path held: the `409` stands, and stderr
+/// says why its default was not written. A value of the parameters file is
+/// written whatever the path held: the tenant said it.
+#[test]
+fn param_mode_writes_a_default_only_where_the_path_held_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (name, default, written) in [
+        ("plain", "5", true),
+        ("waszero", "1000000", true),
+        ("wasnought", "1000000", true),
+        ("wasblank", r#""Open""#, true),
+        ("waslist", r#"["a"]"#, true),
+        ("wasobj", r#"{"a":1}"#, true),
+        ("wasset", r#""Open""#, false),
+        ("wasspace", r#""Open""#, false),
+        ("wasfalse", "true", false),
+        ("wasfive", "6", false),
+        ("wasless", "6", false),
+    ] {
+        let server = RecordingServer::start();
+        let asserted = format!(r#"PUT /assert {{"api/v1/param/typed/{name}":{{"is not in":["Pending"],"default":{default}}}}}"#);
+        std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+        let ran = run_in(&server, d, &["-sf", "-m", "p.api"]);
+        let put = format!("PUT /param/typed/{name} {default}");
+        let warned = format!("warning: the default of api/v1/param/typed/{name} was not written: the path holds a value\n");
+        if written {
+            assert_eq!(ran.code, Some(0), "{name}: {}\n{}", ran.stdout, ran.stderr);
+            assert_eq!(ran.sent, [asserted.clone(), put, asserted.clone(), "GET /after".to_string()], "{name}");
+            assert!(ran.stderr.is_empty(), "{name}: {}", ran.stderr);
+        } else {
+            // No `PUT` to the path: the run ends at the `409`, whose body is
+            // the last thing on stdout, as it is without the default.
+            assert_eq!(ran.code, Some(1), "{name}: {}\n{}", ran.stdout, ran.stderr);
+            assert_eq!(ran.sent, [asserted.clone()], "{name}");
+            assert_eq!(ran.stderr, warned, "{name}");
+            let body = ran.stdout.rsplit_once("409 Conflict").unwrap().1.split_once('\n').unwrap().1;
+            let failed: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{name}: {e}: {body}"));
+            assert_eq!(failed["@type"], "failed assertion", "{name}");
+            assert!(!ran.stdout.contains("↳ default"), "{name}: {}", ran.stdout);
+        }
+    }
+
+    // The path in the parameters file: the file's value is written over
+    // what is there, and nothing is said of the default.
+    let server = RecordingServer::start();
+    let asserted = r#"PUT /assert {"api/v1/param/typed/wasset":{"is not in":["Pending"],"default":"Open"}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    std::fs::write(d.join("params.json"), r#"{"api/v1/param/typed/wasset":"Closed"}"#).unwrap();
+    let ran = run_in(&server, d, &["-sf", "-m", "params.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.sent, [asserted, "PUT /param/typed/wasset \"Closed\"", asserted, "GET /after"]);
+    assert!(ran.stderr.is_empty() && !ran.stdout.contains("↳ default"), "{}\n{}", ran.stdout, ran.stderr);
+
+    // Without `-f` the batch carries on past the `409`, and without `-m`
+    // nothing is said of a default: nothing writes one there.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-s", "-m", "p.api"]);
+    assert_eq!((ran.code, ran.sent.as_slice()), (Some(0), &[asserted.to_string(), "GET /after".to_string()][..]), "{}", ran.stderr);
+    assert!(ran.stderr.contains("was not written"), "{}", ran.stderr);
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-s", "p.api"]);
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+}
+
+/// At a terminal a default that is not written is not filled in either:
+/// enter alone would write it over the value. It is the first that tab
+/// offers, or stands behind what the assertion suggests, which is filled in
+/// as ever.
+#[cfg(unix)]
+#[test]
+fn param_mode_offers_a_default_it_does_not_write() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/typed/wasset":{"is not in":["Pending"],"default":"Open"},"#,
+        r#""api/v1/param/typed/wasset2":{"is not in":["Pending"],"default":"Open","suggest":"Other"}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "p.api"], 100, 30);
+    // Nothing was written before the form.
+    assert_eq!(server.take(), [asserted]);
+    let form = param_form(&term, 100);
+    assert_eq!(form[1..4], ["api/v1/param/typed", "  └──wasset:  \"\"", "  └──wasset2: \"Other\""], "{form:#?}");
+    assert!(form.contains(&"must not be \"Pending\"".to_string()), "{form:#?}");
+    term.send(b"\t");
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_typed(&param_form(&term, 100), "wasset"), "\"Open\"");
+    // Enter writes it: it was chosen.
+    term.send(b"\r");
+    let start = Instant::now();
+    while server.seen() == 0 && start.elapsed() < Duration::from_secs(10) {
+        term.pump(Duration::from_millis(50));
+    }
+    assert_eq!(server.take()[0], "PUT /param/typed/wasset \"Open\"");
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
 }
 
 /// A secret that is written from the parameters file is the mask in the log
