@@ -15255,8 +15255,8 @@ enum ParamNote {
 
 impl ParamMode {
     /// What every `-m` of the command line gave: nothing (the word is
-    /// empty), the parameters file (`params.json`, `@params.json`) or an
-    /// object of path: value written there (`{…}`). There is one file at
+    /// empty), the parameters file (`params.json`, `@params.json`) or
+    /// parameters written there (`{…}`, `[{…}, …]`). There is one file at
     /// most. A value that is written on the command line comes before the
     /// file's for its path, wherever it stands, and of two that are written
     /// there the later one counts. It is not saved to the file.
@@ -15326,7 +15326,7 @@ impl ParamMode {
             Some(rest) => ("\u{feff}", rest),
             None => ("", text.as_str()),
         };
-        let (changed, did) = change(text).ok_or_else(|| failed("it is no longer an object of path: value".to_string()))?;
+        let (changed, did) = change(text).ok_or_else(|| failed("it is no longer an object of path: value, or a list of such objects".to_string()))?;
         if did {
             replace_file_with(&path, format!("{}{}", mark, changed).as_bytes(), |from, to| fs::rename(from, to)).map_err(|e| failed(e.to_string()))?;
         }
@@ -15344,29 +15344,155 @@ fn names_parameters(word: &str) -> bool {
     inline_parameters(word) || word.starts_with('@') || word.to_ascii_lowercase().ends_with(".json")
 }
 
-/// Whether a word behind `-m` is the parameters themselves, as an object.
+/// Whether a word behind `-m` is the parameters themselves: an object, or
+/// a list of objects.
 fn inline_parameters(word: &str) -> bool {
-    word.trim_start().starts_with('{')
+    let word = word.trim_start();
+    word.starts_with('{') || word.strip_prefix('[').is_some_and(|rest| rest.trim_start().starts_with(['{', ']']))
 }
 
-/// The values of one object of path: value, of a parameters file or of the
-/// command line, each by its path as `resolve_request_path` reads it.
+/// What parameters are, said where a text is none.
+const NOT_PARAMETERS: &str = "it is not an object of path: value, or a list of such objects";
+
+/// The objects of parameters, wherever they are written (a parameters file,
+/// the command line, a paste into the form): one object of path: value, or
+/// a list of such objects. `None` for any other value.
+fn parameter_objects(value: Value) -> Option<Vec<Map<String, Value>>> {
+    match value {
+        Value::Object(object) => Some(vec![object]),
+        Value::Array(list) => list.into_iter().map(|of| if let Value::Object(object) = of { Some(object) } else { None }).collect(),
+        _ => None,
+    }
+}
+
+/// Whether a key of parameters is a path: it is written from the base, as
+/// an assertion writes it (`api/v1/…`), whatever the version is.
+fn is_parameter_path(key: &str) -> bool {
+    key.starts_with("api/")
+}
+
+/// Why a key of parameters is none.
+fn not_a_parameter_path(key: &str) -> String {
+    format!("{} is not a path from api/", Value::String(key.to_string()))
+}
+
+/// The values of parameters, of a parameters file or of the command line,
+/// each by its path as `resolve_request_path` reads it. Of two objects of a
+/// list that name a path, the later one counts.
 fn parameter_values(json: &str, api_path: &str) -> Result<Vec<(String, Value)>, String> {
     let json = without_comments_around(json);
     // A file with nothing in it has no values yet: it is there to be
     // saved to.
     let json = if json.trim().is_empty() { "{}" } else { json.as_str() };
-    let object = match serde_json::from_str::<Value>(json) {
-        Ok(Value::Object(object)) => object,
-        Ok(_) => return Err("it is not an object of path: value".to_string()),
-        Err(e) => return Err(e.to_string()),
-    };
-    Ok(object
-        .into_iter()
+    let read = serde_json::from_str::<Value>(json).map_err(|e| e.to_string())?;
+    let objects = parameter_objects(read).ok_or_else(|| NOT_PARAMETERS.to_string())?;
+    let mut values: Vec<(String, Value)> = Vec::new();
+    for (key, value) in objects.into_iter().flatten() {
+        let key = key.trim();
+        if !is_parameter_path(key) {
+            return Err(not_a_parameter_path(key));
+        }
         // A `null` is no value to write: it would clear what is there.
-        .filter(|(_, value)| !value.is_null())
-        .map(|(path, value)| (resolve_request_path(api_path, path.trim()), value))
-        .collect())
+        if value.is_null() {
+            continue;
+        }
+        let path = resolve_request_path(api_path, key);
+        values.retain(|(named, _)| *named != path);
+        values.push((path, value));
+    }
+    Ok(values)
+}
+
+/// What a paste into the form is.
+#[derive(Debug, PartialEq)]
+enum Pasted {
+    /// Text for the field the cursor is on.
+    Text,
+    /// Parameters: values by path, as they are written (`api/…`), for the
+    /// fields of the form to take theirs from.
+    Values(Vec<(String, Value)>),
+    /// Parameters that can't be read, with why: nothing is taken of them.
+    Refused(String),
+}
+
+/// Read what was pasted into the form. Parameters are told from a value
+/// for one field by their keys: an object, or a list of objects, whose keys
+/// are paths from `api/`. A text that opens as such and can't be read, or
+/// that has another key among them, is refused, and is not typed into the
+/// field as the text it is.
+fn pasted_parameters(text: &str) -> Pasted {
+    // A terminal sends the line ends of a paste as carriage returns.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    if !text.starts_with(['{', '[']) {
+        return Pasted::Text;
+    }
+    let read = normalize_request_text(text).and_then(|json| serde_json::from_str::<Value>(&without_comments_around(&json)).map_err(|e| e.to_string()));
+    let objects = match read {
+        Ok(value) => match parameter_objects(value) {
+            Some(objects) => objects,
+            None => return Pasted::Text,
+        },
+        Err(why) => {
+            let inside = text.trim_start_matches('[').trim_start();
+            let opens = inside.strip_prefix('{').is_some_and(|rest| rest.trim_start().starts_with("\"api/"));
+            return if opens { Pasted::Refused(why) } else { Pasted::Text };
+        }
+    };
+    if !objects.iter().flat_map(|object| object.keys()).any(|key| is_parameter_path(key.trim())) {
+        return Pasted::Text;
+    }
+    if let Some(key) = objects.iter().flat_map(|object| object.keys()).find(|key| !is_parameter_path(key.trim())) {
+        return Pasted::Refused(not_a_parameter_path(key.trim()));
+    }
+    Pasted::Values(objects.into_iter().flatten().map(|(key, value)| (key.trim().to_string(), value)).collect())
+}
+
+/// The value parameters have for the path of a field, and which of them
+/// has it: the value of the path itself, or its part of an object that is
+/// given for a path above it (`…/configuration` for
+/// `…/configuration/contact/name`). The key that names the most of the
+/// path counts, and of two that name as much the later one. A `null` is no
+/// value.
+fn pasted_value_for(path: &str, values: &[(String, Value)]) -> Option<(usize, Value)> {
+    let path = path.trim_start_matches('/').trim_end_matches('/');
+    let mut found: Vec<(usize, usize, &Value)> = Vec::new();
+    for (at, (key, value)) in values.iter().enumerate() {
+        let key = key.trim_start_matches('/').trim_end_matches('/');
+        let Some(below) = path.strip_prefix(key).filter(|rest| rest.is_empty() || rest.starts_with('/')) else { continue };
+        let part = below.split('/').filter(|name| !name.is_empty()).try_fold(value, |of, name| of.as_object()?.get(name));
+        if let Some(part) = part.filter(|part| !part.is_null()) {
+            found.push((key.len(), at, part));
+        }
+    }
+    found.into_iter().max_by_key(|(named, at, _)| (*named, *at)).map(|(_, at, part)| (at, part.clone()))
+}
+
+/// Give the fields of the form the values parameters have for them: which
+/// fields took one, and how many of the parameters no field took anything
+/// from.
+fn take_pasted(rows: &mut [ParamRow], values: &[(String, Value)]) -> (Vec<usize>, usize) {
+    let mut used = vec![false; values.len()];
+    let mut filled = Vec::new();
+    for (at, row) in rows.iter_mut().enumerate().filter(|(_, row)| row.is_asked()) {
+        if let Some((of, value)) = pasted_value_for(&row.value_path(), values) {
+            used[of] = true;
+            row.take(&value);
+            filled.push(at);
+        }
+    }
+    (filled, used.iter().filter(|used| !**used).count())
+}
+
+/// What the form says of parameters that were pasted into it.
+fn said_of_pasted(taken: usize, unused: usize) -> String {
+    let values = |count: usize| if count == 1 { "1 value".to_string() } else { format!("{} values", count) };
+    match (taken, unused) {
+        (0, _) => "nothing of what was pasted is asked for here".to_string(),
+        (_, 0) => format!("{} taken", values(taken)),
+        (_, 1) => format!("{} taken; 1 is not asked for here", values(taken)),
+        _ => format!("{} taken; {} are not asked for here", values(taken), unused),
+    }
 }
 
 /// `json` without the comments that stand outside its one value: above the
@@ -15463,11 +15589,98 @@ fn params_members(text: &str) -> Option<(Vec<ParamsMember>, Option<usize>, Optio
     (lexer.pos >= text.len() && opened.is_some() == closed.is_some()).then_some((members, opened, closed))
 }
 
+/// Where the objects of a parameters file that is a list of them stand in
+/// its text, and where the list closes. `None` for a text that is no list
+/// of objects: one object, a text that holds none yet, or anything else.
+fn params_list_objects(text: &str) -> Option<(Vec<(usize, usize)>, usize)> {
+    let mut lexer = BodyLexer { text, pos: 0 };
+    let mut objects: Vec<(usize, usize)> = Vec::new();
+    let (mut depth, mut from, mut closed) = (0usize, 0usize, None);
+    while let Ok(token) = lexer.next() {
+        let (start, end) = (token.text.as_ptr() as usize - text.as_ptr() as usize, lexer.pos);
+        if token.kind == BodyTokenKind::Comment {
+            continue;
+        }
+        if closed.is_some() {
+            return None;
+        }
+        match (token.kind, depth) {
+            (BodyTokenKind::Open, 0) if token.text.starts_with('[') => depth = 1,
+            (BodyTokenKind::Open, 1) if token.text.starts_with('{') => (depth, from) = (2, start),
+            (BodyTokenKind::Open, 2..) => depth += 1,
+            (BodyTokenKind::Close, 1) => (depth, closed) = (0, Some(start)),
+            (BodyTokenKind::Close, 2) => {
+                depth = 1;
+                objects.push((from, end));
+            }
+            (BodyTokenKind::Close, 3..) => depth -= 1,
+            (BodyTokenKind::Comma, 1) => {}
+            (_, 0 | 1) => return None,
+            _ => {}
+        }
+    }
+    closed.filter(|_| lexer.pos >= text.len()).map(|closed| (objects, closed))
+}
+
 /// The text of a parameters file without the members that name `path`,
-/// however they write it, and whether it had one. Everything else stays as
-/// it is written. A member that has its line to itself takes the line with
-/// it, and a comment behind it stays. `None` for a text that is no object.
+/// however they write it, and whether it had one: in its one object, or in
+/// every object of its list. See `params_object_without`.
 fn params_text_without(text: &str, path: &str, api_path: &str) -> Option<(String, bool)> {
+    let Some((objects, _)) = params_list_objects(text) else {
+        return params_object_without(text, path, api_path);
+    };
+    let (mut out, mut had) = (text.to_string(), false);
+    for (from, to) in objects.into_iter().rev() {
+        let (changed, did) = params_object_without(&text[from..to], path, api_path)?;
+        out.replace_range(from..to, &changed);
+        had |= did;
+    }
+    Some((out, had))
+}
+
+/// The text of a parameters file with `values` in it. In a file that is a
+/// list of objects a value goes where its path is named, and one that no
+/// object names is a new member of the last object. See
+/// `params_object_with`.
+fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> Option<String> {
+    let Some((objects, closed)) = params_list_objects(text) else {
+        return params_object_with(text, values, api_path);
+    };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let resolved = |path: &str| resolve_request_path(api_path, path.trim());
+    let mut named: Vec<Vec<&(String, Value)>> = Vec::new();
+    for (from, to) in &objects {
+        let (members, _, _) = params_members(&text[*from..*to])?;
+        named.push(values.iter().filter(|value| members.iter().any(|member| resolved(&member.key) == resolved(&value.0))).collect());
+    }
+    let new: Vec<&(String, Value)> = values.iter().filter(|value| !named.iter().flatten().any(|of| std::ptr::eq(*of, *value))).collect();
+    let mut out = text.to_string();
+    // A list that holds no object yet gets one.
+    if objects.is_empty() && !new.is_empty() {
+        let new: Vec<(String, Value)> = new.into_iter().cloned().collect();
+        let object = params_object_with("", &new, api_path)?;
+        out.insert_str(closed, &format!("{}{}{}", newline, object.trim_end(), newline));
+        return Some(out);
+    }
+    let last = objects.len().saturating_sub(1);
+    for (at, (from, to)) in objects.into_iter().enumerate().rev() {
+        let mut here: Vec<(String, Value)> = named[at].iter().map(|value| (*value).clone()).collect();
+        if at == last {
+            here.extend(new.iter().map(|value| (*value).clone()));
+        }
+        if !here.is_empty() {
+            out.replace_range(from..to, &params_object_with(&text[from..to], &here, api_path)?);
+        }
+    }
+    Some(out)
+}
+
+/// The text of the object of a parameters file without the members that
+/// name `path`, however they write it, and whether it had one. Everything
+/// else stays as it is written. A member that has its line to itself takes
+/// the line with it, and a comment behind it stays. `None` for a text that
+/// is no object.
+fn params_object_without(text: &str, path: &str, api_path: &str) -> Option<(String, bool)> {
     let resolved = |path: &str| resolve_request_path(api_path, path.trim());
     let mut out = text.to_string();
     let mut had = false;
@@ -15509,7 +15722,7 @@ fn params_text_without(text: &str, path: &str, api_path: &str) -> Option<(String
 /// object. Everything else stays as it is written: the other members, the
 /// comments and the layout. A file that holds no object yet (it is empty,
 /// or all comments) gets one. `None` for a text that is no object.
-fn params_text_with(text: &str, values: &[(String, Value)], api_path: &str) -> Option<String> {
+fn params_object_with(text: &str, values: &[(String, Value)], api_path: &str) -> Option<String> {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let resolved = |path: &str| resolve_request_path(api_path, path.trim());
     let member = |indent: &str, (path, value): &(String, Value)| format!("{}{}: {}", indent, Value::String(path.clone()), json_on_one_line(value));
@@ -16066,6 +16279,13 @@ impl ParamRow {
         self.text = value_as_typed(&self.suggestions[at], self.secret || self.textual);
         self.picked = Some(at);
         self.caret = None;
+    }
+
+    /// Have `value` as what is typed, in the place of what was there: the
+    /// value pasted parameters have for the field.
+    fn take(&mut self, value: &Value) {
+        self.text = value_as_typed(value, self.secret || self.textual);
+        (self.picked, self.caret, self.changed) = (None, None, true);
     }
 
     /// Where the cursor stands in `text`, as a byte of it.
@@ -17156,7 +17376,7 @@ fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
 /// blank lines go first, then what is said of the field, then the title,
 /// then the fields furthest from the cursor.
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
-    param_form_lines_with(rows, chosen, width, height, None)
+    param_form_lines_with(rows, chosen, width, height, None, None)
 }
 
 /// The shade of grey a line that is flashed has, `ms` after it was: two
@@ -17177,12 +17397,15 @@ fn flash_shade(ms: u128) -> Option<u16> {
 /// `param_form_lines` where the value of the field the cursor is on was
 /// just found wrong, at `flash`: what is said of the field under the tree
 /// (what it is, what it needs to be, why it was refused) flashes twice.
+/// `notice` stands in the place of the keys, in red where it says that
+/// something was not done: what came of parameters that were pasted.
 fn param_form_lines_with(
     rows: &[ParamRow],
     chosen: usize,
     width: usize,
     height: usize,
     flash: Option<Instant>,
+    notice: Option<&(String, bool)>,
 ) -> (Vec<String>, usize, usize) {
     const BRANCH: &str = "└──";
     // The rule goes to the last column of the terminal. Every other line
@@ -17309,7 +17532,11 @@ fn param_form_lines_with(
             *line = format!("\x1b[38;5;{}m{}\x1b[0m", shade, visible_text(line));
         }
     }
-    let keys = fit_to_width(PARAM_KEYS, width).dimmed().to_string();
+    let keys = match notice {
+        Some((said, true)) => fit_to_width(&collapse_newlines_for_log(said), width).red().to_string(),
+        Some((said, false)) => fit_to_width(said, width),
+        None => fit_to_width(PARAM_KEYS, width).dimmed().to_string(),
+    };
 
     // A path is said once over the fields that follow each other under it.
     let cost = |first: usize, last: usize| -> usize {
@@ -17443,6 +17670,9 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
     // When the value that was confirmed last was found wrong: what is said
     // of its field flashes.
     let mut flash: Option<Instant> = None;
+    // What came of parameters that were pasted, said in the place of the
+    // keys until the next key: in red where nothing was taken of them.
+    let mut notice: Option<(String, bool)> = None;
     // Confirm the value of a field: whether the form may go on from it.
     let confirm = |check: &mut dyn FnMut(&mut ParamRow, &Value, bool) -> Checked, rows: &mut [ParamRow], at: usize, flash: &mut Option<Instant>| -> bool {
         rows[at].changed = false;
@@ -17483,7 +17713,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
             check(row, &value, false);
         }
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, flash);
+        let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, flash, notice.as_ref());
         // A terminal that was made narrower has folded the lines that no
         // longer fit, the rule first of all: the form is higher than it was
         // drawn.
@@ -17513,16 +17743,49 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
         let read = event::read();
         if matches!(read, Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release) || matches!(read, Ok(Event::Paste(_))) {
             flash = None;
+            notice = None;
         }
         let left = chosen;
         let before = rows[chosen].text.clone();
         let row = &mut rows[chosen];
         match read {
             Err(e) => break Err(e),
-            Ok(Event::Paste(text)) => {
-                let pasted: String = text.chars().filter(|c| !c.is_control()).collect();
-                row.insert(&pasted);
-            }
+            Ok(Event::Paste(text)) => match pasted_parameters(&text) {
+                Pasted::Text => {
+                    let pasted: String = text.chars().filter(|c| !c.is_control()).collect();
+                    row.insert(&pasted);
+                }
+                Pasted::Refused(why) => {
+                    notice = Some((format!("not taken: {}", why), true));
+                    continue;
+                }
+                // Parameters: each field takes the value they have for it,
+                // which is written and asserted as enter does it. The
+                // cursor goes to the first field that is still to be
+                // filled in or is wrong, and where there is none the form
+                // ends as it does on its last field.
+                Pasted::Values(values) => {
+                    let (filled, unused) = take_pasted(rows, &values);
+                    notice = Some((said_of_pasted(filled.len(), unused), false));
+                    if filled.is_empty() {
+                        continue;
+                    }
+                    for at in &filled {
+                        rows[*at].skipped = false;
+                        confirm(check, rows, *at, &mut flash);
+                    }
+                    let is_wrong = |row: &ParamRow| row.rejected.is_some() && row.rejected == row.value();
+                    let open = asked.iter().copied().find(|at| rows[*at].value().is_none() || is_wrong(&rows[*at]));
+                    match open.or_else(|| asked.iter().copied().find(|at| !confirm(check, rows, *at, &mut flash))) {
+                        Some(at) => chosen = at,
+                        None => break Ok(FormEnd::Write),
+                    }
+                    if !is_wrong(&rows[chosen]) {
+                        flash = None;
+                    }
+                    continue;
+                }
+            },
             Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let place = asked.iter().position(|at| *at == chosen).unwrap_or(0);
@@ -42285,7 +42548,7 @@ PUT /flags/open true   > /tmp/f.json
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("p.json");
         let path = file.to_str().unwrap();
-        fs::write(&file, "{ // a comment\n \"api/v1/a/b\": 1, \"/a/c\": \"x\", \" a/d \": {\"n\": [1]}, \"/v1/a/e\": null }").unwrap();
+        fs::write(&file, "{ // a comment\n \"api/v1/a/b\": 1, \"api/v1/a/c\": \"x\", \" api/v1/a/d \": {\"n\": [1]}, \"api/v1/a/e\": null, \"api/v2/a/f\": 2 }").unwrap();
         let mode = ParamMode::read(path, "/api/v1").unwrap();
         assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(1)));
         assert_eq!(mode.default_for("/api/v1/a/c"), Some(&json!("x")));
@@ -42293,11 +42556,25 @@ PUT /flags/open true   > /tmp/f.json
         // A `null` would clear what is there: it is no value to write.
         assert_eq!(mode.default_for("/api/v1/a/e"), None);
         assert_eq!(mode.default_for("/api/v1/a/z"), None);
+        // A path is written from `api/`, whatever its version is.
+        assert_eq!(mode.default_for("/api/v2/a/f"), Some(&json!(2)));
         // `-m` alone has no values.
         assert!(ParamMode::read("", "/api/v1").unwrap().defaults.is_empty());
 
         fs::write(&file, "[1]").unwrap();
-        assert_eq!(ParamMode::read(path, "/api/v1").err().unwrap(), format!("parameters file {}: it is not an object of path: value", path));
+        assert_eq!(ParamMode::read(path, "/api/v1").err().unwrap(), format!("parameters file {}: it is not an object of path: value, or a list of such objects", path));
+        // Every key is a path from `api/`: no other spelling of one is read.
+        for key in ["/api/v1/a/b", "/a/b", "a/b", "v1/a/b", "apix/a", ""] {
+            fs::write(&file, format!("{{ \"api/v1/a/a\": 1, \"{key}\": 2 }}")).unwrap();
+            assert_eq!(ParamMode::read(path, "/api/v1").err().unwrap(), format!("parameters file {}: \"{}\" is not a path from api/", path, key));
+        }
+        // A list of objects is read as one: the later object counts for a
+        // path two of them name, and a `null` in it is still no value.
+        fs::write(&file, "[ { \"api/v1/a/b\": 1, \"api/v1/a/c\": 2 }, // more\n { \"api/v1/a/b\": 3, \"api/v1/a/c\": null } ]").unwrap();
+        let mode = ParamMode::read(path, "/api/v1").unwrap();
+        assert_eq!((mode.default_for("/api/v1/a/b"), mode.default_for("/api/v1/a/c")), (Some(&json!(3)), Some(&json!(2))));
+        fs::write(&file, "[]").unwrap();
+        assert!(ParamMode::read(path, "/api/v1").unwrap().defaults.is_empty());
         fs::write(&file, "{,}").unwrap();
         assert!(ParamMode::read(path, "/api/v1").err().unwrap().starts_with(&format!("parameters file {}: ", path)));
         assert!(ParamMode::read("/nowhere/p.json", "/api/v1").is_err());
@@ -42308,7 +42585,7 @@ PUT /flags/open true   > /tmp/f.json
             fs::write(&file, nothing).unwrap();
             assert!(ParamMode::read(path, "/api/v1").unwrap().defaults.is_empty(), "{nothing:?}");
         }
-        fs::write(&file, "// above\n/* and */ { \"/a/b\": 1 } // behind\n// under\n").unwrap();
+        fs::write(&file, "// above\n/* and */ { \"api/v1/a/b\": 1 } // behind\n// under\n").unwrap();
         assert_eq!(ParamMode::read(path, "/api/v1").unwrap().default_for("/api/v1/a/b"), Some(&json!(1)));
     }
 
@@ -42322,7 +42599,7 @@ PUT /flags/open true   > /tmp/f.json
 
         // An object is the parameters themselves, written like a body, and
         // a path in it is the same however it is written.
-        let mode = given(&["{ \"/a/b\": 10, // a comment\n \"api/v1/a/d\": \"l1\nl2\", \"/a/e\": null }"]).unwrap();
+        let mode = given(&["{ \"api/v1/a/b\": 10, // a comment\n \"api/v1/a/d\": \"l1\nl2\", \"api/v1/a/e\": null }"]).unwrap();
         assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(10)));
         assert_eq!(mode.default_for("/api/v1/a/d"), Some(&json!("l1\nl2")));
         assert_eq!(mode.default_for("/api/v1/a/e"), None);
@@ -42332,14 +42609,14 @@ PUT /flags/open true   > /tmp/f.json
         // Beside a file it wins for its path, in front of the file or
         // behind it, and the later of two objects wins over the earlier.
         let at = format!("@{}", path);
-        for words in [&[path, r#"{"/a/b": 10}"#][..], &[r#"{"/a/b": 10}"#, path], &["", r#"{"/a/b": 9}"#, &at, r#" {"/a/b": 10}"#]] {
+        for words in [&[path, r#"{"api/v1/a/b": 10}"#][..], &[r#"[{"api/v1/a/b": 10}]"#, path], &["", r#"{"api/v1/a/b": 9}"#, &at, r#" {"api/v1/a/b": 10}"#]] {
             let mode = given(words).unwrap();
             assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(10)), "{words:?}");
             assert_eq!(mode.default_for("/api/v1/a/c"), Some(&json!(2)), "{words:?}");
             assert_eq!(mode.file, path, "{words:?}");
         }
         // A `null` there is no value, and leaves the file's.
-        assert_eq!(given(&[path, r#"{"/a/b": null}"#]).unwrap().default_for("/api/v1/a/b"), Some(&json!(1)));
+        assert_eq!(given(&[path, r#"{"api/v1/a/b": null}"#]).unwrap().default_for("/api/v1/a/b"), Some(&json!(1)));
         // `-m` alone, any number of times, has no values.
         assert!(given(&["", ""]).unwrap().defaults.is_empty());
 
@@ -42350,10 +42627,134 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!(given(&["a.json", "@b.json"]).err().unwrap(), "-m takes one parameters file, and a.json and b.json were given");
         assert!(given(&["{,}"]).err().unwrap().starts_with("the parameters of -m: "));
         assert_eq!(given(&[r#"{"a": [1}"#]).err().unwrap(), "the parameters of -m: unclosed body (depth 1)");
+        assert_eq!(given(&[r#"{"/a/b": 1}"#]).err().unwrap(), "the parameters of -m: \"/a/b\" is not a path from api/");
+        assert_eq!(given(&["[{}, 1]"]).err().unwrap(), "the parameters of -m: it is not an object of path: value, or a list of such objects");
 
-        for (word, names) in [("{}", true), (" {\"a\":1}", true), ("@p.txt", true), ("P.JSON", true), ("seed.api", false), ("PUT", false), ("[1]", false)] {
+        for (word, names) in [("{}", true), (" {\"a\":1}", true), ("[{}]", true), (" [ {\"a\":1}]", true), ("[]", true), ("@p.txt", true), ("P.JSON", true), ("seed.api", false), ("PUT", false), ("[1]", false)] {
             assert_eq!(names_parameters(word), names, "{word}");
         }
+    }
+
+    #[test]
+    fn a_value_is_saved_to_a_parameters_file_that_is_a_list_of_objects() {
+        let with = |text: &str, values: &[(String, Value)]| params_text_with(text, values, "/api/v1").unwrap();
+        let without = |text: &str, path: &str| params_text_without(text, path, "/api/v1").unwrap();
+        let values = [("api/v1/a/n".to_string(), json!(2)), ("api/v1/a/name".to_string(), json!("Ann"))];
+        // A value goes where its path is named, and one that no object
+        // names is a new member of the last object. The rest stays.
+        let text = "// mine\n[\n  {\n    \"api/v1/a/n\": 1 // one\n  },\n  {\n    \"api/v1/a/m\": [1, {\"x\": \"]\"}]\n  }\n] // end\n";
+        assert_eq!(
+            with(text, &values),
+            "// mine\n[\n  {\n    \"api/v1/a/n\": 2 // one\n  },\n  {\n    \"api/v1/a/m\": [1, {\"x\": \"]\"}],\n    \"api/v1/a/name\": \"Ann\"\n  }\n] // end\n"
+        );
+        assert_eq!(with("[{ \"api/v1/a/n\": 1 }]", &values[..1]), "[{ \"api/v1/a/n\": 2 }]");
+        // A list that holds no object yet gets one.
+        assert_eq!(with("[]\n", &values[1..]), "[\n{\n  \"api/v1/a/name\": \"Ann\"\n}\n]\n");
+        // A path is taken out of every object that names it.
+        assert_eq!(
+            without("[\n  { \"api/v1/a/n\": 1, \"api/v1/a/m\": 2 },\n  {\n    \"api/v1/a/n\": 3\n  }\n]\n", "api/v1/a/n"),
+            ("[\n  { \"api/v1/a/m\": 2 },\n  {\n  }\n]\n".to_string(), true)
+        );
+        assert_eq!(without("[{ \"api/v1/a/m\": 2 }]", "api/v1/a/n"), ("[{ \"api/v1/a/m\": 2 }]".to_string(), false));
+        // What is no list of objects is none to save to.
+        for text in ["[1]", "[{}, []]", "[{}] 1", "[{}"] {
+            assert_eq!(params_text_with(text, &values, "/api/v1"), None, "{text}");
+        }
+        // The file reads as what was saved to it.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.json");
+        fs::write(&file, "[\n  { \"api/v1/a/n\": 1 },\n  {}\n]\n").unwrap();
+        let mut mode = ParamMode::read(file.to_str().unwrap(), "/api/v1").unwrap();
+        mode.save(&values, "/api/v1").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[\n  { \"api/v1/a/n\": 2 },\n  {\n  \"api/v1/a/name\": \"Ann\"\n}\n]\n");
+        let read = ParamMode::read(file.to_str().unwrap(), "/api/v1").unwrap();
+        assert_eq!((read.default_for("/api/v1/a/n"), read.default_for("/api/v1/a/name")), (Some(&json!(2)), Some(&json!("Ann"))));
+        assert!(mode.remove("api/v1/a/n", "/api/v1").unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[\n  { },\n  {\n  \"api/v1/a/name\": \"Ann\"\n}\n]\n");
+    }
+
+    #[test]
+    fn parameters_that_are_pasted_are_told_from_a_value_for_one_field() {
+        let values = |pairs: &[(&str, Value)]| Pasted::Values(pairs.iter().map(|(key, value)| (key.to_string(), value.clone())).collect());
+        // An object, or a list of objects, whose keys are paths from `api/`,
+        // with the line ends a terminal pastes and with comments.
+        assert_eq!(pasted_parameters(r#"{"api/v1/a/b": 1}"#), values(&[("api/v1/a/b", json!(1))]));
+        assert_eq!(
+            pasted_parameters("  [\r  { \"api/v1/a/b\": \"x\", // one\r    \"api/v2/a\": {\"c\": null} },\r\n  { \"api/v1/a/b\": 2 }\r]\r"),
+            values(&[("api/v1/a/b", json!("x")), ("api/v2/a", json!({"c": null})), ("api/v1/a/b", json!(2))])
+        );
+        // Anything else is what was pasted, for the field: a text, a value
+        // that is a list, an object that is the value of a field.
+        for text in ["Ann", "42", "[\"kiosk\", \"24h\"]", r#"{"user": "u1", "password": "x"}"#, "{}", "[]", "[{}]", "{\"user\": ", "[1, {\"api/v1/a\": 1}]"] {
+            assert_eq!(pasted_parameters(text), Pasted::Text, "{text}");
+        }
+        // Parameters that can't be read, or that have another key among
+        // them, are refused: they are not typed into a field.
+        assert_eq!(pasted_parameters(r#"{"api/v1/a/b": 1, "/a/c": 2}"#), Pasted::Refused("\"/a/c\" is not a path from api/".to_string()));
+        assert_eq!(pasted_parameters(r#"[{"name": 1}, {"api/v1/a/b": 1}]"#), Pasted::Refused("\"name\" is not a path from api/".to_string()));
+        for text in [r#"{"api/v1/a/b": 1,}"#, "[ {\r \"api/v1/a/b\": 1", r#"{"api/v1/a/b" 1}"#] {
+            assert!(matches!(pasted_parameters(text), Pasted::Refused(_)), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_fields_of_the_form_take_their_values_from_what_is_pasted() {
+        let values = |pairs: &[(&str, Value)]| -> Vec<(String, Value)> { pairs.iter().map(|(key, value)| (key.to_string(), value.clone())).collect() };
+        // The value of the path itself, or its part of an object that is
+        // given for a path above it. The key that names the most counts,
+        // of two that name as much the later one, and a `null` is no value.
+        let blob = values(&[
+            ("api/v1/c/panel", json!({"name": "low", "contact": {"name": "Ann", "phone": null}, "tags": ["a"]})),
+            ("api/v1/c/panel/name", json!("first")),
+            ("/api/v1/c/panel/name/", json!("high")),
+            ("api/v1/c/panel/contact", json!({"name": null, "phone": "1"})),
+            ("api/v1/c/pan", json!({"el": {"name": "no"}})),
+        ]);
+        let found = |path: &str| pasted_value_for(path, &blob);
+        assert_eq!(found("api/v1/c/panel/name"), Some((2, json!("high"))));
+        assert_eq!(found("/api/v1/c/panel/tags"), Some((0, json!(["a"]))));
+        assert_eq!(found("api/v1/c/panel/contact/name"), Some((0, json!("Ann"))));
+        assert_eq!(found("api/v1/c/panel/contact/phone"), Some((3, json!("1"))));
+        assert_eq!(found("api/v1/c/panel/contact"), Some((3, json!({"name": null, "phone": "1"}))));
+        assert_eq!(found("api/v1/c/panel/tags/0"), None);
+        assert_eq!(found("api/v1/c/panel/none"), None);
+        assert_eq!(found("api/v1/c/panels"), None);
+
+        // Each field that is asked for takes its own: a text as the text it
+        // is, a member from the object of its path, a secret too. A path
+        // that is not asked for takes none, and what no field took from is
+        // counted.
+        let mut rows = failed_parameters(FAILED).unwrap();
+        let label = |row: &ParamRow| row.value_path().rsplit('/').take(2).collect::<Vec<_>>().join("<");
+        rows[0].textual = true;
+        let blob = values(&[
+            ("api/v1/people/com.x.id=1/name", json!("Jo")),
+            ("api/v1/people~count", json!(3)),
+            ("api/v1/clients/x", json!({"secret": "s3", "other": 1})),
+            ("api/v1/people/com.x.id=2", json!({"name": "Bo", "kind": null})),
+            ("api/v1/people/com.x.id=3/name", json!("Cy")),
+            ("api/v1/org", json!("not an object")),
+        ]);
+        let (filled, unused) = take_pasted(&mut rows, &blob);
+        let took: Vec<(String, Option<Value>)> = filled.iter().map(|at| (label(&rows[*at]), rows[*at].value())).collect();
+        assert_eq!(
+            took,
+            [
+                ("name<com.x.id=1".to_string(), Some(json!("Jo"))),
+                ("secret<x".to_string(), Some(json!("s3"))),
+                ("name<com.x.id=2".to_string(), Some(json!("Bo"))),
+            ]
+        );
+        assert_eq!(unused, 3);
+        assert!(filled.iter().all(|at| rows[*at].changed && rows[*at].picked.is_none()));
+        // A field nothing was pasted for keeps what it had.
+        let kind = rows.iter().find(|row| row.member.as_deref() == Some("kind")).unwrap();
+        assert_eq!(kind.value(), Some(json!("y")));
+
+        assert_eq!(said_of_pasted(0, 2), "nothing of what was pasted is asked for here");
+        assert_eq!(said_of_pasted(1, 0), "1 value taken");
+        assert_eq!(said_of_pasted(9, 1), "9 values taken; 1 is not asked for here");
+        assert_eq!(said_of_pasted(2, 3), "2 values taken; 3 are not asked for here");
     }
 
     #[test]
@@ -42426,7 +42827,7 @@ PUT /flags/open true   > /tmp/f.json
     fn a_value_that_is_found_wrong_is_no_value_of_the_parameters_file() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("p.json");
-        fs::write(&file, "{\n  \"/a/b\": 1\n}\n").unwrap();
+        fs::write(&file, "{\n  \"api/v1/a/b\": 1\n}\n").unwrap();
         let mut mode = ParamMode::read(file.to_str().unwrap(), "/api/v1").unwrap();
         let mut saved = Saved::default();
         let typed = |path: &str, value: Value| vec![(path.to_string(), value, false)];
@@ -42454,11 +42855,11 @@ PUT /flags/open true   > /tmp/f.json
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("p.json");
         let path = file.to_str().unwrap();
-        fs::write(&file, "\u{feff}{ \"/a/b\": 1 }").unwrap();
+        fs::write(&file, "\u{feff}{ \"api/v1/a/b\": 1 }").unwrap();
         let mut mode = ParamMode::read(path, "/api/v1").unwrap();
         mode.save(&[("api/v1/a/b".to_string(), json!(2)), ("api/v1/a/c".to_string(), json!("x"))], "/api/v1").unwrap();
         // The byte order mark stays, and the file reads as what was saved.
-        assert_eq!(fs::read_to_string(&file).unwrap(), "\u{feff}{ \"/a/b\": 2,\n  \"api/v1/a/c\": \"x\"\n}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "\u{feff}{ \"api/v1/a/b\": 2,\n  \"api/v1/a/c\": \"x\"\n}");
         assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(2)));
         assert_eq!(mode.default_for("/api/v1/a/c"), Some(&json!("x")));
         let read = ParamMode::read(path, "/api/v1").unwrap();

@@ -2559,7 +2559,7 @@ fn param_mode_sets_what_an_assertion_of_a_local_cos_fails_on() {
     // A path the assertion does not fail on is not written to.
     std::fs::write(
         dir.path().join("params.json"),
-        format!("{{ \"{person}/givenName\": \"Ann\", \"/{person}/familyName\": \"Lee\", \"{person}/nickname\": \"never\" }}"),
+        format!("{{ \"{person}/givenName\": \"Ann\", \"{person}/familyName\": \"Lee\", \"{person}/nickname\": \"never\" }}"),
     )
     .unwrap();
     let run = |args: &[&str]| {

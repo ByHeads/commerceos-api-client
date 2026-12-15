@@ -14006,11 +14006,11 @@ fn param_mode_writes_the_values_of_its_file_and_asserts_again() {
     let d = dir.path();
     let assert_a_b = r#"PUT /assert {"api/v1/param/a":{"is":"A"},"api/v1/param/b":{"is not":null}}"#;
     std::fs::write(d.join("p.api"), format!("PUT /param/held 1\n{assert_a_b}\nGET /after\n")).unwrap();
-    // A path is the same however it is written, comments are allowed, and
-    // a `null` is no value.
+    // A path is written from `api/`, comments are allowed, and a `null` is
+    // no value.
     std::fs::write(
         d.join("both.json"),
-        r#"{ "/param/a": "Ann", // by its short name
+        r#"{ "api/v1/param/a": "Ann", // a comment
              "api/v1/param/b": {"n": 1}, "api/v1/param/held": 2, "api/v1/param/other": 3, "api/v1/param/none": null }"#,
     )
     .unwrap();
@@ -14597,7 +14597,7 @@ fn param_mode_is_given_as_an_option_with_or_without_a_file() {
     // file whatever its name, and `-m` may be given again: beside the file
     // to run behind a first one, and beside a parameters file, whose value
     // for the same path it comes before.
-    let bob = r#"{ "/param/a": "Bob" } // for this run"#;
+    let bob = r#"{ "api/v1/param/a": "Bob" } // for this run"#;
     for (args, written) in [
         (&["-s", "-m", r#"{"api/v1/param/a":"Ann"}"#, "p.api"][..], "Ann"),
         (&["-sm", "p.api", "-m", r#"{"api/v1/param/a":"Ann"}"#], "Ann"),
@@ -14605,7 +14605,9 @@ fn param_mode_is_given_as_an_option_with_or_without_a_file() {
         (&["-s", "-m", "@a.txt", "p.api"], "Ann"),
         (&["-sm", "a.json", "-m", bob, "p.api"], "Bob"),
         (&["-s", "-m", bob, "p.api", "-m", "@a.txt", "-m"], "Bob"),
-        (&["-sm", r#"{"/param/a":"Cy"}"#, "-m", bob, "p.api"], "Bob"),
+        (&["-sm", r#"{"api/v1/param/a":"Cy"}"#, "-m", bob, "p.api"], "Bob"),
+        // A list of objects is parameters too: the later object counts.
+        (&["-s", "p.api", "-m", r#"[{"api/v1/param/a":"Cy"}, {"api/v1/param/a":"Bob"}]"#], "Bob"),
     ] {
         let server = RecordingServer::start();
         let ran = run_in(&server, d, args);
@@ -14640,12 +14642,15 @@ fn param_mode_is_given_as_an_option_with_or_without_a_file() {
 
     // Nothing to run, and a file that can't be used: said, and nothing sent.
     std::fs::write(d.join("list.json"), "[1]").unwrap();
+    std::fs::write(d.join("short.json"), r#"{"/param/a":"Ann"}"#).unwrap();
     std::fs::write(d.join("bad.json"), "{,}").unwrap();
     for (args, said) in [
         (&["-m"][..], "error: -m asks for what the `PUT /assert` of a run fails on: give a file to run or a request"),
         (&["-m", "a.json"], "give a file to run or a request"),
         (&["-sm", "gone.json", "p.api"], "error: File not found: gone.json"),
-        (&["-sm", "list.json", "p.api"], "error: parameters file list.json: it is not an object of path: value"),
+        (&["-sm", "list.json", "p.api"], "error: parameters file list.json: it is not an object of path: value, or a list of such objects"),
+        (&["-sm", "short.json", "p.api"], "error: parameters file short.json: \"/param/a\" is not a path from api/"),
+        (&["-sm", r#"{"param/a":"Ann"}"#, "p.api"], "error: the parameters of -m: \"param/a\" is not a path from api/"),
         (&["-sm", "bad.json", "p.api"], "error: parameters file bad.json: "),
         (&["-m", r#"{"api/v1/param/a":"Ann"}"#], "give a file to run or a request"),
         (&["-sm", "{,}", "p.api"], "error: the parameters of -m: "),
@@ -15072,7 +15077,7 @@ fn param_mode_asks_for_the_members_of_an_object() {
     );
 
     // A parameters file names a member by its own path, or gives the object.
-    for file in [r#"{"api/v1/param/record/name":"Ann","/param/record/flag":false,"api/v1/param/record/secret":"s"}"#, r#"{"api/v1/param/record":{"name":"Ann","flag":false,"secret":"s"}}"#] {
+    for file in [r#"{"api/v1/param/record/name":"Ann","api/v1/param/record/flag":false,"api/v1/param/record/secret":"s"}"#, r#"{"api/v1/param/record":{"name":"Ann","flag":false,"secret":"s"}}"#] {
         let server = RecordingServer::start();
         std::fs::write(d.join("values.json"), file).unwrap();
         let ran = run_in(&server, d, &["-s", "-m", "values.json", "p.api"]);
@@ -15433,6 +15438,101 @@ fn param_mode_saves_what_is_typed_to_its_file() {
 /// stays in its field, and it is not saved. One that holds is saved where
 /// the file names its path, and the file keeps its comments and its layout.
 /// With `-m` alone there is no file to save to.
+/// Parameters that are pasted into the form are not typed into a field:
+/// each field takes the value they have for it, which is written and
+/// asserted at once, and saved as a value that was typed is. The cursor
+/// goes to the first field that is still to be filled in, and the form ends
+/// when there is none. Parameters that can't be used are refused whole.
+#[cfg(unix)]
+#[test]
+fn param_mode_takes_its_values_from_parameters_that_are_pasted() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/x/name":{"is":"Johnny"},"api/v1/param/x/age":{"is not":null},"#,
+        r#""api/v1/param/y/city":{"is not":null},"api/v1/param/record":{"is":{"flag":true,"label":"L"}}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    std::fs::write(d.join("params.json"), "").unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "params.json", "p.api"], 100, 40);
+    let fields = |term: &pty::Prompt| -> Vec<String> { param_form(term, 100).into_iter().filter(|line| line.starts_with("  └──")).collect() };
+    assert_eq!(fields(&term), ["  └──name:  \"Johnny\"", "  └──age:", "  └──city:", "  └──flag:  true", "  └──label: \"L\""]);
+    // (The server tells what a path holds from its log, which is kept.)
+    let opened = server.seen();
+
+    // A key that is no path from `api/`: nothing is taken, and it is said
+    // in the place of the keys. So is JSON that can't be read.
+    term.paste("{ \"api/v1/param/x/age\": 41,\r  \"param/y/city\": \"Lund\" }");
+    term.wait_for("not taken", Duration::from_secs(5));
+    term.pump(Duration::from_millis(200));
+    let form = param_form(&term, 100);
+    assert_eq!(form.last().unwrap(), "not taken: \"param/y/city\" is not a path from api/", "{form:#?}");
+    assert_eq!(fields(&term)[1], "  └──age:");
+    assert_eq!(server.seen(), opened);
+    // The next key has the keys back.
+    term.send(b"\x1b[D");
+    term.pump(Duration::from_millis(200));
+    assert_eq!(param_form(&term, 100).last().unwrap(), PARAM_KEYS);
+    term.paste("{ \"api/v1/param/x/age\": 41, }");
+    term.wait_for("not taken: trailing comma", Duration::from_secs(5));
+    assert_eq!(server.seen(), opened);
+
+    // Parameters: the field of the path takes its value, in the place of
+    // what it held, and it is written and asserted there and then. What no
+    // field is asked for is counted. The cursor is on the first field that
+    // is still empty.
+    term.paste("{\r  // set last week\r  \"api/v1/param/x/age\": 42,\r  \"api/v1/param/x/name\": \"Jo\",\r  \"api/v1/param/other\": 1\r}\r");
+    term.wait_for("2 values taken", Duration::from_secs(5));
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert_eq!(form.last().unwrap(), "2 values taken; 1 is not asked for here", "{form:#?}");
+    assert_eq!(fields(&term)[..3], ["  └──name:  \"Jo\"", "  └──age:   42", "  └──city:  \"\""]);
+    assert!(form.contains(&"The city of the thing".to_string()), "{form:#?}");
+    // Two writes, each with the assertion of its path.
+    assert_eq!(server.seen(), opened + 4);
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "{\n  \"api/v1/param/x/name\": \"Jo\",\n  \"api/v1/param/x/age\": 42\n}\n");
+
+    // A list of objects, with the object a path above a field is to hold:
+    // the field takes its part of it, and so do the members of a record.
+    // No field is left to fill in, and the form ends as it does on its last
+    // field: the record is written whole.
+    term.paste("[ { \"api/v1/param/y\": { \"city\": \"Lund\", \"zip\": null } },\r  { \"api/v1/param/record\": { \"label\": \"M\" } } ]");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    assert_eq!(
+        without_checks(server.take(), asserted),
+        [
+            asserted,
+            "PUT /param/x/name \"Jo\"",
+            "PUT /param/x/age 42",
+            "PUT /param/y/city \"Lund\"",
+            "PUT /param/record {\"flag\":true,\"label\":\"M\"}",
+            asserted,
+            "GET /after"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("params.json")).unwrap(),
+        concat!(
+            "{\n  \"api/v1/param/x/name\": \"Jo\",\n  \"api/v1/param/x/age\": 42,\n  \"api/v1/param/y/city\": \"Lund\",\n",
+            "  \"api/v1/param/record/flag\": true,\n  \"api/v1/param/record/label\": \"M\"\n}\n"
+        )
+    );
+    let shown = pty::plain(&term.screen);
+    assert!(shown.contains("> params.json (5 values)"), "{shown}");
+
+    // What is no parameters is typed into the field, as before.
+    let server = RecordingServer::start();
+    std::fs::write(d.join("one.api"), "PUT /assert {\"api/v1/param/x/tags\":{\"is not\":null}}\n").unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "one.api"], 100, 30);
+    term.paste("{\"user\": \"u1\"}");
+    term.wait_for("u1", Duration::from_secs(5));
+    term.send(b"\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    let sent = server.take();
+    assert!(sent.iter().any(|line| line.starts_with("PUT /param/x/tags ") && line.contains("u1")), "{sent:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn param_mode_checks_a_value_when_it_is_confirmed() {
@@ -15443,14 +15543,14 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     let alone = |path: &str| asserted_alone(asserted, path);
     std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
     // A `null` is no value: the path is asked for.
-    std::fs::write(d.join("params.json"), "// mine\n{ \"/param/x/name\": null } // kept\n").unwrap();
+    std::fs::write(d.join("params.json"), "// mine\n{ \"api/v1/param/x/name\": null } // kept\n").unwrap();
     let mut term = open_param_form(&server, d, &["-s", "-m", "params.json", "p.api"], 100, 30);
     term.send(b"new\r");
     param_seen(&mut term, &server, 3);
     assert_eq!(param_form(&term, 100).last().unwrap(), PARAM_KEYS);
     // It holds, and is in the file there and then, while the form is open.
     // That is not said until the form is gone.
-    let kept = "// mine\n{ \"/param/x/name\": \"new\" } // kept\n";
+    let kept = "// mine\n{ \"api/v1/param/x/name\": \"new\" } // kept\n";
     assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), kept);
     assert!(!pty::plain(&term.screen).contains("> params.json"), "{}", term.screen);
     // The path named `stuck` never holds, whatever is written to it: its
@@ -15515,11 +15615,11 @@ fn param_mode_checks_a_value_when_it_is_confirmed() {
     // of it: the next run is not to write a value that was typed over. The
     // rest of the file stays as it is written.
     let server = RecordingServer::start();
-    std::fs::write(d.join("params.json"), "// mine\n{\n  \"/param/x/name\": \"new\", // kept\n  \"/param/stuck/name\": \"old\"\n}\n").unwrap();
+    std::fs::write(d.join("params.json"), "// mine\n{\n  \"api/v1/param/x/name\": \"new\", // kept\n  \"api/v1/param/stuck/name\": \"old\"\n}\n").unwrap();
     let mut term = open_param_form(&server, d, &["-s", "-m", "params.json", "p.api"], 100, 30);
     term.send(b"\x15bad\r");
     param_seen(&mut term, &server, 6);
-    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "// mine\n{\n  \"/param/x/name\": \"new\" // kept\n}\n");
+    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), "// mine\n{\n  \"api/v1/param/x/name\": \"new\" // kept\n}\n");
     term.send(b"\x1b");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert!(pty::plain(&term.screen).contains("> params.json (1 value removed)"), "{}", term.screen);

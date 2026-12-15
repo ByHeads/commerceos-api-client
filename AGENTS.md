@@ -1663,17 +1663,26 @@ api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
   }
   ```
 
-  A path is the same however it is written (`api/v1/people/…`,
-  `/api/v1/people/…`, `/people/…`). A value is written only to a path an
+  - **Parameters have one format, wherever they are written**: in the
+    file, on the command line and pasted into the form. One object, or a
+    list of objects (`[{ … }, { … }]`), **with only keys that begin with
+    `api/`**: the path as an assertion writes it, from the base, whatever
+    its version (`api/v1/…`, `api/me/v1/…`).
+  - Any other key stops the run before anything is sent, a short spelling
+    of a path too (`/people/…`, `/api/v1/…`, `v1/…`): `error: parameters
+    file params.json: "/people/x/name" is not a path from api/`.
+  - Of two objects of a list that name a path, the later one counts.
+
+  A value is written only to a path an
   assertion fails on, once, without asking. A path that holds is never
   written to, and a `null` is no value: it would clear what is there. A
   member of an object that is asserted is named by its own path
   (`…/com.heads.foo=123/name`), or the file gives the object for the path.
   A value may be a directive (`{ "@resolveValue": "api/v1/…" }`): it is
   written as it is, and the server reads it where it is written.
-- **The object may be written on the command line**, in the place of the
-  file or beside it: a word behind `-m` that starts with `{` is the
-  parameters themselves.
+- **Parameters may be written on the command line**, in the place of the
+  file or beside it: a word behind `-m` that starts with `{`, or with the
+  `[{` of a list of objects, is the parameters themselves.
 
   ```sh
   api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
@@ -1911,6 +1920,43 @@ api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
     typed five times is five writes, and none of them is in the log. What
     is logged is the `PUT /assert` itself, once, with the answer that
     stands when the form is gone.
+  - **Parameters that are pasted are not typed into a field**: each field
+    takes the value they have for it. That is for the run that ends up in
+    the form with values that were thought to be set: paste the whole of
+    the parameters, the file as it is, and the form picks what it asks for.
+
+    ```
+    { "api/v1/config-panels/com.x.p/configuration": { "storeName": "Kiosk 7", "contact": { "name": "Ann" } },
+      "api/v1/config-panels/com.x.p/configuration/storeCode": "SE-1" }
+    ```
+
+    - **What is pasted is parameters by its keys**: an object, or a list
+      of objects, whose keys begin with `api/`. Anything else is the text
+      it is, for the field the cursor is on: an object with other keys is
+      the value of a field.
+    - **A field takes the value of its own path**, or its part of an
+      object that is given for a path above it (`…/configuration` for
+      `…/configuration/contact/name`). The key that names the most of the
+      path counts, and of two that name as much the later one. A `null` is
+      no value, and what no field is asked for is passed over.
+    - **It takes the place of what the field held**, a suggestion that was
+      filled in too.
+    - **Each value is written and asserted at once**, as enter does it, and
+      is saved to the parameters file as a value that was typed is. One
+      that is not as asserted, or is refused, is red where it stands. The
+      members of an object are written as one `PUT` when the form ends.
+    - **The cursor goes to the first field that is still empty or wrong.**
+      Where there is none the form ends as it does on its last field:
+      every field that was filled in and not confirmed is confirmed then.
+    - **What came of it is said in the place of the keys**, until the next
+      key: `9 values taken; 3 are not asked for here`, `nothing of what was
+      pasted is asked for here`.
+    - **Parameters that can't be used are refused whole**, in red, and
+      nothing of them is taken or typed: JSON that can't be read (`not
+      taken: trailing comma at line 4 column 1`), and a key among them that
+      is no path from `api/` (`not taken: "people/x" is not a path from
+      api/`).
+    - A secret that is pasted is dots in its field, as one that is typed.
   - **Esc leaves it**: the `409` stands, as without `-m` (the batch goes on,
     or stops under `-f` with the body on stdout). What was confirmed before
     is written, and stays. `ctrl+c` ends the run.
@@ -2020,8 +2066,9 @@ api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
     (`> params.json (2 values; 1 value removed)`).
   - It is saved by the path of the value itself, as the assertion writes
     it (`api/v1/people/com.heads.foo=123/name`), as a new member, last in
-    the object. A path the file names already, however it writes it, gets
-    the value where it stands.
+    the object. A path the file names already gets the value where it
+    stands. In a file that is a list of objects that is in every object
+    that names the path, and a new member is the last object's.
   - **The file keeps what it holds**: its other members, its comments and
     its layout. It is replaced in one step, and keeps its mode.
   - **A file with nothing in it has no values yet**, as `{}` has none, and
@@ -2046,7 +2093,8 @@ api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
   nothing where there are none.
 - **`-m` may stand in front of what is run.** A word behind it is the
   parameters file only when it is named `.json`, and the parameters
-  themselves when it starts with `{`: `api -sm seed.api` runs `seed.api`.
+  themselves when it starts with `{` or `[{`: `api -sm seed.api` runs
+  `seed.api`.
   `-m @<file>` and `--param=<file>` are a file whatever its name. Among
   other short options it stands anywhere: `-smf`, `-sfm` and `-msf` are the
   same.
@@ -2537,7 +2585,11 @@ Run it: `api -s workshop.api`.
 - **A body that ends in `…` in the log of `-s`** → the log is at a terminal, where a request is one row. The whole body was sent. Read it with `-p`, or pipe the log (`api -s seed.api | cat`).
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
 - **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name is written `-m @params.txt` or `--param=params.txt`.
-- **`-m '[…]'`, `-m name=Johnny`** → taken for what is run. Parameters on the command line are one JSON object of path: value, `-m '{ "api/v1/…/name": "Johnny" }'`.
+- **`-m '[1, 2]'`, `-m name=Johnny`** → taken for what is run. Parameters on the command line are one JSON object of path: value, `-m '{ "api/v1/…/name": "Johnny" }'`, or a list of such objects.
+- **`"/people/x/name"`, `"/api/v1/people/x/name"` or `"people/x/name"` as a key of parameters** → `… is not a path from api/`, and nothing is sent. Up to 3.5.4 a parameters file read those spellings. A key is the path as an assertion writes it: `"api/v1/people/x/name"`, with no `/` in front.
+- **A parameters file for a run under `--me`** → its keys say the whole path, `api/me/v1/…`, as the assertions of such a run do.
+- **A JSON object pasted into a field of `-m` that fills other fields** → its keys begin with `api/`, so it is parameters. An object that is the value of one field has other keys, and is typed into the field.
+- **Pasted parameters that end the form** → every field had a value by then, and the form ends as on enter in its last field: a suggestion that was filled in is written too. Empty a field first (`ctrl+u`) to be left in the form.
 - **Expecting a value given with `-m '{…}'` in the parameters file afterwards** → it is not saved there: it was said for one run. Only what is typed in the form is saved.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file and the defaults of the assertions are written, and what the assertion answers after that stands. Give every other value in the file, and run with `-f` so that a value that is missing stops the run.
 - **A `default` beside `"is not in": ["Pending"]`** → the assertion fails on a value that is there, and the default is not written over it: `warning: the default of … was not written: the path holds a value`, and the `409` stands. Beside a `default`, name only what the path holds when it holds nothing: `null`, `0`, `""`, `[]` or `{}`.
@@ -2603,6 +2655,7 @@ Run it: `api -s workshop.api`.
 - A file that only works with a setting should say so itself: `set { "fail-fast": true }` above its `PUT /assert` lines, `"include-nulls": true` in a file whose output is applied elsewhere. It then runs the same by hand as from a tool.
 - Add `-f` (`-sf`) so a failed request stops the batch: check the exit code, and on failure read the error body from the end of stdout (everything after the last `└─HTTP/1.1 …` line; it is usually several lines of JSON). Without it a batch exits 0 however many plain requests failed.
 - Open a file with a [describe block](#describe-block) (`title`, `description`, `docsLink`) so a tool or a person can tell what it does; read one with `api --describe file.api`, which sends nothing.
+- At the form of `-m` with values that should have been set, don't type them one by one: paste the parameters, the whole file or more than one of them in a list, and each field takes its own.
 - A parameters file need not be written by hand: `touch params.json` and one run of `api -sm params.json file.api` at a terminal saves what is typed in the form to it.
 - To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing. A value with a sensible default need not be in that file: give its assertion a `default`, and name the path in the file only where an environment wants another value. One or two values need no file: `api -sf file.api -m '{ "api/v1/…/name": "Johnny" }'`, also beside a file, whose value for the same path it comes before.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
