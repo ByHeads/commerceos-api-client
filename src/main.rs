@@ -15419,15 +15419,18 @@ enum Pasted {
 /// for one field by their keys: an object, or a list of objects, whose keys
 /// are paths from `api/`. A text that opens as such and can't be read, or
 /// that has another key among them, is refused, and is not typed into the
-/// field as the text it is.
+/// field as the text it is. Comments may stand where a parameters file has
+/// them: in the object, above it and under it.
 fn pasted_parameters(text: &str) -> Pasted {
     // A terminal sends the line ends of a paste as carriage returns.
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    // What a parameters file has above its object and under it is comments.
+    let text = without_comments_around(&text);
     let text = text.trim();
     if !text.starts_with(['{', '[']) {
         return Pasted::Text;
     }
-    let read = normalize_request_text(text).and_then(|json| serde_json::from_str::<Value>(&without_comments_around(&json)).map_err(|e| e.to_string()));
+    let read = normalize_request_text(text).and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| e.to_string()));
     let objects = match read {
         Ok(value) => match parameter_objects(value) {
             Some(objects) => objects,
@@ -42683,6 +42686,18 @@ PUT /flags/open true   > /tmp/f.json
             pasted_parameters("  [\r  { \"api/v1/a/b\": \"x\", // one\r    \"api/v2/a\": {\"c\": null} },\r\n  { \"api/v1/a/b\": 2 }\r]\r"),
             values(&[("api/v1/a/b", json!("x")), ("api/v2/a", json!({"c": null})), ("api/v1/a/b", json!(2))])
         );
+        // Comments stand where a parameters file has them: above the
+        // object, in it and under it, in each of the three styles.
+        let file = "// Every value: nothing is asked for.\r//\r//   api -sf -m p.json p.api\r# and\r/* this\r   too */\r{\r  \"api/v1/a/b\": 1, // one\r  // An object is given whole.\r  \"api/v1/a/c\": {\r    \"n\": \"// no comment\" # two\r  }\r} // behind\r// under\r";
+        assert_eq!(pasted_parameters(file), values(&[("api/v1/a/b", json!(1)), ("api/v1/a/c", json!({"n": "// no comment"}))]));
+        assert_eq!(pasted_parameters("// two files\r[ // the first\r { \"api/v1/a/b\": 1 },\r /* the second */ { \"api/v1/a/b\": 2 } ]"), values(&[("api/v1/a/b", json!(1)), ("api/v1/a/b", json!(2))]));
+        // Under comments it is still refused whole where it can't be used.
+        assert_eq!(pasted_parameters("// mine\r{ \"api/v1/a/b\": 1, \"a/c\": 2 }"), Pasted::Refused("\"a/c\" is not a path from api/".to_string()));
+        assert!(matches!(pasted_parameters("// mine\r{ \"api/v1/a/b\": 1, }"), Pasted::Refused(_)));
+        // A text that is a comment and nothing else is a text.
+        for text in ["// a note", "# 12", "/* x */", "// a note\rAnn"] {
+            assert_eq!(pasted_parameters(text), Pasted::Text, "{text}");
+        }
         // Anything else is what was pasted, for the field: a text, a value
         // that is a list, an object that is the value of a field.
         for text in ["Ann", "42", "[\"kiosk\", \"24h\"]", r#"{"user": "u1", "password": "x"}"#, "{}", "[]", "[{}]", "{\"user\": ", "[1, {\"api/v1/a\": 1}]"] {

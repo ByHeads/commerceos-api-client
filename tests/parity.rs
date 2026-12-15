@@ -15521,6 +15521,27 @@ fn param_mode_takes_its_values_from_parameters_that_are_pasted() {
     let shown = pty::plain(&term.screen);
     assert!(shown.contains("> params.json (5 values)"), "{shown}");
 
+    // A parameters file is pasted as it is, with the comments it has above
+    // its object, in it and under it.
+    let server = RecordingServer::start();
+    let asserted = r#"PUT /assert {"api/v1/param/x/name":{"is not":null},"api/v1/param/x/age":{"is not":null},"api/v1/param/x/city":{"is not":null}}"#;
+    std::fs::write(d.join("c.api"), format!("{asserted}\n")).unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "c.api"], 100, 30);
+    let file = concat!(
+        "// Every value c.api asserts: with it nothing is asked for.\n//\n//   api -sf -m c.json c.api\n# and\n/* this\n   too */\n",
+        "{\n  \"api/v1/param/x/name\": \"Ann // no comment\", // the name\n  // An age.\n  \"api/v1/param/x/age\": 42\n} // behind\n// under\n"
+    );
+    term.paste(&file.replace('\n', "\r"));
+    term.wait_for("2 values taken", Duration::from_secs(5));
+    term.pump(Duration::from_millis(300));
+    assert_eq!(fields(&term), ["  └──name: \"Ann // no comment\"", "  └──age:  42", "  └──city: \"\""], "{}", term.screen);
+    assert_eq!(
+        without_checks(server.take(), asserted),
+        [asserted, "PUT /param/x/name \"Ann // no comment\"", "PUT /param/x/age 42"]
+    );
+    term.send(b"\x1b");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+
     // What is no parameters is typed into the field, as before.
     let server = RecordingServer::start();
     std::fs::write(d.join("one.api"), "PUT /assert {\"api/v1/param/x/tags\":{\"is not\":null}}\n").unwrap();

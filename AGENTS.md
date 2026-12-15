@@ -1931,7 +1931,9 @@ api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
     ```
 
     - **What is pasted is parameters by its keys**: an object, or a list
-      of objects, whose keys begin with `api/`. Anything else is the text
+      of objects, whose keys begin with `api/`. Comments may stand where a
+      parameters file has them, above its object, in it and under it, so a
+      file is pasted as it is. Anything else is the text
       it is, for the field the cursor is on: an object with other keys is
       the value of a field.
     - **A field takes the value of its own path**, or its part of an
