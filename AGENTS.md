@@ -1647,6 +1647,7 @@ api -sm seed.api                      # ask for the values at the terminal
 api -sm params.json seed.api          # write the file's values, ask for the rest
 api -sf --param params.json seed.api  # in CI: the file's values, then -f decides
 api -m params.json PUT /assert @asserts.json
+api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
 ```
 
 - **It is for a `PUT /assert` that answers `409 failed assertion`**: on a
@@ -1670,6 +1671,32 @@ api -m params.json PUT /assert @asserts.json
   (`…/com.heads.foo=123/name`), or the file gives the object for the path.
   A value may be a directive (`{ "@resolveValue": "api/v1/…" }`): it is
   written as it is, and the server reads it where it is written.
+- **The object may be written on the command line**, in the place of the
+  file or beside it: a word behind `-m` that starts with `{` is the
+  parameters themselves.
+
+  ```sh
+  api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
+  api -sf -m params.json -m '{ "/config/webshop/siteURL": "https://x" }' seed.api
+  ```
+
+  - It is read as a body argument is (comments allowed, a raw newline in a
+    string escaped), and its values are a file's values: each is written
+    only to a path an assertion fails on, once, without asking, in front of
+    a `default`, and a secret among them is the mask in the log.
+  - **`-m` may be given several times**: with one parameters file at most,
+    and any number of objects. Two files are an error (`-m takes one
+    parameters file, and a.json and b.json were given`).
+  - **What the command line says comes before the file** for the same
+    path, wherever the two stand, and of two objects the later one counts.
+    A `null` there is no value, and leaves the file's.
+  - **It is never saved to the parameters file**: it was said for this
+    run. What is typed in the form is still saved to the file, where one is
+    named. With no file nothing is saved, and `--save-secrets` is an error.
+  - An object that can't be read stops the run before anything is sent:
+    `error: the parameters of -m: …`.
+  - A value on the command line is in the history of the shell and in the
+    list of processes. Give a secret in the file, or type it in the form.
 - **What the file has no value for gets the `default` of its assertion**,
   where the failed assertion answers one and the path held nothing. It is
   written as a value of the file is: once, without asking, with a terminal
@@ -2018,9 +2045,11 @@ api -m params.json PUT /assert @asserts.json
   then is the answer. `-m` without a file writes the defaults there, and
   nothing where there are none.
 - **`-m` may stand in front of what is run.** A word behind it is the
-  parameters file only when it is named `.json`: `api -sm seed.api` runs
-  `seed.api`. `--param=<file>` is a file whatever its name. Among other
-  short options it stands anywhere: `-smf`, `-sfm` and `-msf` are the same.
+  parameters file only when it is named `.json`, and the parameters
+  themselves when it starts with `{`: `api -sm seed.api` runs `seed.api`.
+  `-m @<file>` and `--param=<file>` are a file whatever its name. Among
+  other short options it stands anywhere: `-smf`, `-sfm` and `-msf` are the
+  same.
 - It needs a file to run or a request: `api -m` alone is an error. The
   interactive prompt has no parameter mode yet.
 - It is not a `set` setting: like `-p`, it is for the reader of a run.
@@ -2507,7 +2536,9 @@ Run it: `api -s workshop.api`.
 - **`--assert`, `--no-streaming`, `API_STREAMING`, `--install-syntax`** → the names up to 3.4.4, now `--asserts`, `--no-stream`, `API_STREAM` and `--install-editor`. The old options are `error: unexpected option …`; the old variable is not read, so set `API_STREAM`.
 - **A body that ends in `…` in the log of `-s`** → the log is at a terminal, where a request is one row. The whole body was sent. Read it with `-p`, or pipe the log (`api -s seed.api | cat`).
 - **`-m` to print a describe block** → that is `-d` now. `-m` is parameter mode: it asks for, or writes from a file, what a failed `PUT /assert` lacks.
-- **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name goes behind `--param=`.
+- **`-m params.txt seed.api`** → `params.txt` is taken for the file to run. A parameters file behind `-m` is named `.json`; any other name is written `-m @params.txt` or `--param=params.txt`.
+- **`-m '[…]'`, `-m name=Johnny`** → taken for what is run. Parameters on the command line are one JSON object of path: value, `-m '{ "api/v1/…/name": "Johnny" }'`.
+- **Expecting a value given with `-m '{…}'` in the parameters file afterwards** → it is not saved there: it was said for one run. Only what is typed in the form is saved.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file and the defaults of the assertions are written, and what the assertion answers after that stands. Give every other value in the file, and run with `-f` so that a value that is missing stops the run.
 - **A `default` beside `"is not in": ["Pending"]`** → the assertion fails on a value that is there, and the default is not written over it: `warning: the default of … was not written: the path holds a value`, and the `409` stands. Beside a `default`, name only what the path holds when it holds nothing: `null`, `0`, `""`, `[]` or `{}`.
 - **A `default` of `true` for a switch that reads `false`** → not written: `false` is a value somebody may have set. Give the value in the parameters file.
@@ -2573,7 +2604,7 @@ Run it: `api -s workshop.api`.
 - Add `-f` (`-sf`) so a failed request stops the batch: check the exit code, and on failure read the error body from the end of stdout (everything after the last `└─HTTP/1.1 …` line; it is usually several lines of JSON). Without it a batch exits 0 however many plain requests failed.
 - Open a file with a [describe block](#describe-block) (`title`, `description`, `docsLink`) so a tool or a person can tell what it does; read one with `api --describe file.api`, which sends nothing.
 - A parameters file need not be written by hand: `touch params.json` and one run of `api -sm params.json file.api` at a terminal saves what is typed in the form to it.
-- To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing. A value with a sensible default need not be in that file: give its assertion a `default`, and name the path in the file only where an environment wants another value.
+- To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing. A value with a sensible default need not be in that file: give its assertion a `default`, and name the path in the file only where an environment wants another value. One or two values need no file: `api -sf file.api -m '{ "api/v1/…/name": "Johnny" }'`, also beside a file, whose value for the same path it comes before.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.
 - When someone asks for `.api` highlighting or completions in their editor, it is `api --install-editor <editor>`. Don't copy a grammar out of `editors/` by hand: the client holds the one that matches it.

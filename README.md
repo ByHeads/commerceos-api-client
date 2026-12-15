@@ -389,9 +389,10 @@ Usage: api [OPTIONS] [METHOD] [URI] [BODY]
   -p, --preview                   Show the request(s) and confirm before sending
   -f, --fail-fast                 Stop at the first response of 400 or above: print its body, exit 1
   -d, --describe-first            Print the describe block of the file being run before running it
-  -m, --param [FILE]              Ask for what a failed `PUT /assert` lacks, write it and assert again;
+  -m, --param [FILE|JSON]         Ask for what a failed `PUT /assert` lacks, write it and assert again;
                                   FILE (.json, path: value) gives values that are written without asking,
-                                  and what is typed is saved to it
+                                  and what is typed is saved to it; JSON is such an object on the
+                                  command line ('{"api/v1/…": 1}'), and -m may be given several times
       --save-secrets              With -m FILE: save a secret that is typed to FILE too, in plain text
       --describe <FILE>           Print the describe block of FILE as JSON; sends nothing
       --asserts <FILE>            Print every `PUT /assert` body FILE sends as one JSON array; sends nothing

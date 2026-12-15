@@ -699,9 +699,10 @@ struct Args {
     /// Parameter mode: ask for the values of the paths a `PUT /assert` fails
     /// on, write them and assert again, until it holds. FILE (a .json file of
     /// path: value) gives values that are written without asking, and what
-    /// is typed is saved to it
-    #[arg(short = 'm', long = "param", value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
-    param: Option<String>,
+    /// is typed is saved to it. JSON is such an object on the command line
+    /// (`-m '{"api/v1/…": 1}'`); -m may be given several times
+    #[arg(short = 'm', long = "param", value_name = "FILE|JSON", num_args = 0..=1, default_missing_value = "")]
+    param: Vec<String>,
 
     /// With -m FILE: save a secret that is typed to the parameters file too,
     /// in plain text. Without it a secret is asked for on every run
@@ -5243,23 +5244,27 @@ fn main() {
         exit_process(0);
     }
 
-    // `-m` may have a parameters file behind it, and may stand in front of
-    // the file to run or the request (`api -sm seed.api`, `api -m PUT /assert
-    // …`). A parameters file is named `.json`; any other word behind `-m` is
-    // the first word of what is run. `--param=<file>` is a file whatever its
-    // name.
-    if let Some(word) = args.param.clone().filter(|word| !word.is_empty()) {
-        let attached = std::env::args().any(|arg| arg.starts_with("--param="));
-        if !attached && !word.to_ascii_lowercase().ends_with(".json") {
-            let mut words = std::iter::once(word)
-                .chain(args.method.take())
-                .chain(args.uri.take())
-                .chain(std::mem::take(&mut args.body));
-            args.method = words.next();
-            args.uri = words.next();
-            args.body = words.collect();
-            args.param = Some(String::new());
+    // `-m` may have its parameters behind it, and may stand in front of the
+    // file to run or the request (`api -sm seed.api`, `api -m PUT /assert
+    // …`). Parameters are a file named `.json`, an `@file` or an object
+    // (`{…}`); any other word behind `-m` is the first word of what is run.
+    // `--param=<file>` is a file whatever its name.
+    let attached: Vec<String> = std::env::args().filter_map(|arg| arg.strip_prefix("--param=").map(str::to_string)).collect();
+    let mut to_run = Vec::new();
+    for word in &mut args.param {
+        if !word.is_empty() && !names_parameters(word) && !attached.contains(word) {
+            to_run.push(std::mem::take(word));
         }
+    }
+    if !to_run.is_empty() {
+        let mut words = to_run
+            .into_iter()
+            .chain(args.method.take())
+            .chain(args.uri.take())
+            .chain(std::mem::take(&mut args.body));
+        args.method = words.next();
+        args.uri = words.next();
+        args.body = words.collect();
     }
 
     // `api -` runs the file on stdin, as `-` is stdin to `--format` and to
@@ -5494,18 +5499,18 @@ fn main() {
         config.api_path = "/api/me/v1".to_string();
     }
 
-    if args.save_secrets && args.param.as_deref().is_none_or(str::is_empty) {
+    if args.save_secrets && args.param.iter().all(|word| word.is_empty() || inline_parameters(word)) {
         errln!("error: --save-secrets saves to a parameters file: give one with -m <file>.json");
         exit_process(1);
     }
 
-    if let Some(file) = &args.param {
+    if !args.param.is_empty() {
         // The prompt has no parameter mode yet: it is for a run.
         if args.all.is_none() && args.method.is_none() {
             errln!("error: -m asks for what the `PUT /assert` of a run fails on: give a file to run or a request");
             exit_process(1);
         }
-        match ParamMode::read(file, &config.api_path) {
+        match ParamMode::given(&args.param, &config.api_path) {
             Ok(mode) => config.param = Some(ParamMode { save_secrets: args.save_secrets, ..mode }),
             Err(e) => {
                 errln!("error: {}", e);
@@ -15249,6 +15254,31 @@ enum ParamNote {
 }
 
 impl ParamMode {
+    /// What every `-m` of the command line gave: nothing (the word is
+    /// empty), the parameters file (`params.json`, `@params.json`) or an
+    /// object of path: value written there (`{…}`). There is one file at
+    /// most. A value that is written on the command line comes before the
+    /// file's for its path, wherever it stands, and of two that are written
+    /// there the later one counts. It is not saved to the file.
+    fn given(words: &[String], api_path: &str) -> Result<ParamMode, String> {
+        let (inline, files): (Vec<&str>, Vec<&str>) =
+            words.iter().map(String::as_str).filter(|word| !word.is_empty()).partition(|word| inline_parameters(word));
+        let files: Vec<&str> = files.into_iter().map(|file| file.strip_prefix('@').unwrap_or(file)).collect();
+        if let [first, second, ..] = files[..] {
+            return Err(format!("-m takes one parameters file, and {} and {} were given", first, second));
+        }
+        let mut mode = ParamMode::read(files.first().copied().unwrap_or_default(), api_path)?;
+        for text in inline {
+            let refused = |what: &str| format!("the parameters of -m: {}", what);
+            let json = normalize_request_text(text).map_err(|e| refused(&e))?;
+            for (path, value) in parameter_values(&json, api_path).map_err(|e| refused(&e))? {
+                mode.defaults.retain(|(named, _)| *named != path);
+                mode.defaults.push((path, value));
+            }
+        }
+        Ok(mode)
+    }
+
     /// `-m` alone (`file` is empty), or with its parameters file: one JSON
     /// object of path: value, read as the `@file` of a `set` line is.
     fn read(file: &str, api_path: &str) -> Result<ParamMode, String> {
@@ -15256,22 +15286,7 @@ impl ParamMode {
             return Ok(ParamMode::default());
         }
         let json = directive_json(&format!("@{}", file), "--param", "parameters file", None, None)?;
-        let json = without_comments_around(&json);
-        let refused = |what: &str| format!("parameters file {}: {}", file, what);
-        // A file with nothing in it has no values yet: it is there to be
-        // saved to.
-        let json = if json.trim().is_empty() { "{}" } else { json.as_str() };
-        let object = match serde_json::from_str::<Value>(json) {
-            Ok(Value::Object(object)) => object,
-            Ok(_) => return Err(refused("it is not an object of path: value")),
-            Err(e) => return Err(refused(&e.to_string())),
-        };
-        let defaults = object
-            .into_iter()
-            // A `null` is no value to write: it would clear what is there.
-            .filter(|(_, value)| !value.is_null())
-            .map(|(path, value)| (resolve_request_path(api_path, path.trim()), value))
-            .collect();
+        let defaults = parameter_values(&json, api_path).map_err(|what| format!("parameters file {}: {}", file, what))?;
         Ok(ParamMode { defaults, file: file.to_string(), ..ParamMode::default() })
     }
 
@@ -15321,6 +15336,37 @@ impl ParamMode {
     fn default_for(&self, path: &str) -> Option<&Value> {
         self.defaults.iter().find(|(named, _)| named == path).map(|(_, value)| value)
     }
+}
+
+/// Whether a word behind `-m` is its parameters and not the first word of
+/// what is run: an object, an `@file`, or a file named `.json`.
+fn names_parameters(word: &str) -> bool {
+    inline_parameters(word) || word.starts_with('@') || word.to_ascii_lowercase().ends_with(".json")
+}
+
+/// Whether a word behind `-m` is the parameters themselves, as an object.
+fn inline_parameters(word: &str) -> bool {
+    word.trim_start().starts_with('{')
+}
+
+/// The values of one object of path: value, of a parameters file or of the
+/// command line, each by its path as `resolve_request_path` reads it.
+fn parameter_values(json: &str, api_path: &str) -> Result<Vec<(String, Value)>, String> {
+    let json = without_comments_around(json);
+    // A file with nothing in it has no values yet: it is there to be
+    // saved to.
+    let json = if json.trim().is_empty() { "{}" } else { json.as_str() };
+    let object = match serde_json::from_str::<Value>(json) {
+        Ok(Value::Object(object)) => object,
+        Ok(_) => return Err("it is not an object of path: value".to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok(object
+        .into_iter()
+        // A `null` is no value to write: it would clear what is there.
+        .filter(|(_, value)| !value.is_null())
+        .map(|(path, value)| (resolve_request_path(api_path, path.trim()), value))
+        .collect())
 }
 
 /// `json` without the comments that stand outside its one value: above the
@@ -42264,6 +42310,50 @@ PUT /flags/open true   > /tmp/f.json
         }
         fs::write(&file, "// above\n/* and */ { \"/a/b\": 1 } // behind\n// under\n").unwrap();
         assert_eq!(ParamMode::read(path, "/api/v1").unwrap().default_for("/api/v1/a/b"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn parameters_on_the_command_line_come_before_those_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.json");
+        let path = file.to_str().unwrap();
+        fs::write(&file, r#"{ "api/v1/a/b": 1, "api/v1/a/c": 2 }"#).unwrap();
+        let given = |words: &[&str]| ParamMode::given(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>(), "/api/v1");
+
+        // An object is the parameters themselves, written like a body, and
+        // a path in it is the same however it is written.
+        let mode = given(&["{ \"/a/b\": 10, // a comment\n \"api/v1/a/d\": \"l1\nl2\", \"/a/e\": null }"]).unwrap();
+        assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(10)));
+        assert_eq!(mode.default_for("/api/v1/a/d"), Some(&json!("l1\nl2")));
+        assert_eq!(mode.default_for("/api/v1/a/e"), None);
+        // Nothing is saved where no file is named.
+        assert!(mode.file.is_empty());
+
+        // Beside a file it wins for its path, in front of the file or
+        // behind it, and the later of two objects wins over the earlier.
+        let at = format!("@{}", path);
+        for words in [&[path, r#"{"/a/b": 10}"#][..], &[r#"{"/a/b": 10}"#, path], &["", r#"{"/a/b": 9}"#, &at, r#" {"/a/b": 10}"#]] {
+            let mode = given(words).unwrap();
+            assert_eq!(mode.default_for("/api/v1/a/b"), Some(&json!(10)), "{words:?}");
+            assert_eq!(mode.default_for("/api/v1/a/c"), Some(&json!(2)), "{words:?}");
+            assert_eq!(mode.file, path, "{words:?}");
+        }
+        // A `null` there is no value, and leaves the file's.
+        assert_eq!(given(&[path, r#"{"/a/b": null}"#]).unwrap().default_for("/api/v1/a/b"), Some(&json!(1)));
+        // `-m` alone, any number of times, has no values.
+        assert!(given(&["", ""]).unwrap().defaults.is_empty());
+
+        // The file is the one file: its values are not changed by a save
+        // of what the command line said.
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{ "api/v1/a/b": 1, "api/v1/a/c": 2 }"#);
+
+        assert_eq!(given(&["a.json", "@b.json"]).err().unwrap(), "-m takes one parameters file, and a.json and b.json were given");
+        assert!(given(&["{,}"]).err().unwrap().starts_with("the parameters of -m: "));
+        assert_eq!(given(&[r#"{"a": [1}"#]).err().unwrap(), "the parameters of -m: unclosed body (depth 1)");
+
+        for (word, names) in [("{}", true), (" {\"a\":1}", true), ("@p.txt", true), ("P.JSON", true), ("seed.api", false), ("PUT", false), ("[1]", false)] {
+            assert_eq!(names_parameters(word), names, "{word}");
+        }
     }
 
     #[test]

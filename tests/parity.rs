@@ -10850,7 +10850,7 @@ fn a_dash_runs_the_file_on_stdin_and_the_old_spellings_that_are_kept_still_work(
 
     // What the help lists, and what it does not.
     let help = run_bare(&server, d, &["--help"]).stdout;
-    for listed in ["-b, --base-url <URL>", "-t, --tenant <NAME>", "-d, --describe-first", "-m, --param [<FILE>]", "--asserts <FILE>", "--install-editor <EDITOR>", "--no-stream ", "      --stream ", "      --token <TOKEN>", "-v, --version"] {
+    for listed in ["-b, --base-url <URL>", "-t, --tenant <NAME>", "-d, --describe-first", "-m, --param [<FILE|JSON>]", "--asserts <FILE>", "--install-editor <EDITOR>", "--no-stream ", "      --stream ", "      --token <TOKEN>", "-v, --version"] {
         assert!(help.contains(listed), "{listed}:\n{help}");
     }
     for gone in ["--all", "-a,", "--base-uri", "--no-streaming", "--install-syntax", "--assert <", "API_STREAMING"] {
@@ -14593,6 +14593,29 @@ fn param_mode_is_given_as_an_option_with_or_without_a_file() {
         assert_eq!(ran.sent, answered, "{args:?}");
     }
 
+    // An object behind it is the parameters themselves, an `@file` is a
+    // file whatever its name, and `-m` may be given again: beside the file
+    // to run behind a first one, and beside a parameters file, whose value
+    // for the same path it comes before.
+    let bob = r#"{ "/param/a": "Bob" } // for this run"#;
+    for (args, written) in [
+        (&["-s", "-m", r#"{"api/v1/param/a":"Ann"}"#, "p.api"][..], "Ann"),
+        (&["-sm", "p.api", "-m", r#"{"api/v1/param/a":"Ann"}"#], "Ann"),
+        (&["-s", "p.api", r#"--param={"api/v1/param/a":"Ann"}"#], "Ann"),
+        (&["-s", "-m", "@a.txt", "p.api"], "Ann"),
+        (&["-sm", "a.json", "-m", bob, "p.api"], "Bob"),
+        (&["-s", "-m", bob, "p.api", "-m", "@a.txt", "-m"], "Bob"),
+        (&["-sm", r#"{"/param/a":"Cy"}"#, "-m", bob, "p.api"], "Bob"),
+    ] {
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, args);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.stderr);
+        let write = format!("PUT /param/a \"{written}\"");
+        assert_eq!(ran.sent, [assert_a, &write[..], assert_a, "GET /after"], "{args:?}");
+    }
+    // What the command line said is not saved to the file.
+    assert_eq!(std::fs::read_to_string(d.join("a.json")).unwrap(), r#"{"api/v1/param/a":"Ann"}"#);
+
     // One request, with the option in front of it and behind it.
     let body = r#"{"api/v1/param/a":{"is":"A"}}"#;
     for args in [&["-m", "PUT", "/assert", body][..], &["-m", "a.json", "PUT", "/assert", body], &["PUT", "/assert", body, "-m", "a.json"]] {
@@ -14624,6 +14647,10 @@ fn param_mode_is_given_as_an_option_with_or_without_a_file() {
         (&["-sm", "gone.json", "p.api"], "error: File not found: gone.json"),
         (&["-sm", "list.json", "p.api"], "error: parameters file list.json: it is not an object of path: value"),
         (&["-sm", "bad.json", "p.api"], "error: parameters file bad.json: "),
+        (&["-m", r#"{"api/v1/param/a":"Ann"}"#], "give a file to run or a request"),
+        (&["-sm", "{,}", "p.api"], "error: the parameters of -m: "),
+        (&["-sm", "a.json", "-m", "@a.txt", "p.api"], "error: -m takes one parameters file, and a.json and a.txt were given"),
+        (&["-s", "--save-secrets", "-m", r#"{"api/v1/param/a":"Ann"}"#, "p.api"], "error: --save-secrets saves to a parameters file"),
     ] {
         let server = RecordingServer::start();
         let ran = run_in(&server, d, args);
