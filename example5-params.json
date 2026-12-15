@@ -1,0 +1,22 @@
+// Every value example5.api asserts: with it nothing is asked for.
+//
+//   api -sf -m example5-params.json example5.api
+//
+// The two secrets are in plain text here because they are made up. Keep a
+// real one out of a file that is checked in.
+{
+  "api/v1/config-panels/com.heads.example5/configuration/storeName": "Kiosk Central",
+  "api/v1/config-panels/com.heads.example5/configuration/storeCode": "SE-12",
+  "api/v1/config-panels/com.heads.example5/configuration/chain": "pressbyran",
+  "api/v1/config-panels/com.heads.example5/configuration/region": "south",
+  "api/v1/config-panels/com.heads.example5/configuration/enabled": true,
+  "api/v1/config-panels/com.heads.example5/configuration/maxRetries": 5,
+  "api/v1/config-panels/com.heads.example5/configuration/tags": ["kiosk", "24h"],
+  "api/v1/config-panels/com.heads.example5/configuration/apiKey": "example-api-key",
+  "api/v1/config-panels/com.heads.example5/configuration/webhookPassword": "example-webhook-password",
+  // An object is given whole, for its own path.
+  "api/v1/config-panels/com.heads.example5/configuration/contact": {
+    "name": "Ann Example",
+    "phone": "+46 70 123 45 67"
+  }
+}

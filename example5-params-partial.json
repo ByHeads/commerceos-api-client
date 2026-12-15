@@ -1,0 +1,13 @@
+// Some of the values example5.api asserts: the rest is asked for.
+//
+//   api -sm example5-params-partial.json example5.api    # asks for what is missing here
+//   api -sfm example5-params-partial.json example5.api < /dev/null   # as CI: stops at the 409
+//
+// What is missing: storeCode, enabled, tags, the two secrets and the contact.
+// At a terminal the form saves what is typed for them to this file.
+{
+  "api/v1/config-panels/com.heads.example5/configuration/storeName": "Kiosk Central",
+  "api/v1/config-panels/com.heads.example5/configuration/chain": "7-eleven",
+  "api/v1/config-panels/com.heads.example5/configuration/region": "north",
+  "api/v1/config-panels/com.heads.example5/configuration/maxRetries": 3
+}
