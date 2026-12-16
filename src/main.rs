@@ -9011,6 +9011,10 @@ struct BulkProgram {
     /// What the describe blocks read hold that a describe block should not,
     /// one line each. A warning: the batch runs all the same.
     describe_warnings: Vec<String>,
+    /// What the `@file` bodies of imported files are warned of, one line
+    /// each: a body that is one file next to its file and another from the
+    /// top of its import.
+    import_warnings: Vec<String>,
 }
 
 impl BulkProgram {
@@ -10582,17 +10586,121 @@ fn is_literal_body(path: &str) -> bool {
     LITERAL_BODIES.lock().ok().is_some_and(|built| built.as_ref().is_some_and(|set| set.contains(path)))
 }
 
+/// Where an `@file` of an imported file is looked for when it is not found
+/// next to the file: from the top of the import, the directory its alias
+/// stands for. None where that is the same place, and where the path leaves
+/// the checkout from there.
+fn second_body_place(raw: &str, file_dir: Option<&std::path::Path>, repo: &ImportedRepo) -> Option<PathBuf> {
+    let beside = normalize_path_lexically(&file_dir.unwrap_or(&repo.root).join(raw));
+    let top = normalize_path_lexically(&repo.root.join(raw));
+    (top != beside && top.starts_with(&repo.checkout)).then_some(top)
+}
+
+/// Whether a pattern matches a file that a body is read from.
+fn pattern_matches_a_file(pattern: &str) -> bool {
+    glob::glob_with(pattern, glob_match_options())
+        .is_ok_and(|matches| matches.filter_map(|m| m.ok()).any(|path| path.is_file() && !is_os_junk(&path)))
+}
+
+/// The second place of the `@file` bodies that were found in neither, by
+/// the path they are read from: what `File not found` names beside it.
+static SECOND_PLACES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// The places a body that is not there was looked for in: its path, and for
+/// a body of an imported file the path from the top of its import too.
+fn places_looked_in(path: &str) -> String {
+    let second = SECOND_PLACES.lock().ok().and_then(|places| places.as_ref().and_then(|map| map.get(path).cloned()));
+    match second {
+        Some(second) => format!("{} (nor from the top of its import: {})", path, second),
+        None => path.to_string(),
+    }
+}
+
+thread_local! {
+    /// What reading the `@file` bodies of imported files has to warn of,
+    /// until the program that is being read takes it.
+    static IMPORT_BODY_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Warn where an `@file` of an imported file names one file next to its
+/// file and another from the top of its import: the line then sends other
+/// data when its file is run by its path from there. Not where the two are
+/// one file, hold the same bytes, or the second is a link out of the import.
+fn warn_of_two_bodies(raw: &str, beside: &std::path::Path, top: &std::path::Path, repo: &ImportedRepo) {
+    if !beside.is_file() || !top.is_file() {
+        return;
+    }
+    let (Ok(real_beside), Ok(real_top), Ok(wall)) = (beside.canonicalize(), top.canonicalize(), repo.checkout.canonicalize()) else {
+        return;
+    };
+    if real_beside == real_top || !real_top.starts_with(&wall) {
+        return;
+    }
+    match (fs::read(beside), fs::read(top)) {
+        (Ok(a), Ok(b)) if a != b => {}
+        _ => return,
+    }
+    let shown = |path: &std::path::Path| {
+        path.strip_prefix(&repo.root).or_else(|_| path.strip_prefix(&repo.checkout)).unwrap_or(path).display().to_string()
+    };
+    let warning = format!(
+        "import {}: `@{}` is {}, next to the file that names it, and not {}, which a run of that file from the top of its import reads",
+        repo.alias,
+        raw,
+        shown(beside),
+        shown(top)
+    );
+    IMPORT_BODY_WARNINGS.with(|warnings| warnings.borrow_mut().push(warning));
+}
+
 /// The `@file` body of an imported file as it is to be read: the one file in
 /// its repository, or the pattern the line wrote below a path that is not one.
+///
+/// It is looked for next to the file, and where it is not there, from the
+/// top of the import: a file written to be run from the top of its
+/// repository names its bodies from there.
 fn rebase_import_body(
     raw: &str,
     file_dir: Option<&std::path::Path>,
     repo: &ImportedRepo,
 ) -> Result<String, String> {
-    let path = rebase_import_path(raw, file_dir, repo)?;
+    let beside = rebase_import_path(raw, file_dir, repo)?;
+    let second = second_body_place(raw, file_dir, repo);
+    let remember = |path: &str, second: &str| {
+        if let Ok(mut places) = SECOND_PLACES.lock() {
+            places.get_or_insert_with(HashMap::new).insert(path.to_string(), second.to_string());
+        }
+    };
     if is_glob_pattern(raw) {
-        return Ok(import_glob_pattern(raw, file_dir.unwrap_or(&repo.root)));
+        let pattern = import_glob_pattern(raw, file_dir.unwrap_or(&repo.root));
+        // A name that holds `[` may be the one file that has it.
+        if second.is_none() || std::path::Path::new(&beside).is_file() || pattern_matches_a_file(&pattern) {
+            return Ok(pattern);
+        }
+        let top_file = rebase_import_path(raw, Some(&repo.root), repo)?;
+        let from_top = import_glob_pattern(raw, &repo.root);
+        if std::path::Path::new(&top_file).is_file() || pattern_matches_a_file(&from_top) {
+            return Ok(from_top);
+        }
+        remember(&pattern, &from_top);
+        return Ok(pattern);
     }
+    let path = match second {
+        Some(top) if !std::path::Path::new(&beside).exists() => {
+            let from_top = rebase_import_path(raw, Some(&repo.root), repo)?;
+            if top.exists() {
+                from_top
+            } else {
+                remember(&beside, &from_top);
+                beside
+            }
+        }
+        Some(top) => {
+            warn_of_two_bodies(raw, std::path::Path::new(&beside), &top, repo);
+            beside
+        }
+        None => beside,
+    };
     if let Ok(mut built) = LITERAL_BODIES.lock() {
         built.get_or_insert_with(Default::default).insert(path.clone());
     }
@@ -13462,7 +13570,16 @@ fn split_bulk_requests_inner(
     // mark in front of it is not part of its first line.
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let mut file = FileBeingRead::default();
-    read_api_lines(&mut contents.lines(), &mut file, false, base_dir, within, aliases, chain, program, session, included_as)?;
+    let read = read_api_lines(&mut contents.lines(), &mut file, false, base_dir, within, aliases, chain, program, session, included_as);
+    // Taken whether the text was read to its end or not, so a warning is
+    // never left for the next program that is read. Once for a line, however
+    // many times its file is included.
+    for warning in IMPORT_BODY_WARNINGS.with(|warnings| std::mem::take(&mut *warnings.borrow_mut())) {
+        if !program.import_warnings.contains(&warning) {
+            program.import_warnings.push(warning);
+        }
+    }
+    read?;
     Ok(file.set)
 }
 
@@ -14250,7 +14367,7 @@ fn run_bulk_program(config: &mut Config, contents: &str, base_dir: Option<&std::
     }
     *gates_in_force() = program_gates(&program);
 
-    for warning in &program.describe_warnings {
+    for warning in program.describe_warnings.iter().chain(&program.import_warnings) {
         errln!("warning: {}", warning);
     }
     // `-d`: say what the file is before the preview asks whether to run it.
@@ -20546,7 +20663,7 @@ fn run_program_line(state: &mut AppState, stdout: &mut io::Stdout, line: &str) -
     if let Err(e) = evaluate_program_gates(&program, &state.config.base_uri) {
         return show_program_status(state, stdout, e);
     }
-    for warning in &program.describe_warnings {
+    for warning in program.describe_warnings.iter().chain(&program.import_warnings) {
         log_directive_line(state, stdout, format!("warning: {}", warning).dimmed().to_string())?;
     }
     for note in &program.import_notes {
@@ -26512,7 +26629,7 @@ fn resolve_string_file_body(path_raw: &str) -> Result<Vec<u8>, String> {
     }
     let bytes = match fs::read(&expanded) {
         Ok(bytes) => without_bom(bytes),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(format!("File not found: {}", path_raw)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(format!("File not found: {}", places_looked_in(path_raw))),
         Err(e) => return Err(format!("could not read {}: {}", path_raw, e)),
     };
     let text = String::from_utf8(bytes).map_err(|_| format!("~string sends text, and {} is not UTF-8", path_raw))?;
@@ -26550,7 +26667,7 @@ fn resolve_at_file_body(path_raw: &str) -> Result<AtFileResult, String> {
                     accept_type,
                 })
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!("File not found: {}", path_raw)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!("File not found: {}", places_looked_in(path_raw))),
             Err(e) => Err(format!("could not read {}: {}", path_raw, e)),
         }
     } else {
@@ -26561,7 +26678,7 @@ fn resolve_at_file_body(path_raw: &str) -> Result<AtFileResult, String> {
             .filter(|p| p.is_file() && !is_os_junk(p))
             .collect();
         if paths.is_empty() {
-            return Err(format!("no files match: {}", path_raw));
+            return Err(format!("no files match: {}", places_looked_in(path_raw)));
         }
         paths.sort();
 

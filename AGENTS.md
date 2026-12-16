@@ -605,6 +605,38 @@ import archive cl {
   out of it is an error. `path` only says where the
   alias starts: the boundary is still the whole repository or archive, so a
   file under `path` may include or send a file above it.
+- **An `@file` of an imported file is looked for in two places**: next to
+  the file, and where it is not there, from the top of the import, the
+  directory its alias stands for. So a file that is written to be run from
+  the top of its repository (`PUT /stores @common/entities/stores.json` in
+  `test/config.api`) is imported as it is, and a file that names its bodies
+  from where it is runs as ever.
+  - **Next to the file wins.** The file from the top is read only where
+    there is none next to the file.
+  - **A pattern goes the same way**: where it matches no file next to the
+    file, it is matched from the top. The matches of the two places are
+    never put together.
+  - It holds for every `@file`: of a request, of a chain segment, of an
+    `assert` and a `sleep while`, with `~string` and `~map(…)`, and of a
+    `set` and an `import` line. Not for an include, and not for the
+    `"path"` of an `import dir`: both are relative to the file they stand in.
+  - **The place is chosen when the file is read**, before the `-p` preview
+    and the first request. The log names the body as its line wrote it.
+  - **A body that is another file in each place is warned of**, on stderr,
+    under `-s` too, once for its line: `warning: import shade:
+    `@data/both.json` is test/data/both.json, next to the file that names
+    it, and not data/both.json, which a run of that file from the top of its
+    import reads`. The line sends other data when its file is run by its
+    path. The request is sent, with the file next to its file. Nothing is
+    said where the two hold the same bytes, and nothing of a pattern.
+  - **A body that is in neither place fails at its line**, naming both:
+    `File not found: …/test/common/a.json (nor from the top of its import:
+    …/common/a.json)`.
+  - The wall is where it was. A path that leaves the import from the file's
+    directory is refused, and nothing is tried from the top for it. One
+    that leaves it from the top (`@../x.json` in a file one directory down)
+    has the one place. With `path` on the import line the top is that
+    directory and the wall still the whole repository.
 - **An imported file imports only from where it came from.** A file fetched
   from a host (`import git`, `import archive`) may itself import from that
   host and no other, and not from this machine (`file://`, `localhost`):
@@ -1262,7 +1294,8 @@ GET /people~count > /tmp/count.json          # as the server answers, nulls incl
 - **`set @settings.json` reads the object from a file**, exactly as an
   `import` line reads its JSON: one file, no glob, no `~map(…)` and no `~string`, relative
   to the **working directory** (`~/` expands), and with the same comments
-  allowed in it. In an imported file the `@file` is a file of that import.
+  allowed in it. In an imported file the `@file` is a file of that import,
+  looked for next to the file and then from the top of the import.
 - It holds **from the line down, to the line that turns it off or the end
   of the file**. A later line for the same setting replaces the earlier one
   from there on.
@@ -2569,6 +2602,8 @@ Run it: `api -s workshop.api`.
 - **Glob with no matches** → hard error. Check the directory and pattern.
 - **Include loops** → `a.api` including `b.api` which includes `a.api` is detected and refused.
 - **`import … @cloddy.json` run from another directory** → the `@` path is relative to the working directory, like every `@file`, not to the `.api` file. Run from the directory that holds the JSON, or give an absolute or `~/` path.
+- **`warning: import x: `@data/a.json` is test/data/a.json, … and not data/a.json`** → the imported file has that body next to it and another one from the top of its import. Imported, the line sends the first; run by its path from the top of its repository, the second. Remove or rename one of the two.
+- **A unit's body that is missing, and still sent** → an `@file` of an imported file that is not next to it is read from the top of the import, where a file of the same relative path may stand. `File not found` is said only where it is in neither place.
 - **An alias used in an included file** → `include not found: cl/sv.api`. Aliases don't carry into includes; repeat the `import` in the file that uses it.
 - **Importing a branch and expecting yesterday's run** → a branch is re-resolved every run. Pin a tag or a SHA, and check the commit in the `import …` log line.
 - **An archive URL without `sha256`** → downloaded again on every run, and whatever it serves that day is what runs. Add the `sha256` from the `import …` log line to pin it.

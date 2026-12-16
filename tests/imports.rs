@@ -3109,3 +3109,196 @@ fn describe_and_imports_on_one_command_line_are_refused() {
     }
     assert_eq!(server.sent(), Vec::<String>::new());
 }
+
+// ----- a body of an imported file, next to it or from the top of its import -----
+
+/// A repository as a tenant writes one, its bodies named from its top, with
+/// files in `test/` that are imported. Returns the import line that makes it
+/// `r`, as a directory and as a git repository.
+fn top_rooted_imports(dir: &Path) -> Vec<(&'static str, String)> {
+    let files: Vec<(&str, &str)> = vec![
+        ("common/entities/a1.json", r#"{"n":1}"#),
+        ("common/entities/a2.json", r#"{"n":2}"#),
+        ("common/set.json", r#"{ "include-nulls": true }"#),
+        ("common/imp.json", r#"{ "path": "inner" }"#),
+        ("data/both.json", r#"{"where":"top"}"#),
+        ("data/same.json", r#"{"same":true}"#),
+        ("data/a1.json", r#"{"where":"top"}"#),
+        ("data/a2.json", r#"{"where":"top"}"#),
+        ("test/data/both.json", r#"{"where":"beside"}"#),
+        ("test/data/same.json", r#"{"same":true}"#),
+        ("test/data/a1.json", r#"{"where":"beside"}"#),
+        ("test/inner/i.api", "GET /inner\n"),
+        (
+            "test/top.api",
+            "PUT /x @common/entities/a1.json\n\
+             assert PUT /as @common/entities/a1.json\n\
+             sleep 0 while not PUT /sw @common/entities/a1.json\n\
+             PUT /glob @common/entities/a*.json\n\
+             GET /first && PUT /chain @common/entities/a1.json\n\
+             PUT /str @common/entities/a1.json~string\n\
+             PUT /rel @../common/entities/a1.json\n",
+        ),
+        ("test/both.api", "PUT /both @data/both.json\nPUT /pat @data/a*.json\nPUT /same @data/same.json\n"),
+        ("at-top.api", "PUT /t @data/both.json\n"),
+        ("test/nope.api", "GET /first\nPUT /x @common/nope.json\n"),
+        ("test/nope-glob.api", "GET /first\nPUT /x @common/nope*.json\n"),
+        ("test/nope-one-place.api", "GET /first\nPUT /x @../common/nope.json\n"),
+        ("test/out.api", "GET /first\nPUT /x @../../x.json\n"),
+        ("test/set.api", "set @common/set.json\nGET /s\n"),
+        ("test/imp.api", "import dir in2 @common/imp.json\nin2/i.api\n"),
+        ("test/dir.api", "import dir d { \"path\": \"common\" }\nGET /d\n"),
+    ];
+    for (name, contents) in &files {
+        let path = dir.join("tenant").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let repo = dir.join("tenant-repo");
+    commit(&repo, &files.iter().map(|(name, c)| (*name, c.as_bytes())).collect::<Vec<_>>(), Some("1.0"));
+    vec![
+        ("dir", "import dir r { \"path\": \"tenant\" }".to_string()),
+        ("git", import_git("r", &repo_url(&repo), "1.0")),
+    ]
+}
+
+/// An `@file` that is not next to the imported file is read from the top of
+/// its import: of a plain request, an `assert`, a poll, a chain segment, a
+/// pattern and a `~string`. One that is found from the file is as it was.
+#[test]
+fn a_body_that_is_not_next_to_an_imported_file_is_read_from_the_top_of_its_import() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    for (kind, import) in top_rooted_imports(&dir) {
+        let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/top.api\n"));
+        assert!(ran.ok, "{kind}: {}", ran.stderr);
+        assert_eq!(
+            server.sent(),
+            [
+                r#"PUT /x {"n":1}"#,
+                r#"PUT /as {"n":1}"#,
+                r#"PUT /sw {"n":1}"#,
+                r#"PUT /glob [{"n":1},{"n":2}]"#,
+                "GET /first",
+                r#"PUT /chain {"n":1}"#,
+                r#"PUT /str "{\"n\":1}""#,
+                r#"PUT /rel {"n":1}"#,
+            ],
+            "{kind}"
+        );
+        assert!(!ran.stderr.contains("warning"), "{kind}: {}", ran.stderr);
+        // Logged as the line has it, wherever it was found.
+        for line in ["PUT /x @common/entities/a1.json\n", "PUT /glob @common/entities/a*.json\n", "assert PUT /as @common/entities/a1.json\n"] {
+            assert!(ran.stdout.contains(line), "{kind}: {}", ran.stdout);
+        }
+
+        // And so the preview names it.
+        std::fs::write(dir.join("batch.api"), format!("{import}\nr/test/top.api\n")).unwrap();
+        let mut cmd = api(&dir, server.port);
+        cmd.args(["-sp", "batch.api"]);
+        let ran = finish(cmd, "n\n");
+        let shown = format!("{}{}", ran.stdout, ran.stderr);
+        assert!(shown.contains("PUT /x @common/entities/a1.json"), "{kind}: {shown}");
+        assert_eq!(server.sent(), Vec::<String>::new(), "{kind}");
+    }
+}
+
+/// Next to the file wins. Where the file from the top is another one, the
+/// line sends other data when its file is run by path, and that is warned
+/// of: once for a line, and not for a pattern, for two files of the same
+/// bytes or for a file on the top of its import.
+#[test]
+fn a_body_that_is_another_file_from_the_top_of_its_import_is_warned_of() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    for (kind, import) in top_rooted_imports(&dir) {
+        let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/both.api\nr/test/both.api\nr/at-top.api\n"));
+        assert!(ran.ok, "{kind}: {}", ran.stderr);
+        let once = [r#"PUT /both {"where":"beside"}"#, r#"PUT /pat [{"where":"beside"}]"#, r#"PUT /same {"same":true}"#];
+        let mut expected: Vec<&str> = once.iter().chain(&once).copied().collect();
+        expected.push(r#"PUT /t {"where":"top"}"#);
+        assert_eq!(server.sent(), expected, "{kind}");
+        let warnings: Vec<&str> = ran.stderr.lines().filter(|l| l.starts_with("warning:")).collect();
+        assert_eq!(
+            warnings,
+            ["warning: import r: `@data/both.json` is test/data/both.json, next to the file that names it, and not data/both.json, which a run of that file from the top of its import reads"],
+            "{kind}"
+        );
+    }
+}
+
+/// A body that is in neither place fails at its line, naming both. A path
+/// that leaves the import from its top has the one place, and one that
+/// leaves it from the file is refused before any request, as ever.
+#[test]
+fn a_body_that_is_in_neither_place_names_both() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    for (kind, import) in top_rooted_imports(&dir) {
+        for (file, error, both) in [
+            ("nope", "File not found: ", true),
+            ("nope-glob", "no files match: ", true),
+            ("nope-one-place", "File not found: ", false),
+        ] {
+            let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/{file}.api\n"));
+            let said = format!("{}{}", ran.stdout, ran.stderr);
+            let line = said.lines().find(|l| l.contains(error)).unwrap_or_else(|| panic!("{kind} {file}: {said}"));
+            assert_eq!(line.contains("(nor from the top of its import: "), both, "{kind} {file}: {line}");
+            if both {
+                assert!(line.contains("/test/common/nope") && line.contains("/common/nope"), "{kind} {file}: {line}");
+            }
+            assert_eq!(server.sent(), ["GET /first"], "{kind} {file}");
+        }
+
+        let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/out.api\n"));
+        assert!(!ran.ok, "{kind}");
+        assert!(ran.stderr.contains("import r: `@../../x.json` must be a relative path inside the import"), "{kind}: {}", ran.stderr);
+        assert_eq!(server.sent(), Vec::<String>::new(), "{kind}");
+    }
+}
+
+/// The `@file` of a `set` and of an `import` line is found from the top of
+/// the import too. The `"path"` of an `import dir` is no `@file`: it stays
+/// relative to the file that declares it.
+#[test]
+fn the_file_of_a_set_and_of_an_import_line_is_read_from_the_top_of_the_import() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    for (kind, import) in top_rooted_imports(&dir) {
+        let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/set.api\nr/test/imp.api\n"));
+        assert!(ran.ok, "{kind}: {}", ran.stderr);
+        assert_eq!(server.sent(), ["GET /s", "GET /inner"], "{kind}");
+        assert!(ran.stdout.contains("set @common/set.json\n"), "{kind}: {}", ran.stdout);
+
+        let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/dir.api\n"));
+        assert!(!ran.ok, "{kind}");
+        assert!(ran.stderr.contains("import d: not a directory: common"), "{kind}: {}", ran.stderr);
+        assert_eq!(server.sent(), Vec::<String>::new(), "{kind}");
+    }
+}
+
+/// With a `path` on the import line the top is that directory, and the wall
+/// is still the whole repository: a `..` that leaves the top and stays in
+/// the repository is a second place.
+#[test]
+fn the_top_of_an_import_with_a_path_is_that_directory_and_its_wall_the_repository() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    let repo = dir.join("pathed-repo");
+    commit(
+        &repo,
+        &[
+            ("x.json", br#"{"at":"repository"}"#),
+            ("sub/common/p.json", br#"{"at":"sub"}"#),
+            ("sub/test/p.api", b"PUT /p @common/p.json\nPUT /up @../x.json\n"),
+        ],
+        Some("1.0"),
+    );
+    let import = format!(
+        "import git r {{ \"url\": \"{}\", \"ref\": \"1.0\", \"path\": \"sub\" }}",
+        repo_url(&repo)
+    );
+    let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/p.api\n"));
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), [r#"PUT /p {"at":"sub"}"#, r#"PUT /up {"at":"repository"}"#]);
+}
