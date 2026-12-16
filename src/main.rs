@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read as IoRead, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -765,6 +765,10 @@ struct Args {
     /// Disable streaming even when --stream or API_STREAM asked for it
     #[arg(long = "no-stream")]
     no_stream: bool,
+
+    /// Fetch no import: run what the import cache holds, and stop at one it lacks (also: API_OFFLINE_IMPORTS=1)
+    #[arg(long = "offline-imports")]
+    offline_imports: bool,
 
     /// Request timeout in seconds; 0 disables it (default: 600 = 10 minutes)
     #[arg(long = "timeout", value_name = "SECONDS", allow_negative_numbers = true)]
@@ -5244,6 +5248,14 @@ fn main() {
         exit_process(0);
     }
 
+    // Before anything reads a file: an import is fetched while its line is
+    // read. The option is named in front of the variable in what is refused.
+    if args.offline_imports {
+        OFFLINE_IMPORTS.store(1, Ordering::Relaxed);
+    } else if env_offline_imports_requested() {
+        OFFLINE_IMPORTS.store(2, Ordering::Relaxed);
+    }
+
     // `-m` may have its parameters behind it, and may stand in front of the
     // file to run or the request (`api -sm seed.api`, `api -m PUT /assert
     // …`). Parameters are a file named `.json`, an `@file` or an object
@@ -8843,6 +8855,29 @@ fn env_streaming_requested() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether imports are read from the cache alone, and who asked for it: 0 is
+/// no, 1 is `--offline-imports`, 2 is `API_OFFLINE_IMPORTS`. It is the run's
+/// and not a file's: imports are fetched while a file is read.
+static OFFLINE_IMPORTS: AtomicU8 = AtomicU8::new(0);
+
+/// `API_OFFLINE_IMPORTS`, read as `API_STREAM` is: only a listed truthy word
+/// turns it on.
+fn env_offline_imports_requested() -> bool {
+    std::env::var("API_OFFLINE_IMPORTS")
+        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// What turned offline imports on, as the error for an import that is not in
+/// the cache names it. `None` where imports are fetched.
+fn offline_imports_asked_by() -> Option<&'static str> {
+    match OFFLINE_IMPORTS.load(Ordering::Relaxed) {
+        0 => None,
+        1 => Some("--offline-imports"),
+        _ => Some("API_OFFLINE_IMPORTS"),
+    }
+}
+
 fn classify_response(status: u16, body: &str) -> RequestOutcome {
     if !(200..300).contains(&status) {
         return if status_is_error(status) {
@@ -10880,9 +10915,14 @@ fn declare_import(
     // The directory the alias's files live under (which nothing in them may
     // leave), where the alias starts, and how the log describes the import.
     // The last is the commit or the hash that was used, for `--imports`.
+    let asked_offline = offline_imports_asked_by();
+    let offline = asked_offline.is_some() && !matches!(spec.source, ImportSource::Dir { .. });
     let (checkout, top, described, stale, resolved) = match &spec.source {
         ImportSource::Git { url, git_ref } => {
-            let fetched = fetch_git_import(url, git_ref)?;
+            let fetched = match asked_offline {
+                Some(asked_by) => offline_import(&spec, asked_by)?,
+                None => fetch_git_import(url, git_ref)?,
+            };
             let short_sha: String = fetched.sha.chars().take(7).collect();
             let described = format!("{} {} ({}", url, git_ref, short_sha);
             (fetched.checkout.clone(), fetched.checkout, described, fetched.stale, Some(fetched.sha))
@@ -10892,7 +10932,10 @@ fn declare_import(
             (dir.clone(), dir.clone(), dir.display().to_string(), false, None)
         }
         ImportSource::Archive { url, sha256, token_env } => {
-            let fetched = fetch_archive_import(url, sha256.as_deref(), token_env.as_deref())?;
+            let fetched = match asked_offline {
+                Some(asked_by) => offline_import(&spec, asked_by)?,
+                None => fetch_archive_import(url, sha256.as_deref(), token_env.as_deref())?,
+            };
             let short_sha: String = fetched.sha.chars().take(7).collect();
             let top = archive_top_dir(&fetched.checkout);
             (fetched.checkout, top, format!("{} (sha256 {}", url, short_sha), fetched.stale, Some(fetched.sha))
@@ -10911,10 +10954,13 @@ fn declare_import(
         ));
     }
 
-    // A git or archive description is left open at `(…` for the stale remark.
+    // A git or archive description is left open at `(…` for the remark on
+    // where it came from: a remote that was asked and gave no answer, or a
+    // run that asks none.
     let closing = match (&spec.source, stale) {
         (ImportSource::Dir { .. }, _) => "",
         (_, true) => ", cached copy: remote unreachable)",
+        (_, false) if offline => ", offline)",
         (_, false) => ")",
     };
     let note = ImportNote {
@@ -10924,7 +10970,7 @@ fn declare_import(
     if !program.import_notes.contains(&note) {
         program.import_notes.push(note);
     }
-    let listed = import_listing_entry(&spec, program.reading.as_deref(), &root, resolved, stale);
+    let listed = import_listing_entry(&spec, program.reading.as_deref(), &root, resolved, stale, offline);
     if !program.import_listing.contains(&listed) {
         program.import_listing.push(listed);
     }
@@ -10944,6 +10990,7 @@ fn import_listing_entry(
     directory: &std::path::Path,
     resolved: Option<String>,
     stale: bool,
+    offline: bool,
 ) -> serde_json::Value {
     let mut entry = serde_json::Map::new();
     let mut put = |name: &str, value: serde_json::Value| {
@@ -10976,6 +11023,9 @@ fn import_listing_entry(
     }
     if stale {
         put("stale", true.into());
+    }
+    if offline {
+        put("offline", true.into());
     }
     entry.into()
 }
@@ -11945,33 +11995,44 @@ fn editor_completion(
     }
 }
 
-/// Where an import that was fetched before is in the cache. Nothing is
-/// asked of a remote: a ref is the commit it last resolved to.
-fn cached_import_dir(spec: &ImportSpec) -> Option<PathBuf> {
+/// An import that was fetched before, as the cache has it: its checkout or
+/// its unpacked archive, and the commit or the hash that names it. Nothing is
+/// asked of a remote: a ref is the commit it last resolved to, and an archive
+/// without a `sha256` the one its url last served. `None` for what the cache
+/// does not hold, and for an `import dir`, which is not kept there.
+fn cached_import(source: &ImportSource) -> Option<(PathBuf, String)> {
     let cache = import_cache_dir().ok()?;
     let remembered = |file: PathBuf| fs::read_to_string(file).ok().map(|sha| sha.trim().to_string());
-    let (checkout, top) = match &spec.source {
+    let (checkout, sha) = match source {
         ImportSource::Git { url, git_ref } => {
             let repo = cache.join(import_cache_key(url));
             let sha = match is_full_sha(git_ref) {
                 true => git_ref.to_ascii_lowercase(),
                 false => remembered(repo.join("refs").join(import_cache_key(git_ref))).filter(|sha| is_full_sha(sha))?,
             };
-            (repo.join(&sha), repo.join(&sha))
+            (repo.join(&sha), sha)
         }
         ImportSource::Archive { url, sha256, .. } => {
             let archives = cache.join("archives");
             let sha = match sha256 {
                 Some(sha) => sha.clone(),
-                None => remembered(archives.join("refs").join(import_cache_key(url))).filter(|sha| sha.len() == 64)?,
+                None => remembered(archives.join("refs").join(import_cache_key(url)))
+                    .filter(|sha| sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()))?,
             };
-            let unpacked = archives.join(&sha);
-            if !unpacked.is_dir() {
-                return None;
-            }
-            (unpacked.clone(), archive_top_dir(&unpacked))
+            (archives.join(&sha), sha)
         }
         ImportSource::Dir { .. } => return None,
+    };
+    checkout.is_dir().then_some((checkout, sha))
+}
+
+/// Where an import that was fetched before is in the cache. Nothing is
+/// asked of a remote: a ref is the commit it last resolved to.
+fn cached_import_dir(spec: &ImportSpec) -> Option<PathBuf> {
+    let (checkout, _) = cached_import(&spec.source)?;
+    let top = match &spec.source {
+        ImportSource::Archive { .. } => archive_top_dir(&checkout),
+        _ => checkout.clone(),
     };
     let root = match &spec.path {
         Some(path) => top.join(path),
@@ -11983,6 +12044,27 @@ fn cached_import_dir(spec: &ImportSpec) -> Option<PathBuf> {
     // An editor that reads a checkout uses it: it is not cleared out.
     mark_import_used(&checkout);
     Some(root)
+}
+
+/// An import of a run that fetches nothing (`--offline-imports`): what the
+/// cache holds for it, or the error that ends the run. No remote is asked,
+/// no git is started and no `token_env` is read. The cache is left as it is
+/// but for the marker of what is used, so that a later fetch does not clear
+/// out what a machine runs offline.
+fn offline_import(spec: &ImportSpec, asked_by: &str) -> Result<FetchedImport, String> {
+    let Some((checkout, sha)) = cached_import(&spec.source) else {
+        let what = match &spec.source {
+            ImportSource::Git { url, git_ref } => format!("{} {}", url, git_ref),
+            ImportSource::Archive { url, .. } => url.clone(),
+            ImportSource::Dir { path } => path.clone(),
+        };
+        return Err(format!(
+            "import {}: {} is not in the cache, and {} fetches nothing",
+            spec.alias, what, asked_by
+        ));
+    };
+    mark_import_used(&checkout);
+    Ok(FetchedImport { checkout: checkout.canonicalize().unwrap_or(checkout), sha, stale: false })
 }
 
 /// The directory each import alias of `text` stands for: an `import dir`

@@ -193,6 +193,7 @@ fn api(dir: &Path, port: u16) -> Command {
         .env("NO_COLOR", "1")
         .env("API_IMPORT_CACHE", dir.join(".import-cache"))
         .env_remove("API_STREAM")
+        .env_remove("API_OFFLINE_IMPORTS")
         .env_remove("API_CREDENTIALS_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3301,4 +3302,363 @@ fn the_top_of_an_import_with_a_path_is_that_directory_and_its_wall_the_repositor
     let ran = run_batch(&dir, server.port, "-sa", &format!("{import}\nr/test/p.api\n"));
     assert!(ran.ok, "{}", ran.stderr);
     assert_eq!(server.sent(), [r#"PUT /p {"at":"sub"}"#, r#"PUT /up {"at":"repository"}"#]);
+}
+
+// ----- a run that asks no remote for its imports (`--offline-imports`) -----
+
+/// The client with the switch on and a git that tells of every start in
+/// `log`: a run that fetches nothing starts none, so the log is never made.
+fn offline_api(dir: &Path, port: u16, log: &Path) -> Command {
+    let mut cmd = api_with_telling_git(dir, port, log);
+    cmd.arg("--offline-imports");
+    cmd
+}
+
+/// Run `batch.api` with the switch on, and hold that no git was started.
+fn run_offline(dir: &Path, port: u16, flags: &[&str]) -> Ran {
+    let log = dir.join("offline-git.log");
+    let mut cmd = offline_api(dir, port, &log);
+    cmd.args(flags).arg("batch.api");
+    let ran = finish(cmd, "");
+    assert!(!log.exists(), "git was started: {}", std::fs::read_to_string(&log).unwrap_or_default());
+    ran
+}
+
+/// The checkout of `sha` in the import cache of `dir`.
+fn cached_checkout(dir: &Path, sha: &str) -> PathBuf {
+    let cache = dir.join(".import-cache");
+    std::fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .map(|group| group.path().join(sha))
+        .find(|path| path.is_dir())
+        .unwrap_or_else(|| panic!("{sha} is not in {}", cache.display()))
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A tag is the commit it last resolved to on this machine: also when it has
+/// moved on the remote, when the remote is gone and when it refuses the login.
+#[test]
+fn offline_a_tag_is_the_commit_it_last_resolved_to() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    let repo = dir.join("repos/tagged");
+    let first = commit(&repo, &[("step.api", b"GET /first\n")], Some("v1"));
+    let url = repo_url(&repo);
+    let batch = format!("{}lib/step.api\n", import_git("lib", &url, "v1"));
+    let ran = run_batch(&dir, server.port, "-s", &batch);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /first"]);
+
+    // The tag still where it was.
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /first"]);
+    assert!(ran.stdout.contains(&format!("import lib {url} v1 ({}, offline)", &first[..7])), "{}", ran.stdout);
+    // It was asked for, and is nothing to warn of.
+    assert_eq!(ran.stderr, "");
+
+    // The tag moved on the remote.
+    let second = commit(&repo, &[("step.api", b"GET /second\n")], None);
+    git(&repo, &["tag", "-f", "v1"]);
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /first"]);
+
+    // A remote that refuses the login is not asked either.
+    let log = dir.join("refused-git.log");
+    let mut cmd = offline_api(&dir, server.port, &log);
+    cmd.args(["-s", "batch.api"]).env("FAKE_GIT_SAYS", "fatal: Authentication failed for 'https://example.com/'");
+    let ran = finish(cmd, "");
+    assert!(ran.ok, "{}", ran.stderr);
+    assert!(!log.exists());
+    assert_eq!(server.sent(), ["GET /first"]);
+
+    // Without the switch the run is what it is today: the tag is looked up.
+    let ran = run_batch(&dir, server.port, "-s", &batch);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /second"]);
+    assert!(ran.stdout.contains(&format!("import lib {url} v1 ({})", &second[..7])), "{}", ran.stdout);
+
+    // The remote gone: no network is the same to a run that asks nobody.
+    std::fs::remove_dir_all(&repo).unwrap();
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /second"]);
+    assert!(!ran.stdout.contains("remote unreachable"), "{}", ran.stdout);
+}
+
+#[test]
+fn offline_a_commit_runs_and_a_branch_that_was_never_fetched_is_an_error() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    let repo = dir.join("repos/pinned");
+    let sha = commit(&repo, &[("step.api", b"GET /step\n")], Some("v1"));
+    let url = repo_url(&repo);
+    let ran = run_batch(&dir, server.port, "-s", &format!("{}lib/step.api\n", import_git("lib", &url, "v1")));
+    assert!(ran.ok, "{}", ran.stderr);
+    server.sent();
+
+    std::fs::write(dir.join("batch.api"), format!("{}lib/step.api\n", import_git("lib", &url, &sha))).unwrap();
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /step"]);
+
+    // `main` is the same commit on the remote, and was never asked for here.
+    std::fs::write(dir.join("batch.api"), format!("GET /own\n{}lib/step.api\n", import_git("lib", &url, "main"))).unwrap();
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(!ran.ok);
+    assert!(
+        ran.stderr.contains(&format!("import lib: {url} main is not in the cache, and --offline-imports fetches nothing")),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(server.sent(), Vec::<String>::new());
+}
+
+/// What a ref resolved to is of no use without its checkout.
+#[test]
+fn offline_a_checkout_removed_from_the_cache_is_an_error() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    let repo = dir.join("repos/removed");
+    let sha = commit(&repo, &[("step.api", b"GET /step\n")], Some("v1"));
+    let url = repo_url(&repo);
+    let ran = run_batch(&dir, server.port, "-s", &format!("GET /own\n{}lib/step.api\n", import_git("lib", &url, "v1")));
+    assert!(ran.ok, "{}", ran.stderr);
+    server.sent();
+    let checkout = cached_checkout(&dir, &sha);
+    assert!(checkout.with_file_name("refs").is_dir());
+    std::fs::remove_dir_all(&checkout).unwrap();
+
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(!ran.ok);
+    assert!(ran.stderr.contains(&format!("import lib: {url} v1 is not in the cache")), "{}", ran.stderr);
+    assert_eq!(server.sent(), Vec::<String>::new());
+    // Nothing was fetched in its place.
+    assert!(!checkout.exists());
+}
+
+#[test]
+fn offline_an_archive_is_what_the_cache_holds_for_it() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", fixture_archive());
+    let sha = sha256_of(&fixture_archive());
+    let url = server.url("/lib.tar.gz");
+    // Pinned, with a token that is named and not set: it is not read.
+    let pinned = format!(
+        "import archive lib {{ \"url\": \"{url}\", \"sha256\": \"{sha}\", \"token_env\": \"API_TEST_TOKEN_NOT_SET\" }}\nlib/parts/a.api\n"
+    );
+    let unpinned = format!("import archive lib {{ \"url\": \"{url}\" }}\nlib/parts/a.api\n");
+
+    // Never served here: neither is in the cache.
+    for (batch, named) in [(&pinned, &url), (&unpinned, &url)] {
+        std::fs::write(dir.join("batch.api"), format!("GET /own\n{batch}")).unwrap();
+        let ran = run_offline(&dir, server.port, &["-s"]);
+        assert!(!ran.ok);
+        assert!(
+            ran.stderr.contains(&format!("import lib: {named} is not in the cache, and --offline-imports fetches nothing")),
+            "{}",
+            ran.stderr
+        );
+        assert_eq!(server.sent(), Vec::<String>::new());
+    }
+
+    let ran = run_batch(&dir, server.port, "-s", &unpinned);
+    assert!(ran.ok, "{}", ran.stderr);
+    let sent = server.sent();
+    assert!(sent.contains(&"GET /lib.tar.gz".to_string()), "{sent:?}");
+    let requests: Vec<String> = sent.into_iter().filter(|r| r != "GET /lib.tar.gz").collect();
+
+    for batch in [&pinned, &unpinned] {
+        std::fs::write(dir.join("batch.api"), batch).unwrap();
+        let mut cmd = offline_api(&dir, server.port, &dir.join("offline-git.log"));
+        cmd.args(["-s", "batch.api"]).env_remove("API_TEST_TOKEN_NOT_SET");
+        let ran = finish(cmd, "");
+        assert!(ran.ok, "{}", ran.stderr);
+        // The requests of the batch, and no download.
+        assert_eq!(server.sent(), requests);
+        assert!(ran.stdout.contains(&format!("import lib {url} (sha256 {}, offline)", &sha[..7])), "{}", ran.stdout);
+    }
+}
+
+/// An import of an imported file is read from the cache too, and one that is
+/// not there is named, whatever the depth.
+#[test]
+fn offline_a_nested_import_is_read_from_the_cache_or_named() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", fixture_archive());
+    let (outer, _, fixture_url) = nested_repositories(&dir, &server);
+    let batch = format!("GET /own\n{}lib/top.api\n", import_git("lib", &outer, "main"));
+    let ran = run_batch(&dir, server.port, "-s", &batch);
+    assert!(ran.ok, "{}", ran.stderr);
+    let requests = server.api_requests();
+    assert!(requests.len() > 3, "{requests:?}");
+
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(ran.ok, "{}", ran.stderr);
+    // The same requests, and the archive of the outer repository not asked for.
+    assert_eq!(server.sent(), requests);
+
+    let innermost = git(&dir.join("repos/fixture"), &["rev-parse", "HEAD"]);
+    std::fs::remove_dir_all(cached_checkout(&dir, &innermost)).unwrap();
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(!ran.ok);
+    assert!(ran.stderr.contains(&format!("import lib: {fixture_url} 1.0 is not in the cache")), "{}", ran.stderr);
+    assert_eq!(server.sent(), Vec::<String>::new());
+}
+
+#[test]
+fn offline_an_empty_cache_holds_no_git_or_archive_import() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", fixture_archive());
+    for (kind, import) in each_kind(&dir, &server) {
+        std::fs::write(dir.join("batch.api"), format!("{import}\nlib/parts/a.api\n")).unwrap();
+        let log = dir.join("offline-git.log");
+        let mut cmd = offline_api(&dir, server.port, &log);
+        cmd.args(["-s", "batch.api"]).env("API_IMPORT_CACHE", dir.join("empty-cache"));
+        std::fs::create_dir_all(dir.join("empty-cache")).unwrap();
+        let ran = finish(cmd, "");
+        assert!(!log.exists(), "{kind}");
+        // A directory is used where it is, as ever.
+        assert_eq!(ran.ok, kind == "dir", "{kind}: {}", ran.stderr);
+        let sent = server.sent();
+        if kind != "dir" {
+            assert!(ran.stderr.contains("is not in the cache, and --offline-imports fetches nothing"), "{kind}: {}", ran.stderr);
+            assert_eq!(sent, Vec::<String>::new(), "{kind}");
+        }
+        assert_eq!(std::fs::read_dir(dir.join("empty-cache")).unwrap().count(), 0, "{kind}");
+    }
+}
+
+/// `--imports` lists what the cache holds, and says where it came from.
+#[test]
+fn offline_imports_are_listed_as_offline() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", fixture_archive());
+    let batch: String = each_kind(&dir, &server)
+        .iter()
+        .map(|(kind, import)| import.replace(" lib ", &format!(" {kind}lib ")) + "\n")
+        .collect();
+    let commit = git(&dir.join("fixture-repo"), &["rev-parse", "HEAD"]);
+    let filled = listed(&list_imports(&dir, server.port, &[], &batch));
+    assert!(filled.iter().all(|entry| entry.get("offline").is_none()), "{filled:?}");
+    server.sent();
+
+    let log = dir.join("offline-git.log");
+    let mut cmd = offline_api(&dir, server.port, &log);
+    cmd.args(["--imports", "batch.api"]);
+    let entries = listed(&finish(cmd, ""));
+    assert!(!log.exists());
+    assert_eq!(server.sent(), Vec::<String>::new());
+    assert_eq!(entries.len(), 3);
+    for (entry, before) in entries.iter().zip(&filled) {
+        let fetched = member(entry, "kind") != "dir";
+        assert_eq!(entry.get("offline"), fetched.then_some(&serde_json::Value::Bool(true)), "{entry}");
+        assert!(entry.get("stale").is_none(), "{entry}");
+        assert_eq!(member(entry, "directory"), member(before, "directory"));
+    }
+    assert_eq!(member(&entries[1], "commit"), commit);
+    assert_eq!(member(&entries[2], "sha256"), sha256_of(&fixture_archive()));
+}
+
+/// The switch holds for every way a file is read, and the variable is the
+/// switch for a script that sets it once.
+#[test]
+fn offline_holds_for_every_way_of_reading_a_file_and_from_the_environment() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    let repo = dir.join("repos/ways");
+    commit(&repo, &[("step.api", b"PUT /assert {\"api/v1/x\":{\"is\":1}}\n")], Some("v1"));
+    let url = repo_url(&repo);
+    std::fs::write(dir.join("batch.api"), format!("{}lib/step.api\n", import_git("lib", &url, "v1"))).unwrap();
+    let missing = format!("import lib: {url} v1 is not in the cache, and ");
+
+    // Nothing in the cache yet: each way stops at the import.
+    for flags in [&["-s"][..], &["-sp"], &["-sm"], &["--imports"], &["--asserts"]] {
+        let ran = run_offline(&dir, server.port, flags);
+        assert!(!ran.ok, "{flags:?}");
+        assert!(ran.stderr.contains(&format!("{missing}--offline-imports fetches nothing")), "{flags:?}: {}", ran.stderr);
+        assert_eq!(ran.stdout, "", "{flags:?}");
+    }
+    let log = dir.join("offline-git.log");
+    for value in ["1", "true"] {
+        let mut cmd = api_with_telling_git(&dir, server.port, &log);
+        cmd.args(["-s", "batch.api"]).env("API_OFFLINE_IMPORTS", value);
+        let ran = finish(cmd, "");
+        assert!(!ran.ok && !log.exists());
+        assert!(ran.stderr.contains(&format!("{missing}API_OFFLINE_IMPORTS fetches nothing")), "{}", ran.stderr);
+    }
+    assert_eq!(server.sent(), Vec::<String>::new());
+    // A value that is no yes leaves it off.
+    let mut cmd = api(&dir, server.port);
+    cmd.args(["--asserts", "batch.api"]).env("API_OFFLINE_IMPORTS", "0");
+    let ran = finish(cmd, "");
+    assert!(ran.ok, "{}", ran.stderr);
+
+    // In the cache now: each way reads it there.
+    let ran = run_offline(&dir, server.port, &["--asserts"]);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert!(ran.stdout.contains("api/v1/x"), "{}", ran.stdout);
+    let mut cmd = offline_api(&dir, server.port, &log);
+    cmd.args(["-sp", "batch.api"]);
+    let ran = finish(cmd, "n\n");
+    assert!(ran.ok && !log.exists(), "{}", ran.stderr);
+    assert!(ran.stderr.contains(", offline)") || ran.stdout.contains(", offline)"), "{}{}", ran.stdout, ran.stderr);
+    assert_eq!(server.sent(), Vec::<String>::new());
+
+    // The option is in the help, on one line: a tool finds it there.
+    let mut cmd = api(&dir, server.port);
+    cmd.arg("--help");
+    let help = finish(cmd, "").stdout;
+    assert_eq!(help.lines().filter(|line| line.contains("--offline-imports")).count(), 1, "{help}");
+}
+
+/// The cache is left as it is, but for the marker of what was used: nothing
+/// is recorded anew, and nothing is cleared out.
+#[test]
+fn offline_marks_what_it_uses_and_changes_nothing_else_in_the_cache() {
+    let (_guard, dir) = temp();
+    let server = Server::start("1", Vec::new());
+    let repo = dir.join("repos/kept");
+    let first = commit(&repo, &[("step.api", b"GET /first\n")], Some("v1"));
+    let url = repo_url(&repo);
+    let batch = |git_ref: &str| format!("{}lib/step.api\n", import_git("lib", &url, git_ref));
+    assert!(run_batch(&dir, server.port, "-s", &batch("v1")).ok);
+    let second = commit(&repo, &[("step.api", b"GET /second\n")], None);
+    assert!(run_batch(&dir, server.port, "-s", &batch("main")).ok);
+    server.sent();
+
+    let marker = |sha: &str| {
+        let checkout = cached_checkout(&dir, sha);
+        checkout.with_file_name(format!("{sha}.used"))
+    };
+    let days_old = |path: &Path| path.metadata().unwrap().modified().unwrap().elapsed().unwrap().as_secs() / 86_400;
+    age(&marker(&first), 40);
+    age(&marker(&second), 40);
+    let refs = cached_checkout(&dir, &first).with_file_name("refs");
+    let recorded = |dir: &Path| {
+        let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read_to_string(e.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = recorded(&refs);
+
+    std::fs::write(dir.join("batch.api"), batch("v1")).unwrap();
+    let ran = run_offline(&dir, server.port, &["-s"]);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /first"]);
+    assert_eq!(days_old(&marker(&first)), 0);
+    // The other checkout is as old as it was, and still there.
+    assert_eq!(days_old(&marker(&second)), 40);
+    assert!(cached_checkout(&dir, &second).is_dir());
+    assert_eq!(recorded(&refs), before);
 }

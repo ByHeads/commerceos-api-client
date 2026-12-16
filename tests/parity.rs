@@ -1228,6 +1228,7 @@ fn api(port: u16, dir: &Path) -> std::process::Command {
         // real one, when it is a test that types.
         .env("HOME", dir)
         .env_remove("API_STREAM")
+        .env_remove("API_OFFLINE_IMPORTS")
         .env_remove("API_CREDENTIALS_FILE")
         .stdin(std::process::Stdio::null());
     cmd
@@ -1474,6 +1475,7 @@ fn a_request_carries_the_same_headers_from_every_entry_point() {
             .current_dir(dir.path())
             .env("HOME", dir.path())
             .env_remove("API_STREAM")
+        .env_remove("API_OFFLINE_IMPORTS")
             .env_remove("API_CREDENTIALS_FILE")
             .stdin(std::process::Stdio::null())
             .output()
@@ -1494,6 +1496,7 @@ fn api_bare(dir: &Path) -> std::process::Command {
         .env("NO_COLOR", "1")
         .env("HOME", dir)
         .env_remove("API_STREAM")
+        .env_remove("API_OFFLINE_IMPORTS")
         .env_remove("API_CREDENTIALS_FILE")
         .stdin(std::process::Stdio::null());
     cmd
@@ -6641,6 +6644,7 @@ fn a_session_started_with_no_streaming_says_that_streaming_stays_off() {
         .env("NO_COLOR", "1")
         .env("HOME", dir.path())
         .env_remove("API_STREAM")
+        .env_remove("API_OFFLINE_IMPORTS")
         .env_remove("API_CREDENTIALS_FILE");
     let mut prompt = Prompt::open_sized(cmd, COLS as u16);
     prompt.wait_ready(Duration::from_secs(15));

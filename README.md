@@ -200,6 +200,7 @@ api -spd seed.api        # say what the file is, then preview
 api --describe seed.api  # its describe block as JSON, nothing sent
 api --asserts seed.api   # every PUT /assert body it sends, as one JSON array, nothing sent
 api --imports seed.api   # every import it reads and the directory it resolved to, nothing sent
+api -s --offline-imports seed.api   # ask no remote for an import: run what the cache holds, stop at one it lacks
 ```
 
 ```
@@ -409,6 +410,7 @@ Usage: api [OPTIONS] [METHOD] [URI] [BODY]
       --ndjson                    NDJSON request and response
       --stream                    Stream the response body
       --no-stream                 Force streaming off
+      --offline-imports           Fetch no import: run what the import cache holds, and stop at one it lacks (also: API_OFFLINE_IMPORTS=1)
       --timeout <SECONDS>         Request timeout, 0 disables (default 600)
   -x, --experimental              Experimental body completion and highlighting
   -v, --version

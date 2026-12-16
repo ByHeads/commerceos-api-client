@@ -570,6 +570,34 @@ import archive cl {
   `401` for an archive, a refused login or a missing repository for git, or
   any other failure, stops the batch with `could not reach import …` and the
   reason, cached copy or not.
+- **`--offline-imports` fetches nothing**: a run with it asks no remote for
+  an import, and runs what the cache of this machine holds. `api -s
+  --offline-imports seed.api`, or `API_OFFLINE_IMPORTS=1` in the environment
+  (`1`, `true`, `yes` or `on`), for a script that runs the client many times.
+  - **An `import git` whose `ref` is a commit** is the checkout of that
+    commit. **A tag or a branch is the commit it last resolved to on this
+    machine**, wherever it points on the remote today. **An `import archive`**
+    is the unpacked archive of its `sha256`, or without one the archive its
+    url last served here. An `import dir` is used where it is, as ever.
+  - **No remote is contacted**: no git is started and nothing is downloaded,
+    so it works without a network and with a login that has lapsed. A
+    `token_env` is not read, and one that is not set is no error.
+  - **An import the cache does not hold ends the run**, exit 1, before
+    anything is sent: `import cos: https://github.com/ByHeads/cos-config
+    v26.2.6 is not in the cache, and --offline-imports fetches nothing`.
+    That is a ref that was never fetched here, a checkout that was removed
+    from the cache, and every git or archive import of an empty cache. The
+    first such import is named. Set by the variable, the message names
+    `API_OFFLINE_IMPORTS`.
+  - **It holds for every way a file is read**: a run, `-p`, `-m`,
+    `--imports`, `--asserts`, the prompt, and the imports of imported files.
+    Only the imports: the requests of the batch are sent as always.
+  - **The log says so**: `import cos https://github.com/ByHeads/cos-config
+    v26.2.6 (c2a9140, offline)`. Nothing is warned of: it was asked for.
+  - **The cache is left as it is**, but for the mark that a checkout was
+    used: no ref is recorded anew and nothing is cleared out.
+  - To fill the cache ahead of time, run `api --imports <file>` once
+    without the switch.
 - **The cache cleans up after itself.** Every run that uses a checkout or an
   unpacked archive marks it used. A run that fetches something new then
   removes the ones last used more than 30 days ago, so a branch that moves
@@ -875,6 +903,7 @@ omnium/omnium.api
 | `sha256` | `archive`: the hash of the archive that was used, whether or not the line pins one |
 | `path` | the `path` key as written, where the line has one |
 | `stale` | `true` when the remote could not be reached and a cached copy was used. Absent otherwise |
+| `offline` | `true` for a git or archive import of a run under `--offline-imports`: no remote was asked, and it is what the cache holds. Absent otherwise. Never beside `stale` |
 
 - **Every file the run reads is walked**: the file itself, the files it
   includes and the imported files it includes, to any depth. An alias belongs
@@ -884,7 +913,8 @@ omnium/omnium.api
   is listed too, since every import is fetched when its line is read.
 - An import that is not in the cache is fetched, and one that can't be is an
   error. A checkout that is listed counts as used, so the cache does not
-  clear it out under a tool that reads it.
+  clear it out under a tool that reads it. Under `--offline-imports`
+  nothing is fetched: an import that is not in the cache is the error.
 - No `url` gate is checked.
 - `token_env` is never printed, and neither is a token.
 - A file without imports prints `[]`. `-r` prints the array on one line, and
@@ -1439,6 +1469,7 @@ api -sp parent.api                    # preview the requests, confirm before sen
 api -sf parent.api                    # stop at the first failed request (see below)
 api -sm parent.api                    # ask for what a failed `PUT /assert` lacks (see below)
 api -t abc -s parent.api              # against a tenant, https://abc.app.heads.com (see below)
+api -s --offline-imports parent.api   # fetch no import: run what the import cache holds
 api --export com.heads.seedID GET /users > users.json   # a response as seed data (see below)
 echo '{"name":"Ann"}' | api PUT /people/com.mi6.id=008  # a body from stdin
 ```
@@ -2606,6 +2637,8 @@ Run it: `api -s workshop.api`.
 - **A unit's body that is missing, and still sent** → an `@file` of an imported file that is not next to it is read from the top of the import, where a file of the same relative path may stand. `File not found` is said only where it is in neither place.
 - **An alias used in an included file** → `include not found: cl/sv.api`. Aliases don't carry into includes; repeat the `import` in the file that uses it.
 - **Importing a branch and expecting yesterday's run** → a branch is re-resolved every run. Pin a tag or a SHA, and check the commit in the `import …` log line.
+- **`… is not in the cache, and --offline-imports fetches nothing`** → the run was told to fetch no import, and this one was never fetched on this machine, or its checkout is gone from the cache. A tag or a branch is in the cache only under the name it was fetched by: `main` is not there because the tag of the same commit is. Run once without the switch (`api --imports file.api` fetches and sends nothing).
+- **Expecting `--offline-imports` to run the newest commit of a branch** → it runs the commit the branch last resolved to on this machine, and asks nobody whether it moved. That is what it is for.
 - **An archive URL without `sha256`** → downloaded again on every run, and whatever it serves that day is what runs. Add the `sha256` from the `import …` log line to pin it.
 - **`token_env` or another host in an imported file** → refused before anything is fetched. Import the second repository or archive from the file you run, next to the first.
 - **`-s file.api GET /x`** → an error: the file is one run and the request another, and the request beside the file is neither dropped nor run after it. Give one of the two.
