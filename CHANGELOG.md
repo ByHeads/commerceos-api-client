@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Tab completes the options of `api` in zsh, bash and fish.** `api --inst` and tab is `api --install-editor`. `api --shell-completions <shell>` prints the script for a shell, which loads it: `source <(api --shell-completions zsh)` in `~/.zshrc`, behind its `compinit`, or `eval "$(api --shell-completions bash)"` in `~/.bashrc`. Completed are the options of `--help` (with what each is, in zsh and fish), the words `--install-editor` takes, `.api` files behind the options that read one, `.json` files behind `-m`, and as the first word the methods and `.api` files. The script is written from the options the client has, and holds all it offers: tab starts no client, sends nothing and opens no keychain, so a URI and the name of a connection are not completed.
+- **Tab completes the options of `api` in zsh, bash and fish.** `api --inst` and tab is `api --install-editor`. `api --shell-completions <shell>` prints the script for a shell, which loads it: `source <(api --shell-completions zsh)` in `~/.zshrc`, behind its `compinit`, or `eval "$(api --shell-completions bash)"` in `~/.bashrc`. An install with Homebrew puts the script where the shells look for it, so there is no line to add. Completed are the options of `--help` (with what each is, in zsh and fish), the words `--install-editor` takes, `.api` files behind the options that read one, `.json` files behind `-m`, and as the first word the methods and `.api` files. The script is written from the options the client has, and holds all it offers: tab starts no client, sends nothing and opens no keychain, so a URI and the name of a connection are not completed.
 
 ## 3.5.8
 

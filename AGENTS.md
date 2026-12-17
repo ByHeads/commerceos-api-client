@@ -1162,7 +1162,8 @@ api --inst<tab>        # api --install-editor
 
 `api --shell-completions <shell>` prints the script that completes the
 client's command line in `zsh`, `bash` or `fish`. Nothing is sent and no
-connection is needed. The shell has to load what it prints:
+connection is needed. An install with Homebrew has put the scripts where the
+shells look for them. Without it the shell has to load what is printed:
 
 | Shell | |
 |---|---|

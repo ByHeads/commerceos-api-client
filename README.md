@@ -276,6 +276,9 @@ eval "$(api --shell-completions bash)"       # in ~/.bashrc
 api --shell-completions fish > ~/.config/fish/completions/api.fish
 ```
 
+With Homebrew there is nothing to add: the formula installs the three scripts where the
+shells look for them.
+
 It completes the options, the values some of them take, `.api` files and the methods.
 Tab starts no client, so a URI and the name of a connection are not completed.
 
