@@ -6002,6 +6002,42 @@ fn a_pasted_identifier_is_one_segment_of_the_uri() {
     assert_eq!(sent, ["GET /people/com.x.id=007-a_b.c"], "{line}");
 }
 
+/// The URL of an API request, copied from a browser and pasted over the
+/// `GET /` the prompt starts with, is sent to this server as its path. The
+/// host it was copied from is said, since the request does not go there.
+#[cfg(unix)]
+#[test]
+fn a_pasted_api_url_is_sent_as_its_path() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut prompt = open_prompt(&server, dir.path(), &[]);
+    prompt.pump(Duration::from_millis(200));
+    let path = "/receipts/after/2026-12-16~where(timestamp<2026-12-17)~with(default,user,items~with(group:product/parentGroup,product~with(prices)))";
+    let mut paste = |url: &str| -> (Vec<String>, String) {
+        server.take();
+        let mark = prompt.screen.len();
+        prompt.paste(url);
+        prompt.pump(Duration::from_millis(300));
+        let shown = pty::plain(&prompt.screen[mark..]);
+        prompt.send(b"\r");
+        pump_until(&mut prompt, Duration::from_secs(4), |_| server.seen() > 0);
+        prompt.pump(Duration::from_millis(200));
+        prompt.send(b"\x15");
+        prompt.pump(Duration::from_millis(100));
+        (server.take(), shown)
+    };
+
+    // As the prompt stands when it opens, and then on an empty line.
+    let (sent, shown) = paste(&format!("https://ice.app.heads.com/api/v1{path}"));
+    let (same, quiet) = paste(&format!("http://127.0.0.1:{}/api/v1{path}", server.port));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with("GET /receipts/after/2026-12-16~where("), "{sent:?}");
+    assert!(sent[0].ends_with("product~with(prices)))"), "{sent:?}");
+    assert!(shown.contains(&format!("pasted from ice.app.heads.com, sends to 127.0.0.1:{}", server.port)), "{shown}");
+    assert_eq!(same, sent);
+    assert!(!quiet.contains("pasted from"), "{quiet}");
+}
+
 /// A paste of several lines into a dialog that takes one fills it with the
 /// first, however the terminal wrote the line breaks.
 #[cfg(unix)]

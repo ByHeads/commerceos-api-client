@@ -19829,6 +19829,121 @@ fn paste_continues_a_word(input: &str, before_cursor: &str, paste: &str) -> bool
     one_word && !fresh && glued
 }
 
+/// The host and the path of `text` when it is the URL of an API request, as
+/// copied from a browser or a log (`https://ice.app.heads.com/api/v1/people`).
+/// The path is what stands on a request line for it: without the prefix the
+/// client puts in front (`/people`), and with it where the URL is for another
+/// one (`/api/me/v1/people`, `/api/v2/people`), so that it asks for what was
+/// copied. Everything behind that is as it is in the URL. Any other text, and
+/// the URL of a page that is no API, is `None`.
+fn pasted_api_url(text: &str, base_uri: &str, api_path: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    let scheme = ["https://", "http://"]
+        .into_iter()
+        .find(|scheme| text.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))?;
+    // One URI and nothing behind it: a blank is part of it only where it is
+    // of a request line, in quotes and in the parentheses of an operator.
+    if uri_end(text) != text.len() {
+        return None;
+    }
+    let rest = &text[scheme.len()..];
+    let (authority, path) = rest.split_at(rest.find('/')?);
+    // A user and a password in front of the host are not for the screen.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() || host.contains(['?', '#']) {
+        return None;
+    }
+    // A base URL may go on below its host (`https://host/tenant`).
+    let of_api = |path: &str| path == "/api" || path.starts_with("/api/");
+    let below = host_of(base_uri).find('/').map_or("", |at| &host_of(base_uri)[at..]);
+    let path = path.strip_prefix(below).filter(|path| of_api(path)).or(Some(path).filter(|path| of_api(path)))?;
+    let short = match path.strip_prefix(api_path) {
+        Some("") => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    };
+    // The short path is written only where it asks for the same thing:
+    // `/api/v1/v2/x` is not `/v2/x`.
+    let same = short == "/" || resolve_request_path(api_path, short) == path;
+    Some((host.to_string(), if same { short } else { path }.to_string()))
+}
+
+/// Where the path of a pasted URL goes in `input`, with the cursor at byte
+/// `cursor`: the bytes it takes the place of, and what is written in front of
+/// and behind it. That is the URI of the request the cursor is in, whose
+/// method, body and outfile stay. `None` where the cursor is not at the URI
+/// of a request (in a body, behind the `=` of a value, in a comment): the URL
+/// is then text like any other.
+fn pasted_url_place(input: &str, cursor: usize) -> Option<(std::ops::Range<usize>, &'static str, &'static str)> {
+    if input[..cursor].ends_with('=') {
+        return None;
+    }
+    let (mut start, end) = request_bounds_at(input, cursor);
+    if input[start..end].trim().is_empty() {
+        return Some((cursor..cursor, "GET ", ""));
+    }
+    // The request of an `assert` or a `sleep while` starts behind its words.
+    let first_word = |from: usize| {
+        let text = &input[from..end];
+        let lead = text.len() - text.trim_start().len();
+        let word = text[lead..].split(char::is_whitespace).next().unwrap_or("");
+        (from + lead, word)
+    };
+    if ["assert", "sleep"].iter().any(|directive| first_word(start).1.eq_ignore_ascii_case(directive)) {
+        loop {
+            let (at, word) = first_word(start);
+            if word.is_empty() || starts_a_request(word) {
+                break;
+            }
+            start = at + word.len();
+        }
+        if cursor < start {
+            return None;
+        }
+        if input[start..end].trim().is_empty() {
+            let blank = input[..cursor].ends_with(char::is_whitespace);
+            return Some((cursor..cursor, if blank { "" } else { " " }, ""));
+        }
+    }
+    let at = line_uri_at(&input[start..end], cursor.checked_sub(start)?);
+    if !at.method.is_empty() && !REQUEST_METHODS.iter().any(|known| known.eq_ignore_ascii_case(at.method)) {
+        return None;
+    }
+    let (uri_start, uri_end) = (start + at.start, start + at.end);
+    let uri = &input[uri_start..uri_end];
+    // No URI yet, and what stands behind the method is its body or outfile.
+    if uri.is_empty() || uri.starts_with(['{', '[', '"', '@', '>']) {
+        let blank = input[..cursor].ends_with(char::is_whitespace);
+        let behind = !input[cursor..].is_empty() && !input[cursor..].starts_with(char::is_whitespace);
+        let at_it = cursor >= start + at.method.len() && (uri.is_empty() || cursor <= uri_start);
+        return at_it.then_some((cursor..cursor, if blank { "" } else { " " }, if behind { " " } else { "" }));
+    }
+    (uri_start..=uri_end).contains(&cursor).then_some((uri_start..uri_end, "", ""))
+}
+
+/// What the prompt says of a URL that was pasted from another host than the
+/// one the request goes to: the path is the URL's, the host is not.
+fn said_of_pasted_host(host: &str, base_uri: &str) -> String {
+    let connected = host_of(base_uri).split('/').next().unwrap_or("");
+    if connected.is_empty() || connected.eq_ignore_ascii_case(host) {
+        return String::new();
+    }
+    format!("pasted from {}, sends to {}", host, connected)
+}
+
+/// A pasted request line whose URI is the URL of an API request (`GET
+/// https://host/api/v1/people`), with the path in its place, and the host.
+fn request_with_pasted_url(line: &str, base_uri: &str, api_path: &str) -> Option<(String, String)> {
+    // One request: the lines of a block and the segments of a chain are
+    // left as they were copied.
+    if request_bounds_at(line, 0) != (0, line.len()) {
+        return None;
+    }
+    let at = line_uri_at(line, line.len());
+    let (host, path) = pasted_api_url(&line[at.start..at.end], base_uri, api_path)?;
+    Some((format!("{}{}{}", &line[..at.start], path, &line[at.end..]), host))
+}
+
 fn handle_paste<W: Write>(
     state: &mut AppState,
     paste: &str,
@@ -19862,12 +19977,34 @@ fn handle_paste<W: Write>(
     // the cursor — so pasting "GET /people..." or "assert /x" over a "GET /"
     // prompt yields the pasted text, not "GET /assert /x". Detection is skipped
     // inside a body so a JSON string beginning with "GET " is pasted verbatim.
+    // The URL of an API request is the path of the request on the line.
+    if !inside_body && !inside_uri {
+        let place = pasted_url_place(&state.input, cursor_byte);
+        let url = pasted_api_url(paste, &state.config.base_uri, &state.config.api_path);
+        if let (Some((range, before, behind)), Some((host, path))) = (place, url) {
+            let front = format!("{}{}{}", &state.input[..range.start], before, path);
+            state.cursor_pos = char_len(&front);
+            state.input = format!("{}{}{}", front, behind, &state.input[range.end..]);
+            state.status_msg = said_of_pasted_host(&host, &state.config.base_uri);
+            state.status_msg_at = (!state.status_msg.is_empty()).then(Instant::now);
+            return render(stdout, state);
+        }
+    }
+
     let continues = paste_continues_a_word(&state.input, &state.input[..cursor_byte], paste);
     if !inside_body && !inside_uri && !continues && paste_is_api_text(paste) {
         // Normalize the method to uppercase, like typed promotion does.
         state.stashed_body.clear();
+        let mut said = String::new();
         let pasted = if paste_starts_with_method(paste) {
-            uppercase_method_token(paste.trim_end())
+            let line = uppercase_method_token(paste.trim_end());
+            match request_with_pasted_url(&line, &state.config.base_uri, &state.config.api_path) {
+                Some((line, host)) => {
+                    said = said_of_pasted_host(&host, &state.config.base_uri);
+                    line
+                }
+                None => line,
+            }
         } else {
             paste.trim_end().to_string()
         };
@@ -19879,8 +20016,8 @@ fn handle_paste<W: Write>(
         state.input.replace_range(line_start..line_end, &pasted);
         // Pasting a full request line is an explicit method choice.
         state.method_auto_promoted = false;
-        state.status_msg.clear();
-        state.status_msg_at = None;
+        state.status_msg_at = (!said.is_empty()).then(Instant::now);
+        state.status_msg = said;
         render(stdout, state)?;
         return Ok(());
     }
@@ -27912,6 +28049,141 @@ mod tests {
         assert_eq!(state.input, "GET /people/com.test=1");
         assert_eq!(state.cursor_pos, char_len(&state.input));
         assert!(!state.method_auto_promoted);
+    }
+
+    /// `line` with the cursor at `^`, after `paste`: the line with its `^`,
+    /// and what the prompt says. The session is at `ice.app.heads.com`.
+    fn pasted_on(line: &str, paste: &str) -> (String, String) {
+        let mut state = test_state();
+        state.config.base_uri = "https://ice.app.heads.com".to_string();
+        let at = line.find('^').expect("a cursor");
+        state.input = line.replacen('^', "", 1);
+        state.cursor_pos = char_len(&line[..at]);
+        handle_paste(&mut state, paste, &mut sink()).unwrap();
+        let byte = char_to_byte_idx(&state.input, state.cursor_pos);
+        (format!("{}^{}", &state.input[..byte], &state.input[byte..]), state.status_msg)
+    }
+
+    #[test]
+    fn a_pasted_api_url_is_the_path_of_the_request() {
+        // The user's case.
+        let path = "/receipts/after/2026-12-16~where(timestamp<2026-12-17)~with(default,user,items~with(group:product/parentGroup,product~with(prices)))";
+        let url = format!("https://ice.app.heads.com/api/v1{path}");
+        assert_eq!(pasted_on("GET /^", &url), (format!("GET {path}^"), String::new()));
+
+        let people = "https://ice.app.heads.com/api/v1/people";
+        for (line, after) in [
+            ("^", "GET /people^"),
+            ("/^", "/people^"),
+            ("GET^", "GET /people^"),
+            ("GET ^", "GET /people^"),
+            ("PUT /^", "PUT /people^"),
+            // the URI whole, wherever in it the cursor is
+            ("GET /stores/com.x.id=1^", "GET /people^"),
+            ("GET /sto^res~take(5)", "GET /people^"),
+            ("GET ^/stores", "GET /people^"),
+            // what stands behind it stays
+            ("PUT /stores^ {\"a\":1}", "PUT /people^ {\"a\":1}"),
+            ("PUT ^{\"a\":1}", "PUT /people^ {\"a\":1}"),
+            ("GET /^ > out.json", "GET /people^ > out.json"),
+            // the request the cursor is in, and no other
+            ("GET /a && GET /b^", "GET /a && GET /people^"),
+            ("GET /a^ && GET /b", "GET /people^ && GET /b"),
+            ("GET /a\n^", "GET /a\nGET /people^"),
+            ("GET /a^\nGET /b", "GET /people^\nGET /b"),
+            ("assert GET /^", "assert GET /people^"),
+            ("assert not ^", "assert not /people^"),
+            ("sleep 5 while /x^", "sleep 5 while /people^"),
+        ] {
+            assert_eq!(pasted_on(line, people).0, after, "{line}");
+            // a copied line brings its newline along
+            assert_eq!(pasted_on(line, &format!("{people}\r")).0, after, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_api_url_asks_for_what_was_copied() {
+        let host = "https://ice.app.heads.com";
+        for (url, path) in [
+            ("/api/v1", "/"),
+            ("/api/v1/", "/"),
+            ("/api", "/api"),
+            ("/api/v2/people", "/api/v2/people"),
+            ("/api/me/v1/people", "/api/me/v1/people"),
+            ("/api/v10/people", "/api/v10/people"),
+            ("/api/v1~metadata", "/api/v1~metadata"),
+            ("/api/v1/v2/x", "/api/v1/v2/x"),
+            ("/api/v1/api/x", "/api/v1/api/x"),
+            // as it is copied: escapes, a query, a blank in a value
+            ("/api/v1/x~where(a%3C1)?b=c", "/x~where(a%3C1)?b=c"),
+            ("/api/v1/x~where(name=\"a b\")", "/x~where(name=\"a b\")"),
+            // a path that ends in `.api` is no file here
+            ("/api/v1/x.api", "/x.api"),
+        ] {
+            assert_eq!(pasted_on("GET /^", &format!("{host}{url}")).0, format!("GET {path}^"), "{url}");
+            let (_, copied) = pasted_api_url(&format!("{host}{url}"), host, "/api/v1").unwrap();
+            if copied != "/" {
+                assert_eq!(resolve_request_path("/api/v1", &copied), url, "{url}");
+            }
+        }
+        // The prefix of the session is the one that goes.
+        let of = |url: &str, base: &str, api: &str| pasted_api_url(url, base, api).map(|(_, path)| path);
+        assert_eq!(of("https://h/api/me/v1/people", "https://h", "/api/me/v1").unwrap(), "/people");
+        assert_eq!(of("https://h/api/v1/people", "https://h", "/api/me/v1").unwrap(), "/api/v1/people");
+        // A base URL with a path of its own.
+        assert_eq!(of("https://h/tenant/api/v1/people", "https://h/tenant", "/api/v1").unwrap(), "/people");
+        assert_eq!(of("https://h/tenant/api/v1/people", "https://h", "/api/v1"), None);
+        assert_eq!(of("HTTPS://h/api/v1/people", "", "/api/v1").unwrap(), "/people");
+    }
+
+    #[test]
+    fn a_pasted_url_that_is_a_value_or_no_api_is_pasted_as_it_is() {
+        let url = "https://ice.app.heads.com/api/v1/people";
+        for line in [
+            "PUT /x {\"url\": \"^\"}",
+            "PUT /x {\"url\": ^}",
+            "PUT /config/webshop/siteURL ^",
+            "PUT /x \"^",
+            "GET /x~where(url=^)",
+            "GET /x~where(url=\"^",
+            "GET /x/com.x.url=^",
+            "# see ^",
+            "confirm see ^",
+            "url is ^",
+        ] {
+            assert_eq!(pasted_on(line, url), (line.replace('^', &format!("{url}^")), String::new()), "{line}");
+        }
+        for other in ["https://example.com/people", "https://example.com/apis/v1", "https://example.com", "https:///api/v1/x"] {
+            assert_eq!(pasted_on("GET /^", other).0, format!("GET /{other}^"));
+        }
+        assert_eq!(pasted_api_url("https://h/api/v1/a and more", "", "/api/v1"), None);
+        assert_eq!(pasted_api_url("https://h?x=/api/v1/a", "", "/api/v1"), None);
+    }
+
+    #[test]
+    fn a_pasted_request_line_with_an_api_url_has_its_path() {
+        let host = "https://ice.app.heads.com/api/v1";
+        assert_eq!(pasted_on("GET /stores^", &format!("get {host}/people")).0, "GET /people^");
+        assert_eq!(pasted_on("GET /^", &format!("PUT {host}/people {{\r\"a\":1}} > x.json")).0, "PUT /people {\n\"a\":1} > x.json^");
+        // The URL in a body is the body's.
+        let line = format!("PUT /x {{\"url\":\"{host}/people\"}}");
+        assert_eq!(pasted_on("GET /^", &line).0, format!("{line}^"));
+        // A block is what was copied.
+        let block = format!("GET {host}/a\nGET {host}/b");
+        assert_eq!(pasted_on("GET /^", &block).0, format!("{block}^"));
+    }
+
+    #[test]
+    fn a_url_pasted_from_another_host_is_said_to_be() {
+        let said = "pasted from demo.app.heads.com, sends to ice.app.heads.com";
+        let url = "https://demo.app.heads.com/api/v1/people";
+        assert_eq!(pasted_on("GET /^", url), ("GET /people^".to_string(), said.to_string()));
+        assert_eq!(pasted_on("GET /^", &format!("GET {url}")), ("GET /people^".to_string(), said.to_string()));
+        // A user and a password in the URL are not shown.
+        assert_eq!(pasted_on("GET /^", "https://me:secret@demo.app.heads.com/api/v1/people").1, said);
+        assert_eq!(pasted_on("GET /^", "https://ICE.app.heads.com/api/v1/people").1, "");
+        assert_eq!(said_of_pasted_host("h", ""), "");
+        assert_eq!(said_of_pasted_host("h", "https://h/tenant"), "");
     }
 
     #[test]

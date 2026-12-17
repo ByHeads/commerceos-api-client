@@ -1406,7 +1406,18 @@ request line, a directive or a block replaces whatever is on the line, so a
 paste over the starting `GET /` is just the paste. In an input of several
 lines (a new line is `ctrl+n`, `alt+enter` or `shift+enter`) it replaces the
 line the cursor is on and no other, so a request pasted on a new, empty line
-is a second request, sent after the first. Tab on a
+is a second request, sent after the first.
+**The URL of an API request, pasted at the URI of a request, is its path**:
+`https://abc.app.heads.com/api/v1/people~take(5)` over `GET /` is `GET
+/people~take(5)`. It takes the place of the URI that is there, and the method,
+the body and the outfile stay; a pasted `GET https://…/api/v1/people` is `GET
+/people`. A URL under another prefix than the session's keeps it
+(`/api/v2/people`). The request goes to the server the session is connected
+to, and the hint line says so when the URL names another: `pasted from
+abc.app.heads.com, sends to localhost:5000`. A URL in a body, in quotes, in
+the parentheses of an operator or behind a `=` is pasted as it is, and so is
+one that is not under `/api`. Only a paste is read so: a URL that is typed, or
+stands in a file, is not. Tab on a
 line that is a path (`se`, `shared/`, `~/seeds/`) completes it to a directory
 or a `.api` file; a path starting with `/` completes as a URI. A block or a
 file carries on past a plain line that is answered with an error status, and

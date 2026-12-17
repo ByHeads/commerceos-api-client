@@ -300,6 +300,10 @@ one-shot mode, with tab completion for endpoints, operators, properties, and fil
   them one after the other, as a file would. `esc` stops a wait; a failed assert or a declined confirm
   stops the rest of the line. A mistyped request says `not a request or .api file` instead of
   re-sending the last one.
+- **A pasted API URL is its path.** `https://abc.app.heads.com/api/v1/people`, copied from a
+  browser and pasted over `GET /`, is `GET /people`. The method and the body stay, and the
+  request goes to the server the session is connected to; the hint line says so when the URL
+  names another host.
 - **`tab` completes the file to run.** On a line that is a path (`se`, `shared/`, `~/seeds/`,
   `../`) it offers directories and `.api` files. A path starting with `/` completes as a URI,
   so reach an absolute file through `~/` or a relative path.
