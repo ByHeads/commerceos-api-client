@@ -265,6 +265,20 @@ and `api --format`, which `AGENTS.md` describes. VS Code and Cursor are handed a
 as a language server (`api --lsp`, through the plugin LSP4IJ), and asks for two steps,
 once each, which the command says. Run it again after an update of the client. `editors/README.md` has the details.
 
+### Tab completion in the shell
+
+`api --inst` and tab is `api --install-editor`, once the shell has loaded what
+`api --shell-completions <shell>` prints:
+
+```sh
+source <(api --shell-completions zsh)        # in ~/.zshrc, behind compinit
+eval "$(api --shell-completions bash)"       # in ~/.bashrc
+api --shell-completions fish > ~/.config/fish/completions/api.fish
+```
+
+It completes the options, the values some of them take, `.api` files and the methods.
+Tab starts no client, so a URI and the name of a connection are not completed.
+
 ## Interactive mode
 
 Start `api` without a URI. The prompt takes the same `METHOD URI [BODY] [> file]` line as
@@ -408,6 +422,7 @@ Usage: api [OPTIONS] [METHOD] [URI] [BODY]
       --expand                    With --format: a line for each member of every object and array
       --lsp                       Serve an editor as a language server on stdin and stdout: completion and formatting; sends nothing
       --install-editor <EDITOR>   Install .api highlighting, completions and formatting in sublime, vscode, cursor, rider, vim, nvim or nano (no completions); sends nothing
+      --shell-completions <SHELL>  Print the script that completes these options with tab in zsh, bash or fish; sends nothing
       --export <EXTERNAL_ID>      Rewrite responses as seed data: keys dropped, a lone one kept as `key?` and EXTERNAL_ID
   -r, --raw                       No pretty-printing
   -i, --include-nulls             Include null values in the response
@@ -436,6 +451,7 @@ cargo test --bin api                                     # unit tests
 perl -e 'alarm 900; exec @ARGV' cargo test --test parity # what is sent, printed and written, from a file, arguments and the prompt
 cargo test --test imports                                # import git/dir/archive
 cargo test --test editors                                # the grammars of editors/ and --install-editor
+cargo test --test completions                           # --shell-completions, in the shells themselves
 cargo test --test cli -- --skip clipboard                # end-to-end, most of it against a local COS
 cargo test --test cli -- clipboard --test-threads=1      # the tests that copy to the clipboard
 ```
@@ -448,6 +464,7 @@ What each suite needs:
 | `--test parity` | This machine only, and `git`. It drives the binary, prompt included (through a pseudo-terminal, unix only), against a recording server of its own on `127.0.0.1`. Run it under a time limit: a prompt test that hangs takes the suite with it. |
 | `--test imports` | `git`. Five of its tests fetch this repository from github.com and need the network; `API_TEST_OFFLINE=1` skips them. One of the five goes over ssh and also needs an ssh key GitHub accepts; without one it skips itself. A skipped test prints a line starting with `SKIPPED` on stderr (`-- --nocapture` shows it). |
 | `--test editors` | This machine only. An install goes to a home directory of the test's own, and the `code` it runs is a script of the test's: no editor is touched. |
+| `--test completions` | This machine only. It presses tab in zsh and bash where they are there, through `python3`; fish is not run. |
 | `--test cli` | A local COS with the `/assert` endpoint, and credentials for it, for about fifty of its tests: they fail with instructions when either is missing. The rest start a small server of their own. The four tests named `…clipboard…` copy to the system clipboard, overwriting what it held, and are run on their own, one at a time. |
 
 No test sends anything to a host other than this machine, apart from the five that read

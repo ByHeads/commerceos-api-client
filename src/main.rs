@@ -759,6 +759,11 @@ struct Args {
     #[arg(long = "install-editor", value_name = "EDITOR")]
     install_editor: Option<String>,
 
+    /// Print the script that completes these options with tab in a shell
+    /// (zsh, bash or fish) and send nothing
+    #[arg(long = "shell-completions", value_name = "SHELL", conflicts_with_all = ["install_editor", "lsp"])]
+    shell_completions: Option<String>,
+
     /// Stream the response body instead of buffering it (also: API_STREAM=1)
     #[arg(long = "stream")]
     stream: bool,
@@ -5342,6 +5347,22 @@ fn main() {
             exit_process(1);
         }
         exit_process(install_syntax(editor));
+    }
+    // `--shell-completions` prints a script for a shell, and is no run either.
+    if let Some(shell) = &args.shell_completions {
+        let request: Vec<&str> =
+            [&args.method, &args.uri].into_iter().flatten().chain(args.body.iter()).map(String::as_str).collect();
+        let beside = match (&document, &file_run) {
+            (Some(document), _) => Some(format!("{} prints a document", document)),
+            (None, Some(file_run)) => Some(file_run.clone()),
+            (None, None) if !request.is_empty() => Some(format!("{} is a request", request.join(" "))),
+            (None, None) => None,
+        };
+        if let Some(beside) = beside {
+            errln!("error: --shell-completions {} prints a script and {}: give one of the two", shell, beside);
+            exit_process(1);
+        }
+        exit_process(print_shell_completions(shell));
     }
     if let Some(document) = &document {
         let request: Vec<&str> =
@@ -13433,6 +13454,304 @@ fn install_textmate_bundle() -> Result<String, String> {
         dir.display(),
         server.display()
     ))
+}
+
+// ---------------------------------------------------------------------------
+// `--shell-completions <shell>`: tab completion of the command line.
+//
+// Each script is written from the options as clap has them, so an option that
+// is added is completed without a list of its own. A script holds all it
+// offers: tab starts no client, sends nothing and opens no keychain.
+// ---------------------------------------------------------------------------
+
+/// What `--shell-completions` takes.
+const COMPLETED_SHELLS: [&str; 3] = ["zsh", "bash", "fish"];
+
+/// What stands behind an option.
+enum OptionValue {
+    /// Nothing: the option is a switch.
+    None,
+    /// A `.api` file.
+    ApiFile,
+    /// A parameters file, or nothing: what is run may follow at once (`-m`).
+    Parameters,
+    /// One of these words.
+    Words(&'static [&'static str]),
+    /// Something a script has nothing to offer for, by what it is called.
+    Named(String),
+}
+
+/// An option as a shell completes it.
+struct CompletedOption {
+    /// How it is written, `-b` in front of `--base-url`.
+    names: Vec<String>,
+    /// Spellings that are read and not offered.
+    hidden: Vec<String>,
+    about: String,
+    value: OptionValue,
+}
+
+/// The options of the client, in the order of `--help`.
+fn completed_options() -> Vec<CompletedOption> {
+    let mut command = <Args as clap::CommandFactory>::command();
+    command.build();
+    let options = command.get_arguments().filter(|arg| !arg.is_positional()).map(|arg| {
+        let long = arg.get_long().unwrap_or_default();
+        let value = match long {
+            _ if !arg.get_action().takes_values() => OptionValue::None,
+            "describe" | "asserts" | "imports" | "complete" | "format" | "all" => OptionValue::ApiFile,
+            "param" => OptionValue::Parameters,
+            "install-editor" => OptionValue::Words(&SYNTAX_EDITORS),
+            "shell-completions" => OptionValue::Words(&COMPLETED_SHELLS),
+            _ => OptionValue::Named(
+                arg.get_value_names().and_then(|names| names.first()).map(|name| name.to_string()).unwrap_or_default(),
+            ),
+        };
+        let names = arg.get_short().map(|short| format!("-{}", short)).into_iter().chain([format!("--{}", long)]).collect();
+        let aliases = arg.get_all_aliases().unwrap_or_default().into_iter().map(|alias| format!("--{}", alias)).collect();
+        let (names, hidden) = if arg.is_hide_set() { (Vec::new(), names) } else { (names, aliases) };
+        let about = arg.get_help().map(|help| short_about(&help.to_string())).unwrap_or_default();
+        CompletedOption { names, hidden, about, value }
+    });
+    options.collect()
+}
+
+/// The first statement of an option's help: what fits beside its name. What a
+/// colon introduces (`Export mode: turn responses into …`) is part of it, up
+/// to the next comma.
+fn short_about(help: &str) -> String {
+    let end = [". ", " (", "; "].iter().filter_map(|end| help.find(end)).min().unwrap_or(help.len());
+    let said = &help[..end];
+    let end = said.find(": ").and_then(|colon| said[colon..].find(", ").map(|comma| colon + comma));
+    said[..end.unwrap_or(said.len())].to_string()
+}
+
+/// `text` in single quotes, for zsh and bash.
+fn sh_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// `--shell-completions <shell>`: the script on stdout. Returns the exit code.
+fn print_shell_completions(shell: &str) -> i32 {
+    let script = match shell.to_ascii_lowercase().as_str() {
+        "zsh" => zsh_completions(),
+        "bash" => bash_completions(),
+        "fish" => fish_completions(),
+        _ => {
+            errln!("error: unknown shell `{}` (one of {})", shell, COMPLETED_SHELLS.join(", "));
+            return 1;
+        }
+    };
+    out!("{}", script);
+    0
+}
+
+fn zsh_completions() -> String {
+    let mut specs = String::new();
+    for option in completed_options() {
+        let about = option.about.replace('\\', r"\\").replace('[', r"\[").replace(']', r"\]");
+        let value = match &option.value {
+            OptionValue::None => String::new(),
+            OptionValue::ApiFile => ":file:_files -g \"*.api\"".to_string(),
+            OptionValue::Parameters => "::parameters file:_files -g \"*.json\"".to_string(),
+            OptionValue::Words(words) => format!(":value:({})", words.join(" ")),
+            OptionValue::Named(name) => format!(":{}: ", name.replace(':', r"\:")),
+        };
+        // `-k` may have its value in the same word; `-m` may be given again.
+        let joined = if matches!(option.value, OptionValue::None) { "" } else { "+" };
+        let once = match &option.value {
+            OptionValue::Parameters => "*".to_string(),
+            _ => format!("({})", [&option.names[..], &option.hidden[..]].concat().join(" ")),
+        };
+        for (name, hide) in option.names.iter().map(|name| (name, "")).chain(option.hidden.iter().map(|name| (name, "!"))) {
+            let joined = if name.starts_with("--") { "" } else { joined };
+            specs.push_str(&format!("    {} \\\n", sh_quoted(&format!("{}{}{}{}[{}]{}", hide, once, name, joined, about, value))));
+        }
+    }
+    format!(
+        r#"#compdef api
+# Written by `api --shell-completions zsh`.
+
+_api_run() {{
+  _alternative 'methods:method:({methods})' 'files:file:_files -g "*.api"'
+}}
+
+_api() {{
+  _arguments -s -S : \
+{specs}    '1: :_api_run' \
+    '*: :_message "URI, body"'
+}}
+
+if [ "$funcstack[1]" = _api ]; then
+  _api "$@"
+else
+  compdef _api api
+fi
+"#,
+        methods = HTTP_METHODS.join(" "),
+        specs = specs
+    )
+}
+
+/// The names of the options whose value `is` takes, hidden ones too.
+fn names_with(options: &[CompletedOption], is: impl Fn(&OptionValue) -> bool) -> Vec<String> {
+    options
+        .iter()
+        .filter(|option| is(&option.value))
+        .flat_map(|option| option.names.iter().chain(&option.hidden))
+        .cloned()
+        .collect()
+}
+
+/// For the bash of macOS too, which is 3.2: no `compopt`, no `mapfile`, and
+/// nothing of the package bash-completion.
+fn bash_completions() -> String {
+    let options = completed_options();
+    let mut kinds = String::new();
+    let mut kind = |names: Vec<String>, kind: &str| {
+        // `-sk` is `-s -k`: a group ends in the option that takes the value.
+        let patterns: Vec<String> = names
+            .iter()
+            .map(|name| match name.strip_prefix('-').filter(|letter| !letter.starts_with('-')) {
+                Some(letter) => format!("-{l}|-[!-]*{l}", l = letter),
+                None => name.clone(),
+            })
+            .collect();
+        kinds.push_str(&format!("    {}) _api_value={} ;;\n", patterns.join("|"), sh_quoted(kind)));
+    };
+    kind(names_with(&options, |value| matches!(value, OptionValue::ApiFile)), "file");
+    kind(names_with(&options, |value| matches!(value, OptionValue::Parameters)), "parameters");
+    kind(names_with(&options, |value| matches!(value, OptionValue::Named(_))), "other");
+    for option in &options {
+        if let OptionValue::Words(words) = &option.value {
+            kind(option.names.clone(), &format!("words {}", words.join(" ")));
+        }
+    }
+    let offered: Vec<&str> = options.iter().flat_map(|option| &option.names).map(String::as_str).collect();
+    format!(
+        r#"# Written by `api --shell-completions bash`.
+
+# What stands behind the option $1.
+_api_kind() {{
+  _api_value=''
+  case "$1" in
+{kinds}  esac
+}}
+
+# Files with the extension $1, and directories.
+_api_files() {{
+  local file
+  while IFS= read -r file; do
+    if [[ -d "${{file/#\~/$HOME}}" || "$file" == *."$1" ]]; then COMPREPLY+=("$file"); fi
+  done < <(compgen -f -- "$cur")
+}}
+
+_api_words() {{
+  local word
+  while IFS= read -r word; do COMPREPLY+=("$word"); done < <(compgen -W "$1" -- "$cur")
+}}
+
+_api() {{
+  local cur="${{COMP_WORDS[COMP_CWORD]}}" word _api_value='' runs='' options=1 at
+  COMPREPLY=()
+  for ((at = 1; at < COMP_CWORD; at++)); do
+    word="${{COMP_WORDS[at]}}"
+    # bash cuts a word at `=` and `:`. `--format=x` has its value behind the
+    # `=`; what is behind a `:` belongs to the word in front.
+    if [[ "$word" == = && -n "$_api_value" ]]; then continue; fi
+    if [[ "$word" == [=:]* ]]; then ((at++)); continue; fi
+    if [[ "$_api_value" == parameters && "$word" != *.json && "$word" != [@{{]* ]]; then _api_value=''; fi
+    if [[ -n "$_api_value" ]]; then _api_value=''
+    elif [[ -n "$options" && "$word" == -- ]]; then options=''
+    elif [[ -n "$options" && "$word" == -?* ]]; then _api_kind "$word"
+    else runs=1
+    fi
+  done
+  if [[ "$cur" == = && -n "$_api_value" ]]; then cur=''; fi
+
+  case "$_api_value" in
+    file) _api_files api; return ;;
+    other) return ;;
+    'words '*) _api_words "${{_api_value#words }}"; return ;;
+  esac
+  if [[ -n "$options" && "$cur" == -* ]]; then
+    _api_words '{offered}'
+    return
+  fi
+  if [[ "$_api_value" == parameters ]]; then _api_files json; fi
+  if [[ -z "$runs" ]]; then
+    _api_words '{methods}'
+    _api_files api
+  fi
+}}
+
+complete -o filenames -F _api api
+"#,
+        kinds = kinds,
+        offered = offered.join(" "),
+        methods = HTTP_METHODS.join(" ")
+    )
+}
+
+fn fish_completions() -> String {
+    let quoted = |text: &str| format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'"));
+    let options = completed_options();
+    let mut lines = String::new();
+    for option in options.iter().filter(|option| !option.names.is_empty()) {
+        lines.push_str("complete -c api");
+        for name in &option.names {
+            match name.strip_prefix("--") {
+                Some(long) => lines.push_str(&format!(" -l {}", long)),
+                None => lines.push_str(&format!(" -s {}", &name[1..])),
+            }
+        }
+        match &option.value {
+            OptionValue::None | OptionValue::Parameters => {}
+            OptionValue::ApiFile => lines.push_str(" -x -a '(__fish_complete_suffix .api)'"),
+            OptionValue::Words(words) => lines.push_str(&format!(" -x -a '{}'", words.join(" "))),
+            OptionValue::Named(_) => lines.push_str(" -x"),
+        }
+        lines.push_str(&format!(" -d {}\n", quoted(&option.about)));
+    }
+    let with_value = names_with(&options, |value| !matches!(value, OptionValue::None | OptionValue::Parameters));
+    format!(
+        r#"# Written by `api --shell-completions fish`.
+
+# Whether the line has neither a request nor a file to run yet.
+function __api_runs_nothing
+    set -l words (commandline -opc)
+    set -l value 0
+    for word in $words[2..-1]
+        if test $value = 1
+            set value 0
+            continue
+        end
+        switch $word
+            case {with_value}
+                set value 1
+            case '-*' '*.json' '@*' '{{*'
+            case '*'
+                return 1
+        end
+    end
+    return 0
+end
+
+# Whether the word in front is `-m`, alone or last in a group.
+function __api_behind_param
+    set -l words (commandline -opc)
+    string match -qr -- '^(-[a-z]*m|--param)$' $words[-1]
+end
+
+complete -c api -f
+complete -c api -n __api_runs_nothing -a '{methods}'
+complete -c api -n __api_runs_nothing -a '(__fish_complete_suffix .api)'
+complete -c api -n __api_behind_param -a '(__fish_complete_suffix .json)'
+{lines}"#,
+        with_value = with_value.join(" "),
+        methods = HTTP_METHODS.join(" "),
+        lines = lines
+    )
 }
 
 /// `--describe <file>`: the file's describe block on stdout, `null` when it

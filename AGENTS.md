@@ -1154,6 +1154,41 @@ after that client has moved.
 
 The grammars and what each covers are in `editors/`.
 
+## Tab completion in a shell: `--shell-completions <shell>`
+
+```sh
+api --inst<tab>        # api --install-editor
+```
+
+`api --shell-completions <shell>` prints the script that completes the
+client's command line in `zsh`, `bash` or `fish`. Nothing is sent and no
+connection is needed. The shell has to load what it prints:
+
+| Shell | |
+|---|---|
+| zsh | `source <(api --shell-completions zsh)` in `~/.zshrc`, behind its `compinit` |
+| bash | `eval "$(api --shell-completions bash)"` in `~/.bashrc` (the bash 3.2 of macOS too) |
+| fish | `api --shell-completions fish > ~/.config/fish/completions/api.fish` |
+
+| Where | What tab offers |
+|---|---|
+| A word that starts with `-` | the options of `--help`; zsh and fish show what each is |
+| Behind `--install-editor`, `--shell-completions` | the words the option takes |
+| Behind `--describe`, `--asserts`, `--imports`, `--complete`, `--format` | `.api` files and directories |
+| Behind `-m` | `.json` files, and what can be run, since `-m` may have no file |
+| The first word that is no option | the methods, `.api` files and directories |
+
+- **A URI, a body and the name of a connection are not completed.** Tab
+  starts no client, so it sends nothing and opens no keychain. The
+  interactive prompt completes URIs.
+- The script is written from the options this client has. One that is kept in
+  a file is of the client that wrote it: print it again after an update.
+- A value is completed as a word of its own (`--format se`). Behind a `=`
+  (`--format=se`) only some shells do.
+- A request, a file to run or a document beside it is an error:
+  `--shell-completions zsh prints a script and GET /people is a request: give
+  one of the two`.
+
 ## 7. Directives: `sleep`, `sleep while`, `assert`, `confirm`, `exit`, `set`, `url`
 
 Besides requests and includes, a few control lines are recognised. `sleep while`
@@ -2757,5 +2792,6 @@ Run it: `api -s workshop.api`.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.
 - When someone asks for `.api` highlighting or completions in their editor, it is `api --install-editor <editor>`. Don't copy a grammar out of `editors/` by hand: the client holds the one that matches it.
+- When someone asks for tab completion of `api` in their shell, it is `api --shell-completions <shell>`, loaded by the shell's own startup file.
 - To read a file of an import yourself, ask `api --imports file.api` for the directory its alias stands for. Don't rebuild a path into the import cache: its layout is the client's own.
 - Run with `--no-keychain` and an absolute `API_CREDENTIALS_FILE` so nothing depends on an unlocked keychain or on the working directory.

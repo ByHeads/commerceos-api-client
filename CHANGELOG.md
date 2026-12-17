@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Tab completes the options of `api` in zsh, bash and fish.** `api --inst` and tab is `api --install-editor`. `api --shell-completions <shell>` prints the script for a shell, which loads it: `source <(api --shell-completions zsh)` in `~/.zshrc`, behind its `compinit`, or `eval "$(api --shell-completions bash)"` in `~/.bashrc`. Completed are the options of `--help` (with what each is, in zsh and fish), the words `--install-editor` takes, `.api` files behind the options that read one, `.json` files behind `-m`, and as the first word the methods and `.api` files. The script is written from the options the client has, and holds all it offers: tab starts no client, sends nothing and opens no keychain, so a URI and the name of a connection are not completed.
+
 ## 3.5.8
 
 - **`--install-editor nano` highlights and formats `.api` files in GNU nano.** It writes a syntax and a formatter to `~/.local/share/api/editors/nano` and adds one `include` line to your nanorc, without which nano reads no syntax: to the one nano reads (`~/.nanorc`, `$XDG_CONFIG_HOME/nano/nanorc` or `~/.config/nano/nanorc`), or to a new `~/.nanorc`. What that file holds is left as it is, and a second install adds nothing to it. `ctrl+t ctrl+o` lays the file out as `api --format` does, and `alt+3` comments a line in or out. nano has no plugins, so it gets no completions, and it colours by regular expressions, so an odd line is coloured wrong. There is no formatting on Windows, nor where the home directory has a blank in its path. The `nano` that comes with macOS is pico, which highlights nothing; where that is the one on the `PATH`, the install says so.
