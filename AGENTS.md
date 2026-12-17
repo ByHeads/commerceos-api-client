@@ -1140,6 +1140,8 @@ after that client has moved.
   ctrl+o` lays the file out, and `alt+3` comments a line in or out.
   - nano colours by regular expressions, mostly a line at a time, so an odd
     line is coloured wrong. It marks no errors.
+  - nano has no themes, so the colours are the syntax's own: those of
+    Monokai, for a dark background, in a terminal of 256 colours.
   - There is no formatting on Windows, nor where the home directory has a
     blank in its path: nano can't run such a formatter. stderr says the latter.
   - No setting names another client: run the install again with that one.

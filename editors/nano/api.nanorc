@@ -6,70 +6,75 @@
 ## A later rule paints over an earlier one, and a rule has no way to paint
 ## only a part of what it matches. So a line is painted from the whole to the
 ## part: a URI with the method in front of it, then the method.
+##
+## nano has no themes, so the colours are named here. They are those of the
+## Monokai theme, as it colours the Sublime Text syntax: a method is bold and a
+## URI plain, both in the text colour of the terminal. nano takes the nearest
+## of 256 colours, and in a terminal with fewer it leaves them out.
+##
+##   #F58 directives, && and ||   #CF6 > and @          #CCC file paths
+##   #F92 JSON keys               #ED7 strings          #A8F numbers, constants
+##   #6DF import kinds, ~map       #AE2 import aliases   #AA9 comments
 
 syntax api "\.[aA][pP][iI]$"
 comment "#"
 
 # JSON: numbers, constants, brackets. What else a line is goes over them.
-color magenta "(^|[[:blank:]:,[])-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?\>"
-color magenta "\<(true|false|null)\>"
+color #A8F "(^|[[:blank:]:,[])-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?\>"
+color #A8F "\<(true|false|null)\>"
 color normal "[][{},:]"
 
 # An include, and a path that is one: `/tmp/seed.api`.
-color brightcyan "^[[:blank:]]*/([^[:space:](/*]|\([^)]*\))([^[:space:](]|\([^)]*\))*"
-color brightcyan "^[[:blank:]]*/([[:blank:]]|$)"
-color yellow "^[[:blank:]]*[^][:space:]"#{}[)(][^[:space:]"{}]*\.[aA][pP][iI][[:blank:]]*([[:blank:]]#.*)?$"
+color normal "^[[:blank:]]*/([^[:space:](/*]|\([^)]*\))([^[:space:](]|\([^)]*\))*"
+color normal "^[[:blank:]]*/([[:blank:]]|$)"
+color normal "^[[:blank:]]*[^][:space:]"#{}[)(][^[:space:]"{}]*\.[aA][pP][iI][[:blank:]]*([[:blank:]]#.*)?$"
 
 # The URI of a request: at the start of a line, behind `&&` or `||`, and
 # behind `assert` and `while`.
-icolor brightcyan "^[[:blank:]]*(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)[[:blank:]]+([^[:space:](]|\([^)]*\))+"
-icolor brightcyan "[[:blank:]](&&|\|\|)[[:blank:]]+((GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)[[:blank:]]+)?([^[:space:](]|\([^)]*\))+"
-icolor brightcyan "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?([[:blank:]]+(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE))?[[:blank:]]+([^[:space:](]|\([^)]*\))+"
+icolor normal "^[[:blank:]]*(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)[[:blank:]]+([^[:space:](]|\([^)]*\))+"
+icolor normal "[[:blank:]](&&|\|\|)[[:blank:]]+((GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)[[:blank:]]+)?([^[:space:](]|\([^)]*\))+"
+icolor normal "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?([[:blank:]]+(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE))?[[:blank:]]+([^[:space:](]|\([^)]*\))+"
 
 # `> file`, `>> file`, `@file`
-color yellow "[[:blank:]]>>?[[:blank:]]*[^[:space:]>]+"
-color brightmagenta "[[:blank:]]>>?([[:blank:]]|$)"
-icolor brightmagenta "[[:blank:]]>[[:blank:]]*clipboard([[:blank:]]|$)"
-color yellow "[[:blank:]]@[^[:space:]]+"
-color brightmagenta "[[:blank:]]@"
-color magenta "~(map\([^)]*\)|string([[:blank:]]|$))"
+color #CCC "[[:blank:]]>>?[[:blank:]]*[^[:space:]>]+"
+icolor #6DF "[[:blank:]]>[[:blank:]]*clipboard([[:blank:]]|$)"
+color #CF6 "[[:blank:]]>>?([[:blank:]]|$)"
+color #CCC "[[:blank:]]@[^[:space:]]+"
+color #CF6 "[[:blank:]]@"
+color #6DF "~(map\([^)]*\)|string([[:blank:]]|$))"
 
 # Methods.
-icolor brightgreen "(^|[[:blank:]](&&|\|\|))[[:blank:]]*(GET|HEAD|OPTIONS)([[:blank:]]|$)"
-icolor brightyellow "(^|[[:blank:]](&&|\|\|))[[:blank:]]*(PUT|POST|PATCH)([[:blank:]]|$)"
-icolor brightred "(^|[[:blank:]](&&|\|\|))[[:blank:]]*DELETE([[:blank:]]|$)"
-icolor brightgreen "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?[[:blank:]]+(GET|HEAD|OPTIONS)([[:blank:]]|$)"
-icolor brightyellow "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?[[:blank:]]+(PUT|POST|PATCH)([[:blank:]]|$)"
-icolor brightred "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?[[:blank:]]+DELETE([[:blank:]]|$)"
+icolor bold,normal "(^|[[:blank:]](&&|\|\|))[[:blank:]]*(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)([[:blank:]]|$)"
+icolor bold,normal "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?[[:blank:]]+(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)([[:blank:]]|$)"
 
 # Chains and groups.
-icolor brightmagenta "[[:blank:]](&&|\|\|)[[:blank:]]+exit[[:blank:]]*([[:blank:]]#.*)?$"
-color brightmagenta "[[:blank:]](&&|\|\|)([[:blank:]]+\([[:blank:]]*([[:blank:]]#.*)?$|[[:blank:]]|$)"
-color brightmagenta "^[[:blank:]]*\)([[:blank:]]+(&&|\|\|))?([[:blank:]]|$)"
+icolor #F58 "[[:blank:]](&&|\|\|)[[:blank:]]+exit[[:blank:]]*([[:blank:]]#.*)?$"
+color #F58 "[[:blank:]](&&|\|\|)([[:blank:]]+\([[:blank:]]*([[:blank:]]#.*)?$|[[:blank:]]|$)"
+color #F58 "^[[:blank:]]*\)([[:blank:]]+(&&|\|\|))?([[:blank:]]|$)"
 
 # Directives.
-icolor green "^[[:blank:]]*url[[:blank:]]+(has|is)[[:blank:]]+[^[:space:]]+"
-icolor brightmagenta "^[[:blank:]]*url([[:blank:]]+(has|is))?([[:blank:]]|$)"
-icolor brightmagenta "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?([[:blank:]]|$)"
-icolor magenta "^[[:blank:]]*sleep[[:blank:]]+[0-9.]+m?s?([[:blank:]]|$)"
-icolor brightmagenta "^[[:blank:]]*(sleep|set)([[:blank:]]|$)"
-icolor brightmagenta "^[[:blank:]]*exit[[:blank:]]*([[:blank:]]#.*)?$"
-icolor brightblue "^[[:blank:]]*import[[:blank:]]+(git|dir|archive)[[:blank:]]+[[:alnum:]_-]+"
-icolor magenta "^[[:blank:]]*import[[:blank:]]+(git|dir|archive)([[:blank:]]|$)"
-icolor brightmagenta "^[[:blank:]]*import([[:blank:]]|$)"
+icolor #ED7 "^[[:blank:]]*url[[:blank:]]+(has|is)[[:blank:]]+[^[:space:]]+"
+icolor #F58 "^[[:blank:]]*url([[:blank:]]+(has|is))?([[:blank:]]|$)"
+icolor #F58 "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?([[:blank:]]|$)"
+icolor #A8F "^[[:blank:]]*sleep[[:blank:]]+[0-9.]+m?s?([[:blank:]]|$)"
+icolor #F58 "^[[:blank:]]*(sleep|set)([[:blank:]]|$)"
+icolor #F58 "^[[:blank:]]*exit[[:blank:]]*([[:blank:]]#.*)?$"
+icolor #AE2 "^[[:blank:]]*import[[:blank:]]+(git|dir|archive)[[:blank:]]+[[:alnum:]_-]+"
+icolor #6DF "^[[:blank:]]*import[[:blank:]]+(git|dir|archive)([[:blank:]]|$)"
+icolor #F58 "^[[:blank:]]*import([[:blank:]]|$)"
 
 # Strings and keys, and then the comments. A `#` or a `//` with an odd number of
 # quotes behind it on its line stands in a string and opens none.
-color green ""([^"\]|\\.)*""
-color brightblue ""([^"\]|\\.)*"[[:blank:]]*:"
-color cyan "[[:blank:]](#|//)([^"]*"[^"]*")*[^"]*$"
-color cyan "^[[:blank:]]*(#|//).*"
-color cyan start="(^|[[:blank:]])/\*" end="\*/"
+color #ED7 ""([^"\]|\\.)*""
+color #F92 ""([^"\]|\\.)*"[[:blank:]]*:"
+color #AA9 "[[:blank:]](#|//)([^"]*"[^"]*")*[^"]*$"
+color #AA9 "^[[:blank:]]*(#|//).*"
+color #AA9 start="(^|[[:blank:]])/\*" end="\*/"
 
 # All of a `confirm` line is the question.
-icolor green "^[[:blank:]]*confirm[[:blank:]].*"
-icolor brightmagenta "^[[:blank:]]*confirm([[:blank:]]|$)"
+icolor #ED7 "^[[:blank:]]*confirm[[:blank:]].*"
+icolor #F58 "^[[:blank:]]*confirm([[:blank:]]|$)"
 
 # A string that goes on over the lines below, and the key it stands behind.
-color green start=""[[:blank:]]*:[[:blank:]]*"([^"\]|\\.)*$" end="^([^"\]|\\.)*""
-color brightblue "^[[:blank:]]*"([^"\]|\\.)*"[[:blank:]]*:"
+color #ED7 start=""[[:blank:]]*:[[:blank:]]*"([^"\]|\\.)*$" end="^([^"\]|\\.)*""
+color #F92 "^[[:blank:]]*"([^"\]|\\.)*"[[:blank:]]*:"

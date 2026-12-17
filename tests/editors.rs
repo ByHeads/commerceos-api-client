@@ -1830,6 +1830,7 @@ for m in re.finditer(r'\x1b\[([?>]?)([\d;]*)([A-Za-z])|\x1b[()].|\x1b.|([\s\S])'
     elif op == 'b':
         for _ in range(one): put(last)
     elif op == 'm':
+        if n[:2] == [38, 5]: fg, n = 'c%d' % n[2], n[3:]
         for a in n:
             if a == 0: fg, bold = '', False
             elif a == 1: bold = True
@@ -1960,8 +1961,10 @@ fn nano_colours_each_construct_of_the_sample_and_formats_a_file() {
 
     let sample = read("editors/sample.api");
     let rows = nano_screen(&nano, home.path(), &repo().join("editors/sample.api"), "");
-    let (comment, string, key, constant, path, uri) = ("36", "32", "34+", "35", "33", "36+");
-    let (word, reads, writes, deletes) = ("35+", "32+", "33+", "31+");
+    // The nearest of 256 colours to those the syntax names; `+` is bold.
+    let (comment, string, key, constant, path) = ("c144", "c221", "c208", "c141", "c250");
+    let (word, operator, kind, alias) = ("c204", "c191", "c81", "c154");
+    let (plain, method) = ("", "+");
     // (the start of a line of the sample, a stretch of it, its colour)
     let cases = [
         ("# Sample", "# Sample exercising every construct of the proposed syntax", comment),
@@ -1971,35 +1974,37 @@ fn nano_colours_each_construct_of_the_sample_and_formats_a_file() {
         ("  \"docsLink\"", "\"docsLink\":", key),
         ("  \"docsLink\"", "\"https://link-to-docs.com\"", string),
         ("import git", "import", word),
-        ("import git", "git", constant),
-        ("import git", "cl", key),
+        ("import git", "git", kind),
+        ("import git", "cl", alias),
         ("import dir", "parts.json", path),
-        ("cl/sv.api", "cl/sv.api", path),
-        ("cl/seeds", "cl/seeds/*.api", path),
+        ("cl/sv.api", "cl/sv.api", plain),
+        ("cl/seeds", "cl/seeds/*.api", plain),
         ("cl/seeds", "# glob include", comment),
-        ("/tmp/seed.api", "/tmp/seed.api", path),
+        ("/tmp/seed.api", "/tmp/seed.api", plain),
         ("  \"include-nulls\"", "true", constant),
         ("  \"include-nulls\"", "// nulls too", comment),
         ("  \"timeout\"", "30", constant),
         ("assert GET", "assert", word),
-        ("assert GET", "GET", reads),
+        ("assert GET", "GET", method),
         ("assert not", "assert not", word),
-        ("assert not", "/people~where(givenName=Test)~count", uri),
+        ("assert not", "/people~where(givenName=Test)~count", plain),
         ("sleep 500ms", "500ms", constant),
         ("sleep 20", "while", word),
         ("confirm", "Seed a && b? # all of it is the question", string),
-        ("/people~take", "/people~take(5)", uri),
-        ("get /people#x", "get", reads),
-        ("get /people#x", "/people#x", uri),
-        ("GET /x~where(a=1", "/x~where(a=1||b=2)", uri),
+        ("/people~take", "/people~take(5)", plain),
+        ("get /people#x", "get", method),
+        ("get /people#x", "/people#x", plain),
+        ("GET /x~where(a=1", "/x~where(a=1||b=2)", plain),
         // a `#` in a string opens no comment
         ("GET /x~where(name=", "\"a > b # c\"", string),
         ("GET /x~where(name=", "people.json", path),
-        ("GET /people > clipboard", "> clipboard", word),
+        ("GET /people > clipboard", ">", operator),
+        ("GET /people > clipboard", "clipboard", kind),
         ("PUT /sync-webhooks", "data.csv", path),
-        ("PUT /sync-webhooks", "~map(com.heads.csv-product)", constant),
+        ("PUT /sync-webhooks", "~map(com.heads.csv-product)", kind),
+        ("PUT /sync-webhooks", "@", operator),
         ("PUT /flags/limit", "42", constant),
-        ("GET /a && PUT /flags", "PUT", writes),
+        ("GET /a && PUT /flags", "PUT", method),
         ("GET /a && PUT /flags", "-1.5e3", constant),
         ("  // JS-style", "// JS-style line comment", comment),
         ("     spanning", "spanning lines */", comment),
@@ -2012,7 +2017,7 @@ fn nano_colours_each_construct_of_the_sample_and_formats_a_file() {
         ("  exit", "exit", word),
         (") || (", ") || (", word),
         ("GET /about/env/==prod", "&& exit", word),
-        ("DELETE", "DELETE", deletes),
+        ("DELETE", "DELETE", method),
     ];
     for (start, text, colour) in cases {
         let at = sample.lines().position(|line| line.starts_with(start)).unwrap_or_else(|| panic!("no line {:?}", start));

@@ -61,6 +61,14 @@ time: a line in a string over several lines is told from a request, but a `#`
 with an odd number of quotes behind it is taken to stand in a string, and an
 include is coloured only when its name ends in `.api`.
 
+nano has no themes either. The other grammars name what a part is and leave
+its colour to the theme of the editor; the nano syntax has to name the colour.
+It has those of Monokai, as that theme colours the Sublime Text syntax, with
+methods bold and URIs plain in the text colour of the terminal. They are for a
+dark background, and need a terminal of 256 colours: in one with fewer, nano
+shows bold methods and no colours. To have others, change the colours in
+`api.nanorc` (an install writes that file anew).
+
 ## Completions
 
 No editor decides what to offer. Each asks the client, with the text of the

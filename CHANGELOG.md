@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Tab completes the options of `api` in zsh, bash and fish.** `api --inst` and tab is `api --install-editor`. `api --shell-completions <shell>` prints the script for a shell, which loads it: `source <(api --shell-completions zsh)` in `~/.zshrc`, behind its `compinit`, or `eval "$(api --shell-completions bash)"` in `~/.bashrc`. An install with Homebrew puts the script where the shells look for it, so there is no line to add. Completed are the options of `--help` (with what each is, in zsh and fish), the words `--install-editor` takes, `.api` files behind the options that read one, `.json` files behind `-m`, and as the first word the methods and `.api` files. The script is written from the options the client has, and holds all it offers: tab starts no client, sends nothing and opens no keychain, so a URI and the name of a connection are not completed.
+- **The colours in nano are those of the other editors.** nano has no themes, so its syntax names the colours itself, and 3.5.8 had some of its own: green, yellow and red methods, cyan URIs. They are now those of the Monokai theme, as it colours the Sublime Text syntax: a method is bold and a URI plain, directives are pink, keys orange, strings yellow. It takes a terminal of 256 colours. Run `api --install-editor nano` again to get them
 
 ## 3.5.8
 
