@@ -1077,11 +1077,12 @@ api --install-editor sublime
 ```
 
 Installs highlighting for `.api` files in an editor: `sublime`, `vscode`,
-`cursor`, `rider`, `vim` or `nvim`, in any case. The grammars are part of the
+`cursor`, `rider`, `vim`, `nvim` or `nano`, in any case. The grammars are part of the
 client, so what is installed is the one for the syntax this client reads.
 Nothing is sent and no connection is needed.
 
-Every editor gets completions and a format command too. In Sublime Text,
+Every editor gets a format command too, and every one but nano completions:
+nano has no plugins that could ask for them. In Sublime Text,
 VS Code, Cursor, Vim and Neovim what is installed asks the client what can
 stand where the cursor is
 ([`api --complete`](#completing-a-file-for-an-editor---complete-file)) and
@@ -1130,9 +1131,23 @@ after that client has moved.
     `+`, and under *Template* choose *Import from custom template...* and
     that folder. The server is the client by the path it was run as, so run
     `--install-editor rider` again when the client has moved.
-- **A file that is there is replaced.** Running it again after an update of
+- `nano` writes `api.nanorc`, and `format.sh`, which hands nano's text to the
+  client, to `~/.local/share/api/editors/nano`, **and adds one `include` line
+  to your nanorc**, since nano reads no other syntax: to `~/.nanorc`, else
+  `$XDG_CONFIG_HOME/nano/nanorc`, else `~/.config/nano/nanorc`, the first
+  that is there, and to a new `~/.nanorc` where none is. The rest of that file
+  stays as it is, and a line that is there is not added again. `ctrl+t
+  ctrl+o` lays the file out, and `alt+3` comments a line in or out.
+  - nano colours by regular expressions, mostly a line at a time, so an odd
+    line is coloured wrong. It marks no errors.
+  - There is no formatting on Windows, nor where the home directory has a
+    blank in its path: nano can't run such a formatter. stderr says the latter.
+  - No setting names another client: run the install again with that one.
+  - The `nano` that comes with macOS is pico, which highlights nothing. Where
+    it is the one on the `PATH`, stderr says so.
+- **A file that is there is replaced**, but for the nanorc. Running it again after an update of
   the client is how the highlighting is updated.
-- An editor that is not one of the six is `error: unknown editor …` with exit
+- An editor that is not one of the seven is `error: unknown editor …` with exit
   1. A file to run, a request or a `--describe` beside it is an error too:
   `--install-editor vim installs files and GET /people is a request: give one
   of the two`.

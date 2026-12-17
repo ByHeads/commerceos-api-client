@@ -1768,11 +1768,284 @@ fn install_syntax_for_vscode_and_cursor_hands_a_vsix_to_the_editors_command() {
     }
 }
 
+/// Runs nano in a terminal of its own, sends it keys (hex bytes, with commas
+/// between them), and prints what stands on the screen: a line per row, its
+/// stretches of one colour parted by 0x1f, each `<colour>0x1e<text>`. The
+/// colour is the SGR number, with a `+` when it is bright.
+#[cfg(unix)]
+const NANO_SCREEN: &str = r#"
+import fcntl, os, pty, re, select, struct, sys, termios, time
+nano, home, path, keys = sys.argv[1:5]
+ROWS, COLS = 200, 170
+pid, fd = pty.fork()
+if pid == 0:
+    env = {'HOME': home, 'TERM': 'xterm-256color', 'PATH': os.environ['PATH'], 'LC_ALL': 'en_US.UTF-8'}
+    time.sleep(0.3)
+    os.execve(nano, [nano, path], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, COLS, 0, 0))
+def read(quiet):
+    got = b''
+    while select.select([fd], [], [], quiet)[0]:
+        try: data = os.read(fd, 65536)
+        except OSError: break
+        if not data: break
+        got += data
+    return got
+out = read(1.5)
+for key in keys.split(',') if keys else []:
+    os.write(fd, bytes([int(key, 16)]))
+    out += read(0.7)
+try: os.kill(pid, 9)
+except OSError: pass
+os.waitpid(pid, 0)
+text = out.decode('utf-8', 'replace')
+cells = [[(' ', '')] * COLS for _ in range(ROWS)]
+y = x = 0
+fg, bold, last = '', False, ' '
+def put(ch):
+    global x
+    if y < ROWS and x < COLS: cells[y][x] = (ch, fg + ('+' if bold else ''))
+    x += 1
+for m in re.finditer(r'\x1b\[([?>]?)([\d;]*)([A-Za-z])|\x1b[()].|\x1b.|([\s\S])', text):
+    mark, args, op, ch = m.groups()
+    if ch:
+        if ch == '\r': x = 0
+        elif ch == '\n': y += 1
+        elif ch == '\b': x -= 1
+        elif ch >= ' ': put(ch); last = ch
+        continue
+    if not op or mark: continue
+    n = [int(a or 0) for a in args.split(';')]
+    one = n[0] or 1
+    if op == 'H': y, x = one - 1, (n[1] if len(n) > 1 else 1) - 1
+    elif op == 'd': y = one - 1
+    elif op == 'G': x = one - 1
+    elif op == 'A': y -= one
+    elif op == 'B': y += one
+    elif op == 'C': x += one
+    elif op == 'D': x -= one
+    elif op == 'K': cells[y][x:] = [(' ', '')] * (COLS - x)
+    elif op == 'J': cells = [[(' ', '')] * COLS for _ in range(ROWS)]
+    elif op == 'X': cells[y][x:x + one] = [(' ', '')] * one
+    elif op == 'b':
+        for _ in range(one): put(last)
+    elif op == 'm':
+        for a in n:
+            if a == 0: fg, bold = '', False
+            elif a == 1: bold = True
+            elif 30 <= a <= 37 or 90 <= a <= 97: fg = str(a)
+            elif a == 39: fg = ''
+for row in cells[1:-3]:
+    runs = []
+    for ch, style in row:
+        if runs and (runs[-1][1] == style or ch == ' '): runs[-1][0] += ch
+        else: runs.append([ch, style])
+    print('\x1f'.join(f'{s}\x1e{t.rstrip()}' for t, s in runs if t.strip()))
+"#;
+
+/// GNU nano and python3 of this machine, where it has both. The `nano` of
+/// macOS is a link to pico.
+#[cfg(unix)]
+fn gnu_nano() -> Option<(PathBuf, PathBuf)> {
+    let path = std::env::var_os("PATH")?;
+    let find = |name: &str| std::env::split_paths(&path).map(|dir| dir.join(name)).find(|file| file.is_file());
+    let nano = find("nano").filter(|nano| nano.canonicalize().is_ok_and(|real| !real.ends_with("pico")));
+    let found = nano.zip(find("python3"));
+    if found.is_none() {
+        eprintln!("skipped: no GNU nano, or no python3, on the PATH");
+    }
+    found
+}
+
+/// The rows of nano's screen after `keys`: the stretches of each, as
+/// `(colour, text)`.
+#[cfg(unix)]
+fn nano_screen((nano, python): &(PathBuf, PathBuf), home: &Path, file: &Path, keys: &str) -> Vec<Vec<(String, String)>> {
+    let output = std::process::Command::new(python)
+        .args(["-I", "-c", NANO_SCREEN])
+        .args([nano.as_path(), home, file])
+        .arg(keys)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            row.split('\u{1f}')
+                .filter_map(|run| run.split_once('\u{1e}'))
+                .map(|(colour, text)| (colour.to_string(), text.trim().to_string()))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+#[cfg(unix)]
+fn install_syntax_for_nano_includes_the_syntax_in_the_nanorc_that_is_read() {
+    let bin = tempdir().unwrap();
+    let install = |home: &Path, xdg: Option<&Path>| {
+        let mut command = api(home, bin.path());
+        command.env_remove("XDG_CONFIG_HOME");
+        if let Some(xdg) = xdg {
+            command.env("XDG_CONFIG_HOME", xdg);
+        }
+        let output = command.args(["--install-editor", "nano"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        (stdout_lines(&output), stderr(&output))
+    };
+    let files = |home: &Path| ["api.nanorc", "format.sh"].map(|file| home.join(".local/share/api/editors/nano").join(file));
+    let shown = |paths: &[PathBuf]| paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>();
+
+    // No nanorc: one is made. A second install finds its line there.
+    let home = tempdir().unwrap();
+    let [syntax, formatter] = files(home.path());
+    let nanorc = home.path().join(".nanorc");
+    let line = format!("include \"{}\"\n", syntax.display());
+    assert_eq!(install(home.path(), None).0, shown(&[syntax.clone(), formatter.clone(), nanorc.clone()]));
+    assert_eq!(install(home.path(), None).0, shown(&[syntax.clone(), formatter.clone()]));
+    assert_eq!(fs::read_to_string(&nanorc).unwrap(), line);
+    let rules = fs::read_to_string(&syntax).unwrap();
+    assert!(rules.starts_with(&read("editors/nano/api.nanorc")));
+    assert!(rules.ends_with(&format!("\nformatter sh {}\n", formatter.display())), "{}", rules);
+
+    // One that is there keeps its bytes, whatever they are, and an include
+    // that is written another way is one. One in a comment is not.
+    fs::write(&nanorc, b"set linenumbers # \xe5").unwrap();
+    install(home.path(), None);
+    assert_eq!(fs::read(&nanorc).unwrap(), [&b"set linenumbers # \xe5\n"[..], line.as_bytes()].concat());
+    let by_hand = "  include ~/.local/share/api/editors/nano/api.nanorc\n";
+    fs::write(&nanorc, by_hand).unwrap();
+    install(home.path(), None);
+    assert_eq!(fs::read_to_string(&nanorc).unwrap(), by_hand);
+    fs::write(&nanorc, format!("# {}", line)).unwrap();
+    install(home.path(), None);
+    assert_eq!(fs::read_to_string(&nanorc).unwrap(), format!("# {}{}", line, line));
+
+    // The other places nano reads, in the order it looks.
+    fs::remove_file(&nanorc).unwrap();
+    let xdg = tempdir().unwrap();
+    for rc in [home.path().join(".config/nano/nanorc"), xdg.path().join("nano/nanorc")] {
+        fs::create_dir_all(rc.parent().unwrap()).unwrap();
+        fs::write(&rc, "").unwrap();
+        assert_eq!(install(home.path(), Some(xdg.path())).0.last(), Some(&rc.display().to_string()));
+        assert_eq!(fs::read_to_string(&rc).unwrap(), line);
+        assert!(!nanorc.exists());
+    }
+
+    // nano can't run a formatter with a blank in its path: none is named.
+    let parent = tempdir().unwrap();
+    let home = parent.path().join("a home");
+    fs::create_dir(&home).unwrap();
+    let (written, said) = install(&home, None);
+    assert_eq!(written, shown(&[files(&home)[0].clone(), home.join(".nanorc")]));
+    assert!(said.contains("No formatting: "), "{}", said);
+    assert_eq!(fs::read_to_string(&files(&home)[0]).unwrap(), read("editors/nano/api.nanorc"));
+
+    // The nano of macOS is pico, and that is said.
+    assert!(!said.contains("pico"), "{}", said);
+    fake_command(bin.path(), "pico", 0);
+    std::os::unix::fs::symlink(bin.path().join("pico"), bin.path().join("nano")).unwrap();
+    let said = install(&home, None).1;
+    assert!(said.contains("is pico, which highlights nothing"), "{}", said);
+}
+
+#[test]
+#[cfg(unix)]
+fn nano_colours_each_construct_of_the_sample_and_formats_a_file() {
+    let Some(nano) = gnu_nano() else { return };
+    let (home, bin) = (tempdir().unwrap(), tempdir().unwrap());
+    let installed = api(home.path(), bin.path()).env_remove("XDG_CONFIG_HOME").args(["--install-editor", "nano"]).output().unwrap();
+    assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
+
+    let sample = read("editors/sample.api");
+    let rows = nano_screen(&nano, home.path(), &repo().join("editors/sample.api"), "");
+    let (comment, string, key, constant, path, uri) = ("36", "32", "34+", "35", "33", "36+");
+    let (word, reads, writes, deletes) = ("35+", "32+", "33+", "31+");
+    // (the start of a line of the sample, a stretch of it, its colour)
+    let cases = [
+        ("# Sample", "# Sample exercising every construct of the proposed syntax", comment),
+        ("url has", "url has", word),
+        ("url has", "localhost:5000", string),
+        ("url has", "# gate", comment),
+        ("  \"docsLink\"", "\"docsLink\":", key),
+        ("  \"docsLink\"", "\"https://link-to-docs.com\"", string),
+        ("import git", "import", word),
+        ("import git", "git", constant),
+        ("import git", "cl", key),
+        ("import dir", "parts.json", path),
+        ("cl/sv.api", "cl/sv.api", path),
+        ("cl/seeds", "cl/seeds/*.api", path),
+        ("cl/seeds", "# glob include", comment),
+        ("/tmp/seed.api", "/tmp/seed.api", path),
+        ("  \"include-nulls\"", "true", constant),
+        ("  \"include-nulls\"", "// nulls too", comment),
+        ("  \"timeout\"", "30", constant),
+        ("assert GET", "assert", word),
+        ("assert GET", "GET", reads),
+        ("assert not", "assert not", word),
+        ("assert not", "/people~where(givenName=Test)~count", uri),
+        ("sleep 500ms", "500ms", constant),
+        ("sleep 20", "while", word),
+        ("confirm", "Seed a && b? # all of it is the question", string),
+        ("/people~take", "/people~take(5)", uri),
+        ("get /people#x", "get", reads),
+        ("get /people#x", "/people#x", uri),
+        ("GET /x~where(a=1", "/x~where(a=1||b=2)", uri),
+        // a `#` in a string opens no comment
+        ("GET /x~where(name=", "\"a > b # c\"", string),
+        ("GET /x~where(name=", "people.json", path),
+        ("GET /people > clipboard", "> clipboard", word),
+        ("PUT /sync-webhooks", "data.csv", path),
+        ("PUT /sync-webhooks", "~map(com.heads.csv-product)", constant),
+        ("PUT /flags/limit", "42", constant),
+        ("GET /a && PUT /flags", "PUT", writes),
+        ("GET /a && PUT /flags", "-1.5e3", constant),
+        ("  // JS-style", "// JS-style line comment", comment),
+        ("     spanning", "spanning lines */", comment),
+        ("  \"note\"", "\"a # b\"", string),
+        ("  \"line2\"", "\"line2\":", key),
+        ("    raw newline", "raw newline", string),
+        ("  \"n\"", "1.5", constant),
+        ("GET /about/env/==dev", "&& (", word),
+        ("GET /about/env/==dev", "# the dev seeds", comment),
+        ("  exit", "exit", word),
+        (") || (", ") || (", word),
+        ("GET /about/env/==prod", "&& exit", word),
+        ("DELETE", "DELETE", deletes),
+    ];
+    for (start, text, colour) in cases {
+        let at = sample.lines().position(|line| line.starts_with(start)).unwrap_or_else(|| panic!("no line {:?}", start));
+        let row = &rows[at];
+        assert!(row.iter().any(|run| *run == (colour.to_string(), text.to_string())), "{:?} as {} in {:?}", text, colour, row);
+    }
+
+    // ctrl+t ctrl+o lays the text out, ctrl+s saves it. A client that fails
+    // leaves the text as it was.
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("seed.api");
+    fs::write(&file, UNFORMATTED).unwrap();
+    nano_screen(&nano, home.path(), &file, "14,0f,13");
+    assert_eq!(fs::read_to_string(&file).unwrap(), FORMATTED);
+    let script = home.path().join(".local/share/api/editors/nano/format.sh");
+    let text = fs::read_to_string(&script).unwrap();
+    let failing: Vec<&str> = text.lines().map(|line| if line.starts_with("client=") { "client=/usr/bin/false" } else { line }).collect();
+    fs::write(&script, failing.join("\n")).unwrap();
+    fs::write(&file, UNFORMATTED).unwrap();
+    // a blank typed in front, so that ctrl+s has something to save
+    nano_screen(&nano, home.path(), &file, "14,0f,20,13");
+    assert_eq!(fs::read_to_string(&file).unwrap(), format!(" {}", UNFORMATTED));
+    // alt+3 comments a line out
+    fs::write(&file, "GET /x\n").unwrap();
+    nano_screen(&nano, home.path(), &file, "1b,33,13");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "#GET /x\n");
+}
+
 #[test]
 fn install_syntax_refuses_an_editor_it_does_not_know_and_what_stands_beside_it() {
     let (home, bin) = (tempdir().unwrap(), tempdir().unwrap());
     let cases: [(&[&str], &str); 5] = [
-        (&["--install-editor", "emacs"], "error: unknown editor `emacs` (one of sublime, vscode, cursor, rider, vim, nvim)\n"),
+        (&["--install-editor", "emacs"], "error: unknown editor `emacs` (one of sublime, vscode, cursor, rider, vim, nvim, nano)\n"),
         (&["--install-editor"], "error: --install-editor needs a value\n"),
         (
             &["--install-editor", "vim", "GET", "/people"],

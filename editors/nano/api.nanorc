@@ -1,0 +1,75 @@
+## Syntax highlighting for .api batch files of the CommerceOS API client.
+## Follows editors/vim/syntax/api.vim, as far as regular expressions that see
+## one line at a time can. It marks no errors. Check a change against
+## editors/sample.api.
+##
+## A later rule paints over an earlier one, and a rule has no way to paint
+## only a part of what it matches. So a line is painted from the whole to the
+## part: a URI with the method in front of it, then the method.
+
+syntax api "\.[aA][pP][iI]$"
+comment "#"
+
+# JSON: numbers, constants, brackets. What else a line is goes over them.
+color magenta "(^|[[:blank:]:,[])-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?\>"
+color magenta "\<(true|false|null)\>"
+color normal "[][{},:]"
+
+# An include, and a path that is one: `/tmp/seed.api`.
+color brightcyan "^[[:blank:]]*/([^[:space:](/*]|\([^)]*\))([^[:space:](]|\([^)]*\))*"
+color brightcyan "^[[:blank:]]*/([[:blank:]]|$)"
+color yellow "^[[:blank:]]*[^][:space:]"#{}[)(][^[:space:]"{}]*\.[aA][pP][iI][[:blank:]]*([[:blank:]]#.*)?$"
+
+# The URI of a request: at the start of a line, behind `&&` or `||`, and
+# behind `assert` and `while`.
+icolor brightcyan "^[[:blank:]]*(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)[[:blank:]]+([^[:space:](]|\([^)]*\))+"
+icolor brightcyan "[[:blank:]](&&|\|\|)[[:blank:]]+((GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE)[[:blank:]]+)?([^[:space:](]|\([^)]*\))+"
+icolor brightcyan "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?([[:blank:]]+(GET|HEAD|OPTIONS|PUT|POST|PATCH|DELETE))?[[:blank:]]+([^[:space:](]|\([^)]*\))+"
+
+# `> file`, `>> file`, `@file`
+color yellow "[[:blank:]]>>?[[:blank:]]*[^[:space:]>]+"
+color brightmagenta "[[:blank:]]>>?([[:blank:]]|$)"
+icolor brightmagenta "[[:blank:]]>[[:blank:]]*clipboard([[:blank:]]|$)"
+color yellow "[[:blank:]]@[^[:space:]]+"
+color brightmagenta "[[:blank:]]@"
+color magenta "~(map\([^)]*\)|string([[:blank:]]|$))"
+
+# Methods.
+icolor brightgreen "(^|[[:blank:]](&&|\|\|))[[:blank:]]*(GET|HEAD|OPTIONS)([[:blank:]]|$)"
+icolor brightyellow "(^|[[:blank:]](&&|\|\|))[[:blank:]]*(PUT|POST|PATCH)([[:blank:]]|$)"
+icolor brightred "(^|[[:blank:]](&&|\|\|))[[:blank:]]*DELETE([[:blank:]]|$)"
+icolor brightgreen "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?[[:blank:]]+(GET|HEAD|OPTIONS)([[:blank:]]|$)"
+icolor brightyellow "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?[[:blank:]]+(PUT|POST|PATCH)([[:blank:]]|$)"
+icolor brightred "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?[[:blank:]]+DELETE([[:blank:]]|$)"
+
+# Chains and groups.
+icolor brightmagenta "[[:blank:]](&&|\|\|)[[:blank:]]+exit[[:blank:]]*([[:blank:]]#.*)?$"
+color brightmagenta "[[:blank:]](&&|\|\|)([[:blank:]]+\([[:blank:]]*([[:blank:]]#.*)?$|[[:blank:]]|$)"
+color brightmagenta "^[[:blank:]]*\)([[:blank:]]+(&&|\|\|))?([[:blank:]]|$)"
+
+# Directives.
+icolor green "^[[:blank:]]*url[[:blank:]]+(has|is)[[:blank:]]+[^[:space:]]+"
+icolor brightmagenta "^[[:blank:]]*url([[:blank:]]+(has|is))?([[:blank:]]|$)"
+icolor brightmagenta "^[[:blank:]]*(assert|sleep([[:blank:]]+[0-9.]+m?s?)?[[:blank:]]+while)([[:blank:]]+not)?([[:blank:]]|$)"
+icolor magenta "^[[:blank:]]*sleep[[:blank:]]+[0-9.]+m?s?([[:blank:]]|$)"
+icolor brightmagenta "^[[:blank:]]*(sleep|set)([[:blank:]]|$)"
+icolor brightmagenta "^[[:blank:]]*exit[[:blank:]]*([[:blank:]]#.*)?$"
+icolor brightblue "^[[:blank:]]*import[[:blank:]]+(git|dir|archive)[[:blank:]]+[[:alnum:]_-]+"
+icolor magenta "^[[:blank:]]*import[[:blank:]]+(git|dir|archive)([[:blank:]]|$)"
+icolor brightmagenta "^[[:blank:]]*import([[:blank:]]|$)"
+
+# Strings and keys, and then the comments. A `#` or a `//` with an odd number of
+# quotes behind it on its line stands in a string and opens none.
+color green ""([^"\]|\\.)*""
+color brightblue ""([^"\]|\\.)*"[[:blank:]]*:"
+color cyan "[[:blank:]](#|//)([^"]*"[^"]*")*[^"]*$"
+color cyan "^[[:blank:]]*(#|//).*"
+color cyan start="(^|[[:blank:]])/\*" end="\*/"
+
+# All of a `confirm` line is the question.
+icolor green "^[[:blank:]]*confirm[[:blank:]].*"
+icolor brightmagenta "^[[:blank:]]*confirm([[:blank:]]|$)"
+
+# A string that goes on over the lines below, and the key it stands behind.
+color green start=""[[:blank:]]*:[[:blank:]]*"([^"\]|\\.)*$" end="^([^"\]|\\.)*""
+color brightblue "^[[:blank:]]*"([^"\]|\\.)*"[[:blank:]]*:"

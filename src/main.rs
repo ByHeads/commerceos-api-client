@@ -754,7 +754,8 @@ struct Args {
     lsp: bool,
 
     /// Install highlighting, completions and formatting for .api files in an
-    /// editor (sublime, vscode, cursor, rider, vim or nvim) and send nothing
+    /// editor (sublime, vscode, cursor, rider, vim, nvim or nano) and send
+    /// nothing. nano gets no completions
     #[arg(long = "install-editor", value_name = "EDITOR")]
     install_editor: Option<String>,
 
@@ -13041,8 +13042,11 @@ const VIM_FILES: [(&str, &str); 3] = [
     ("ftplugin/api.vim", include_str!("../editors/vim/ftplugin/api.vim")),
 ];
 
+/// nano reads a syntax from a file that its nanorc includes.
+const NANO_SYNTAX: &str = include_str!("../editors/nano/api.nanorc");
+
 /// What `--install-editor` takes.
-const SYNTAX_EDITORS: [&str; 6] = ["sublime", "vscode", "cursor", "rider", "vim", "nvim"];
+const SYNTAX_EDITORS: [&str; 7] = ["sublime", "vscode", "cursor", "rider", "vim", "nvim", "nano"];
 
 /// An editor that installs a `.vsix` from its command line.
 struct VsixEditor {
@@ -13064,6 +13068,7 @@ fn install_syntax(editor: &str) -> i32 {
         "rider" => install_textmate_bundle(),
         "vim" => install_vim_package(vim_package_dir(), "Vim"),
         "nvim" => install_vim_package(nvim_package_dir(), "Neovim"),
+        "nano" => install_nano_syntax(),
         _ => Err(format!("unknown editor `{}` (one of {})", editor, SYNTAX_EDITORS.join(", "))),
     };
     match installed {
@@ -13177,6 +13182,105 @@ fn install_vim_package(dir: Result<PathBuf, String>, name: &str) -> Result<Strin
     );
     write_syntax_file(&dir.join("plugin").join("api.vim"), named.as_bytes())?;
     Ok(format!("Installed in {}. Start it again to see it; it needs `syntax on`.", name))
+}
+
+/// The nanorc that nano reads for this user: the first of these that is
+/// there, and `~/.nanorc` where none is.
+fn nanorc_path() -> Result<PathBuf, String> {
+    let home = home_for_syntax()?;
+    let first = home.join(".nanorc");
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let found = [Some(first.clone()), xdg.map(|dir| dir.join("nano/nanorc")), Some(home.join(".config/nano/nanorc"))]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file());
+    Ok(found.unwrap_or(first))
+}
+
+/// Add an `include` of `syntax` to the nanorc at `path`, unless it has one.
+/// What the file holds stays as it is, byte for byte: the line goes behind it.
+fn include_in_nanorc(path: &std::path::Path, syntax: &str) -> Result<(), String> {
+    let failed = |e: io::Error| format!("could not add `include \"{}\"` to {}: {}", syntax, path.display(), e);
+    let held = match fs::read(path) {
+        Ok(held) => held,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(failed(e)),
+    };
+    let included = String::from_utf8_lossy(&held).lines().any(|line| {
+        let mut words = line.trim().splitn(2, char::is_whitespace);
+        words.next().is_some_and(|word| word.eq_ignore_ascii_case("include"))
+            && words.next().is_some_and(|file| expand_home(file.trim().trim_matches('"')) == syntax)
+    });
+    if included {
+        return Ok(());
+    }
+    let line_end = if held.is_empty() || held.ends_with(b"\n") { "" } else { "\n" };
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(format!("{}include \"{}\"\n", line_end, syntax).as_bytes()))
+        .map_err(failed)?;
+    outln!("{}", path.display());
+    Ok(())
+}
+
+/// What nano runs to format: it hands over a temporary file to rewrite, where
+/// `--format` prints. The file is written only when the client laid it out.
+fn nano_formatter() -> Result<String, String> {
+    Ok(format!(
+        r#"# Written by `api --install-editor nano`: lays out the file nano hands over.
+client='{}'
+[ -x "$client" ] || client=api
+laid_out="$1.laid-out"
+trap 'rm -f "$laid_out"' EXIT
+# nano reports an exit code above 2, and keeps the text it has.
+"$client" --format "$1" > "$laid_out" || exit 3
+cat "$laid_out" > "$1" || exit 3
+"#,
+        installing_client()?.replace('\'', r"'\''")
+    ))
+}
+
+/// nano: the syntax and the formatter in a folder of the client's own, and an
+/// `include` of the syntax in the user's nanorc, without which it is not read.
+fn install_nano_syntax() -> Result<String, String> {
+    let dir = editor_files_dir()?.join("nano");
+    let (syntax, formatter) = (dir.join("api.nanorc"), dir.join("format.sh"));
+    let mut rules = NANO_SYNTAX.to_string();
+    // The formatter is a shell script, and nano splits its command at blanks,
+    // quotes or not.
+    let formatter_path = formatter.display().to_string();
+    let formats = !cfg!(windows) && !formatter_path.contains(char::is_whitespace);
+    if formats {
+        rules.push_str(&format!("\n# Written by `api --install-editor nano`.\nformatter sh {}\n", formatter_path));
+    }
+    write_syntax_file(&syntax, rules.as_bytes())?;
+    if formats {
+        write_syntax_file(&formatter, nano_formatter()?.as_bytes())?;
+    }
+    include_in_nanorc(&nanorc_path()?, &syntax.display().to_string())?;
+
+    let mut note = if formats {
+        "Installed in nano: highlighting, and formatting with ctrl+t ctrl+o. Start it again to see it.".to_string()
+    } else {
+        "Installed in nano: highlighting. Start it again to see it.".to_string()
+    };
+    if !formats && !cfg!(windows) {
+        note.push_str(&format!("\nNo formatting: nano can't run a formatter whose path has a blank in it ({}).", formatter_path));
+    }
+    // The `nano` of macOS is a link to pico, which reads no nanorc.
+    let nano = std::env::var_os("PATH")
+        .and_then(|path| std::env::split_paths(&path).map(|dir| dir.join("nano")).find(|file| file.is_file()));
+    if let Some(nano) = nano {
+        if nano.canonicalize().is_ok_and(|real| real.file_name().is_some_and(|name| name == "pico")) {
+            note.push_str(&format!(
+                "\nThe `nano` on the PATH, {}, is pico, which highlights nothing. GNU nano does: `brew install nano`.",
+                nano.display()
+            ));
+        }
+    }
+    Ok(note)
 }
 
 /// The extension's `package.json` with the client's version in it: an editor

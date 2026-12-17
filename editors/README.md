@@ -11,6 +11,7 @@ api --install-editor cursor     # Cursor
 api --install-editor rider      # Rider and the other JetBrains IDEs
 api --install-editor vim        # Vim
 api --install-editor nvim       # Neovim
+api --install-editor nano       # GNU nano (no completions)
 ```
 
 Run it again after the client is updated: it replaces what it wrote before.
@@ -20,6 +21,7 @@ Run it again after the client is updated: it replaces what it wrote before.
 | `sublime/` | `API.sublime-syntax`; `api_completions.py`, a plugin for completions and formatting; `API.sublime-commands`, its entries in the command palette | Sublime Text |
 | `vscode/` | a VS Code extension around `syntaxes/api.tmLanguage.json`, a TextMate grammar, with `extension.js` for completions and formatting | VS Code, Cursor, and JetBrains IDEs as a TextMate bundle (the grammar only) |
 | `vim/` | `syntax/`, `ftdetect/` and `ftplugin/` of a Vim package; the last holds the omni completion and the format command | Vim, Neovim |
+| `nano/` | `api.nanorc`, the rules of a nano syntax; the install adds the `formatter` line, which names a script it writes | GNU nano |
 
 ## What each editor gets, and where
 
@@ -30,6 +32,7 @@ Run it again after the client is updated: it replaces what it wrote before.
 | Rider | the extension's folder, `~/.local/share/api/editors/commerceos-api`, and a language server for LSP4IJ, `~/.local/share/api/editors/commerceos-api-lsp/template.json` | once each: *Settings → Editor → TextMate Bundles*, `+`, and choose the first folder; then the steps under [Rider](#rider). The IDE reads the bundle where it is, so a later install needs no second visit |
 | Vim | `~/.vim/pack/commerceos/start/api/` (`~/vimfiles/…` on Windows) | nothing; it needs `syntax on` |
 | Neovim | `~/.local/share/nvim/site/pack/commerceos/start/api/` (under `$XDG_DATA_HOME` when set; `nvim-data` on Windows) | nothing |
+| nano | `api.nanorc` and `format.sh` in `~/.local/share/api/editors/nano`, and one `include` line in the nanorc that nano reads (`~/.nanorc` where there is none) | nothing |
 
 A file of the same name that is already there is replaced: an
 `API.sublime-syntax`, an `api_completions.py` or an `API.sublime-commands` of
@@ -51,6 +54,12 @@ anything is sent. It differs in three places:
 
 The Vim syntax colours what a line is (method, URI, directive, body, comment,
 outfile) and marks no errors.
+
+The nano syntax follows the Vim one as far as it can. nano has only regular
+expressions, each painted over the ones before it, and most see one line at a
+time: a line in a string over several lines is told from a request, but a `#`
+with an odd number of quotes behind it is taken to stand in a string, and an
+include is coloured only when its name ends in `.api`.
 
 ## Completions
 
@@ -93,6 +102,7 @@ alone, and an editor offers what the client that is installed reads.
   completes as it does in any file.
 - Vim has no snippets, so a member is written with its value as it stands
   (`"include-nulls": true`) and an operator up to its parenthesis.
+- nano has no plugins, so nothing in it can ask: it gets no completions.
 
 ## Formatting
 
@@ -112,6 +122,7 @@ a file runs as it ran.
 | VS Code, Cursor | *Format Document*, and format on save when that is on | *CommerceOS API: Format, a line for each member* in the command palette |
 | Vim, Neovim | `:ApiFormat`; `gq` for the lines it is given (`gggqG` for the file) | `:ApiFormat!` |
 | Rider | *Reformat Code*, through the language server | not there |
+| nano | `ctrl+t ctrl+o`, its Formatter. Not on Windows, nor where the home directory has a blank in its path | not there |
 
 A key binding in Sublime Text:
 
@@ -149,8 +160,8 @@ LSP4IJ makes of it is seen in the IDE.
 
 ## Changing a grammar
 
-`sample.api` holds one line of every construct, the errors included. The three
-grammars follow one syntax, so a change to it is a change to all three.
+`sample.api` holds one line of every construct, the errors included. The four
+grammars follow one syntax, so a change to it is a change to all four.
 
 ```sh
 cargo test --test editors
@@ -184,6 +195,10 @@ The Vim syntax is held to `sample.api` too: where there is a `vim` on the
 check that every group the file names is one it defines. To look yourself,
 open `sample.api`, or ask for the group under the cursor:
 `:echo synIDattr(synID(line('.'), col('.'), 1), 'name')`.
+
+The nano syntax is held to `sample.api` by nano itself, where GNU nano and
+`python3` are on the `PATH`: the test runs it in a terminal of its own and
+reads the colours off the screen. Elsewhere that test is skipped.
 
 ## The extension outside the client
 

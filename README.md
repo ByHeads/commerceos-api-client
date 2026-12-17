@@ -252,7 +252,7 @@ GET /people~take(5) > /tmp/people.json
 The client installs highlighting for `.api` files in the editor you name:
 
 ```sh
-api --install-editor sublime    # or vscode, cursor, rider, vim, nvim
+api --install-editor sublime    # or vscode, cursor, rider, vim, nvim, nano
 ```
 
 It writes the grammar that belongs to this version of the client where the editor reads
@@ -407,7 +407,7 @@ Usage: api [OPTIONS] [METHOD] [URI] [BODY]
       --format <FILE>             Print FILE laid out one way: bodies indented, words a blank apart (- reads stdin); sends nothing
       --expand                    With --format: a line for each member of every object and array
       --lsp                       Serve an editor as a language server on stdin and stdout: completion and formatting; sends nothing
-      --install-editor <EDITOR>   Install .api highlighting, completions and formatting in sublime, vscode, cursor, rider, vim or nvim; sends nothing
+      --install-editor <EDITOR>   Install .api highlighting, completions and formatting in sublime, vscode, cursor, rider, vim, nvim or nano (no completions); sends nothing
       --export <EXTERNAL_ID>      Rewrite responses as seed data: keys dropped, a lone one kept as `key?` and EXTERNAL_ID
   -r, --raw                       No pretty-printing
   -i, --include-nulls             Include null values in the response
