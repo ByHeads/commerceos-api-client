@@ -1905,14 +1905,36 @@ api -sm params.json -m tooling.json seed.api   # tooling.json is only read
     of a `suggestion`: the path still holds nothing. One that was written
     and left the assertion failing is what the path holds by then, and is
     offered like any default over a value.
-  - **The default of a secret is not written**, and not filled in: a secret
-    is asked for. Neither is a default the server left out (it resolved to
-    nothing), a `null`, the mask, a directive the server sent back as
-    written, one the assertion itself rules out (`0` beside `"is not in":
-    [null, 0]`), and one of a path that was not compared or that no value
-    can be put at.
-  - **It is not saved to the parameters file**: that file holds what was
-    said for this environment.
+  - **What is no value is not written**, and not filled in: a default the
+    server left out (it resolved to nothing), a `null`, the mask, a
+    directive the server sent back as written, one the assertion itself
+    rules out (`0` beside `"is not in": [null, 0]`), and one of a path
+    that was not compared or that no value can be put at.
+  - **The default of a secret is written as any default is**: a key that
+    was generated. It is the mask in the log of its write, and dots where
+    the form fills it in.
+  - **A default that holds is saved to the parameters file**, the first
+    one, where `-m` names a file: it was written, and the assertion, sent
+    again, no longer fails on its path. So a value that was generated is
+    generated once: the next run writes the same one as a value of the
+    file, here and against another environment.
+    - It is saved as the value the server answered, not as the directive
+      that made it, by its path, as a value that is typed is saved.
+    - **With a terminal or without one**: a run in CI that writes a default
+      writes it to the file too. The line that says so is on stderr (`>
+      params.json (2 values)`), under the status of the assertion that
+      holds.
+    - A default that was refused, or that left its assertion failing, is
+      not saved.
+    - **A secret is saved under `--save-secrets` only**, as a secret that
+      is typed: without it the line counts it (`1 secret not saved, see
+      --save-secrets`), and the default is not written again where the
+      path holds it.
+    - From then on it is a value of the file: it is written wherever the
+      assertion fails on its path, whatever the path held, and a `default`
+      that is changed in the `.api` file does not reach an environment
+      whose file has the path. Take the member out of the file to have the
+      default again.
   - **The log says which write it was**, in a note under its status:
 
     ```
@@ -2245,8 +2267,8 @@ api -sm params.json -m tooling.json seed.api   # tooling.json is only read
     that day, and is what later runs write.
   - The line is on stderr, under `-s` too: a file of yours was written to.
     A file that can't be written to is a warning, and the run goes on.
-  - `-m` alone saves nowhere, and without a terminal nothing is typed, so
-    a run in CI never writes to the file.
+  - `-m` alone saves nowhere. Without a terminal nothing is typed: a run
+    in CI writes to the file only a default that it wrote and that holds.
 - **Without a terminal nothing is asked.** The file's values and the
   defaults are written, the assertion is sent once more, and what it answers
   then is the answer. `-m` without a file writes the defaults there, and
@@ -2761,6 +2783,9 @@ Run it: `api -s workshop.api`.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file and the defaults of the assertions are written, and what the assertion answers after that stands. Give every other value in the file, and run with `-f` so that a value that is missing stops the run.
 - **A `default` beside `"is not in": ["Pending"]`** → the assertion fails on a value that is there, and the default is not written over it: `warning: the default of … was not written: the path holds a value`, and the `409` stands. Beside a `default`, name only what the path holds when it holds nothing: `null`, `0`, `""`, `[]` or `{}`.
 - **A `default` of `true` for a switch that reads `false`** → not written: `false` is a value somebody may have set. Give the value in the parameters file.
+- **A parameters file that changed in CI** → a default that the run wrote, and that holds, is saved to the first parameters file, with a terminal or without one (`> params.json (1 value)`). Give CI a file it may write to and that is kept, or the next run against another environment generates another value.
+- **A `default` that was changed and is not written** → the parameters file has a value for its path, saved when an earlier run wrote the default, and a value of the file comes first. Take the member out of the file.
+- **Expecting a generated secret in the parameters file** → the default of a secret is written, and saved only under `--save-secrets`. Without it stderr says `1 secret not saved, see --save-secrets`, and another environment gets a key of its own.
 - **A `default` in a file run without `-m`** → nothing writes it: the run stops at the `409` under `-f`, or carries on past it. A file whose assertions carry defaults is run with `-m`.
 - **A `default` that is asked for in the form although it was written** → it was refused, or its assertion still fails with it (`written, and it is still not as asserted`). Or the server answered none: it is from before the key, or the default resolved to nothing.
 - **Enter through the form of `-m` with suggestions filled in** → each is written as its field is confirmed. Empty a field (`ctrl+u`) to leave its value as it is.
@@ -2823,8 +2848,9 @@ Run it: `api -s workshop.api`.
 - Add `-f` (`-sf`) so a failed request stops the batch: check the exit code, and on failure read the error body from the end of stdout (everything after the last `└─HTTP/1.1 …` line; it is usually several lines of JSON). Without it a batch exits 0 however many plain requests failed.
 - Open a file with a [describe block](#describe-block) (`title`, `description`, `docsLink`) so a tool or a person can tell what it does; read one with `api --describe file.api`, which sends nothing.
 - At the form of `-m` with values that should have been set, don't type them one by one: paste the parameters, the whole file or more than one of them in a list, and each field takes its own.
+- For a value that is generated and must be the same everywhere (a key that two environments share), give its assertion a `default` that generates it and run every environment with the same parameters file, `--save-secrets` beside it where the value is a secret: the first run generates and saves it, and the others write what the file has.
 - A parameters file need not be written by hand: `touch params.json` and one run of `api -sm params.json file.api` at a terminal saves what is typed in the form to it.
-- To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing. A value with a sensible default need not be in that file: give its assertion a `default`, and name the path in the file only where an environment wants another value. One or two values need no file: `api -sf file.api -m '{ "api/v1/…/name": "Johnny" }'`, also beside a file, whose value for the same path it comes before.
+- To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing. A value with a sensible default need not be in that file: give its assertion a `default`, and name the path in the file only where an environment wants another value. The run saves the default it wrote to the file, so the file then says what the environment got. One or two values need no file: `api -sf file.api -m '{ "api/v1/…/name": "Johnny" }'`, also beside a file, whose value for the same path it comes before.
 - A tool that runs a file for a person hands its own values over in a parameters file behind the person's: `api -sm params.json -m tool.json file.api`. The person's file wins where it has a value, what they type is saved to it, and the tool's file is never written to.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.

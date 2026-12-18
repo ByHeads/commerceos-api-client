@@ -14127,8 +14127,8 @@ fn log_lines(stdout: &str) -> Vec<&str> {
 
 /// A path the parameters file has no value for gets the `default` its failed
 /// assertion answers: written without asking, with no terminal, and said to
-/// be a default under its write. A value of the file comes first, and
-/// nothing is saved to the file.
+/// be a default under its write. A value of the file comes first, and a
+/// default that holds is saved to the file.
 #[test]
 fn param_mode_writes_the_default_of_an_assertion() {
     let server = RecordingServer::start();
@@ -14167,11 +14167,16 @@ fn param_mode_writes_the_default_of_an_assertion() {
     let write = lines.iter().position(|line| *line == "PUT api/v1/param/typed/n2 1000000").unwrap();
     assert!(lines[write + 1].starts_with("└─HTTP/1.1 200 OK") && lines[write + 2] == "↳ default", "{}", ran.stdout);
     assert_eq!(ran.stdout.matches("409").count(), 0, "{}", ran.stdout);
-    // The failure said the type of each path: the API was not asked. And
-    // nothing was saved: the file holds what the tenant said.
+    // The failure said the type of each path: the API was not asked. The
+    // defaults that hold are saved, a directive as the value it answered,
+    // and the file keeps the value it had.
     assert!(server.described().is_empty(), "{:?}", server.described());
-    assert_eq!(std::fs::read_to_string(d.join("params.json")).unwrap(), file);
-    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("params.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"api/v1/param/typed/n1": 500000, "api/v1/param/typed/n2": 1000000, "api/v1/param/typed/site": "pbx"})
+    );
+    assert_eq!(ran.stderr, "> params.json (2 values)\n");
 
     // `-m` alone, with no file and no terminal: every path gets its default.
     let server = RecordingServer::start();
@@ -14243,15 +14248,12 @@ fn param_mode_does_not_write_a_default_over_a_value_of_its_file() {
 }
 
 /// What is no value to write unasked is not written: the default of a
-/// secret, whether the failure says its type or the API does, a default
-/// that resolved to nothing, a directive the server did not read, and the
-/// default of a path that was not compared.
+/// secret that is set, a default that resolved to nothing, a directive the
+/// server did not read, and the default of a path that was not compared.
 #[test]
 fn param_mode_writes_no_default_that_is_not_a_value_to_write() {
     for (path, default, asked) in [
-        ("param/typed/hidden", r#""hunter2""#, None),
-        ("param/x/hidden", r#""hunter2""#, Some("/param/x/hidden")),
-        ("param/secret", r#""hunter2""#, None),
+        ("param/secret", r#""hunter2""#, None::<&str>),
         ("param/typed/plain", r#"{"@resolveValue":"api/v1/cfg/nothing"}"#, None),
         ("param/typed/plain", r#"{"@value":5,"@if":"false"}"#, None),
         ("param/typed/plain", "null", None),
@@ -14279,6 +14281,99 @@ fn param_mode_writes_no_default_that_is_not_a_value_to_write() {
     let ran = run_in(&server, d, &["-s", "-m", "p.api"]);
     assert_eq!(ran.sent, [asserted, "PUT /param/x/plain \"seen\"", asserted], "{}", ran.stdout);
     assert_eq!(server.described(), ["/param/x/plain"]);
+}
+
+/// A default that holds is saved to the first parameters file, with no
+/// terminal too, so that the next run writes the same value: here and
+/// against another environment. One that is refused, or that leaves its
+/// assertion failing, is not saved. A file that is only read is not written
+/// to, and with no file nothing is saved.
+#[test]
+fn param_mode_saves_a_default_that_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let read = |name: &str| std::fs::read_to_string(d.join(name)).unwrap();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/typed/held":{"is not":null,"default":"k-1"},"#,
+        r#""api/v1/param/typed/stuck":{"is not":null,"default":5},"#,
+        r#""api/v1/param/typed/refused":{"is not":null,"default":6}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    std::fs::write(d.join("params.json"), "").unwrap();
+    std::fs::write(d.join("tool.json"), "{}").unwrap();
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-s", "-m", "params.json", "-m", "tool.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.sent,
+        [asserted, "PUT /param/typed/held \"k-1\"", "PUT /param/typed/stuck 5", "PUT /param/typed/refused 6", asserted]
+    );
+    // The one that holds is saved, and said. The others are not.
+    let saved: serde_json::Value = serde_json::from_str(&read("params.json")).unwrap();
+    assert_eq!(saved, serde_json::json!({"api/v1/param/typed/held": "k-1"}));
+    assert_eq!(ran.stderr, "> params.json (1 value)\n");
+    assert_eq!(read("tool.json"), "{}");
+
+    // The next run, against an environment that holds nothing: the file's
+    // value is written, as a value of the file, and no default is.
+    let one = r#"PUT /assert {"api/v1/param/typed/held":{"is not":null,"default":"k-2"}}"#;
+    std::fs::write(d.join("one.api"), format!("{one}\n")).unwrap();
+    let before = read("params.json");
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-sf", "-m", "params.json", "one.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.sent, [one, "PUT /param/typed/held \"k-1\"", one]);
+    assert!(!ran.stdout.contains("↳ default") && ran.stderr.is_empty(), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(read("params.json"), before);
+
+    // A file that is only read gets nothing, and neither does a run whose
+    // parameters are on the command line or that has none.
+    for args in [&["-sf", "-m", r#"{"api/v1/param/other":1}"#, "-m", "tool.json", "one.api"][..], &["-sf", "-m", "one.api"]] {
+        let server = RecordingServer::start();
+        let ran = run_in(&server, d, args);
+        assert_eq!(ran.sent, [one, "PUT /param/typed/held \"k-2\"", one], "{args:?}");
+    }
+    // (`-m '{…}' -m tool.json`: tool.json is the first file there, and is saved to.)
+    let tool: serde_json::Value = serde_json::from_str(&read("tool.json")).unwrap();
+    assert_eq!(tool, serde_json::json!({"api/v1/param/typed/held": "k-2"}));
+}
+
+/// The default of a secret is written as any default is, where the path
+/// holds nothing: a key that was generated. It is the mask in the log, and
+/// is saved to the parameters file under `--save-secrets` only. Whether the
+/// failure says the type or the API does.
+#[test]
+fn param_mode_writes_the_default_of_a_secret() {
+    for (path, asked) in [("param/typed/hidden", None), ("param/x/hidden", Some("/param/x/hidden"))] {
+        for save in [false, true] {
+            let server = RecordingServer::start();
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            // The default is generated: what the selector answers, `pbx`.
+            let asserted = format!(r#"PUT /assert {{"api/v1/{path}":{{"is not":null,"default":{{"@resolveValue":"api/v1/cfg/chain"}}}}}}"#);
+            std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+            std::fs::write(d.join("params.json"), "{}").unwrap();
+            let mut args = vec!["-sf", "-m", "params.json", "p.api"];
+            if save {
+                args.insert(1, "--save-secrets");
+            }
+            let ran = run_in(&server, d, &args);
+            assert_eq!(ran.code, Some(0), "{path} {save}: {}\n{}", ran.stdout, ran.stderr);
+            // The server got the value, and the log has the mask.
+            assert_eq!(ran.sent, [asserted.clone(), format!("PUT /{path} \"pbx\""), asserted.clone()], "{path} {save}");
+            assert!(ran.stdout.contains(&format!("PUT api/v1/{path} \"********\"\n└─HTTP/1.1 200 OK")), "{path}: {}", ran.stdout);
+            assert!(ran.stdout.contains("↳ default") && !ran.stdout.contains("pbx") && !ran.stderr.contains("pbx"), "{}\n{}", ran.stdout, ran.stderr);
+            assert_eq!(server.described(), asked.into_iter().collect::<Vec<_>>(), "{path}");
+            let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("params.json")).unwrap()).unwrap();
+            if save {
+                assert_eq!(file, serde_json::json!({ format!("api/v1/{path}"): "pbx" }), "{path}");
+                assert_eq!(ran.stderr, "> params.json (1 value)\n", "{path}");
+            } else {
+                assert_eq!(file, serde_json::json!({}), "{path}");
+                assert_eq!(ran.stderr, "> params.json (1 secret not saved, see --save-secrets)\n", "{path}");
+            }
+        }
+    }
 }
 
 /// At a terminal a default is written without asking too. One that does not

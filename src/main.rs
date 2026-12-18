@@ -699,15 +699,16 @@ struct Args {
     /// Parameter mode: ask for the values of the paths a `PUT /assert` fails
     /// on, write them and assert again, until it holds. FILE (a .json file of
     /// path: value) gives values that are written without asking, and what
-    /// is typed is saved to it. JSON is such an object on the command line
+    /// is typed, and a default that was written, is saved to it. JSON is such an object on the command line
     /// (`-m '{"api/v1/…": 1}'`); -m may be given several times: what is typed
     /// is saved to the first FILE, and the others are only read, for the
     /// paths the files in front of them have no value for
     #[arg(short = 'm', long = "param", value_name = "FILE|JSON", num_args = 0..=1, default_missing_value = "")]
     param: Vec<String>,
 
-    /// With -m FILE: save a secret that is typed to the parameters file too,
-    /// in plain text. Without it a secret is asked for on every run
+    /// With -m FILE: save a secret that is typed, or that a default wrote,
+    /// to the parameters file too, in plain text. Without it a secret is
+    /// asked for on every run
     #[arg(long = "save-secrets")]
     save_secrets: bool,
 
@@ -15863,12 +15864,17 @@ struct ParamMode {
     /// The first parameters file as it was named, where there is one: a
     /// value that is typed and taken is saved there.
     file: String,
-    /// `--save-secrets`: a secret that is typed is saved too.
+    /// `--save-secrets`: a secret that is typed, or a default's, is saved too.
     save_secrets: bool,
     /// What was done to a path since its `PUT /assert` first failed.
     notes: HashMap<String, ParamNote>,
     /// How many times that `PUT /assert` was sent again.
     round: usize,
+    /// The defaults that were written and taken since that `PUT /assert`
+    /// was last sent, each by the path of the value itself, with whether it
+    /// is a secret: one is saved when the assertion no longer fails on it.
+    /// See `settle_defaults`.
+    pending: Vec<(String, Value, bool)>,
 }
 
 /// What a round did to a path.
@@ -16479,7 +16485,7 @@ struct ParamRow {
     /// The value the assertion says the path gets where nobody says another
     /// (`default`, as its failure answers it): it is written without asking
     /// to a path the parameters file has no value for, where the path held
-    /// nothing (`default_to_write`). None for a secret, which is asked for.
+    /// nothing (`default_to_write`). A secret has one as any value has.
     default: Option<Value>,
     /// The pattern the value is to match, where the assertion as written
     /// says so: `"is": { "@resolveValue": "$this/!!<pattern>" }`.
@@ -16812,14 +16818,6 @@ impl ParamRow {
     fn typed_as(&mut self, kind: &str) {
         let lower = kind.to_ascii_lowercase();
         self.secret |= is_secret_type(kind);
-        // A secret is asked for: its default is neither written nor filled in.
-        if self.secret {
-            if let Some(at) = self.default.take().and_then(|default| self.suggestions.iter().position(|of| *of == default)) {
-                self.suggestions.remove(at);
-                (self.picked, self.text) = (None, String::new());
-                self.fill_in();
-            }
-        }
         // A text, or one of a few: the literals of an enum are strings.
         let literals = type_alternatives(kind);
         // A list of texts is no text: it is typed as the JSON array it is.
@@ -17104,8 +17102,6 @@ fn failed_parameters(body: &str) -> Option<Vec<ParamRow>> {
         // nothing: it is what is filled in where it was refused and its path
         // is asked for after all. Where the path holds a value the default
         // is not written, and is offered behind what the assertion suggests.
-        // The default of a secret is neither: a secret is asked for.
-        let default = default.filter(|_| !secret);
         if row.was_empty() {
             row.offer(default.clone());
             row.offer(suggested);
@@ -17488,6 +17484,10 @@ fn answer_failed_assertion(
     }
     let api_path = config.api_path.clone();
     let resolved = |path: &str| resolve_request_path(&api_path, path);
+    // The defaults that were written for it: one it no longer fails on
+    // holds, and is saved.
+    let failing: Vec<String> = rows.iter().flat_map(|row| [resolved(&row.path), resolved(&row.value_path())]).collect();
+    settle_defaults(&mut mode, &failing, &api_path);
     let mut given: Vec<(usize, Value)> = Vec::new();
     // The rows of `given` whose value is the default of their assertion.
     let mut defaulted: Vec<usize> = Vec::new();
@@ -17525,9 +17525,6 @@ fn answer_failed_assertion(
     config.param = Some(mode);
     let untyped: Vec<usize> = given.iter().map(|(at, _)| *at).filter(|at| !rows[*at].secret && rows[*at].kind.is_none()).collect();
     describe_parameters(config, &mut rows, &untyped);
-    // A path that turned out to be a secret is asked for: its default is
-    // not written.
-    given.retain(|(at, _)| !defaulted.contains(at) || rows[*at].default.is_some());
     let mut asked: Vec<String> = untyped.iter().map(|at| rows[*at].value_path()).collect();
     for (at, value) in &given {
         let row = &mut rows[*at];
@@ -17537,6 +17534,10 @@ fn answer_failed_assertion(
         }
     }
     mode = config.param.take().unwrap_or_default();
+    // A default is saved to the parameters file once it holds: by the path
+    // of the value itself, with whether it is a secret.
+    let mut defaults: Vec<(String, Value, bool)> =
+        given.iter().filter(|(at, _)| defaulted.contains(at)).map(|(at, value)| (rows[*at].value_path(), value.clone(), rows[*at].holds_secret(value))).collect();
     let defaulted: Vec<String> = defaulted.iter().map(|at| rows[*at].value_path()).collect();
     let mut writes = param_writes(given.into_iter().map(|(at, value)| (&rows[at], value)).collect());
     for write in &mut writes {
@@ -17651,6 +17652,10 @@ fn answer_failed_assertion(
     typed_values.retain(|(path, _, _)| taken.contains(path));
     save_parameters(&mut mode, &mut saved, typed_values, &api_path);
     say_saved(&mode, &saved);
+    // A default that was taken is saved when the assertion, sent again, no
+    // longer fails on its path: what it answers says so.
+    defaults.retain(|(path, _, _)| !of_form && taken.contains(path));
+    mode.pending = defaults;
 
     // The assertion again. It is logged with what it answers now, or not
     // yet, where that is asked about once more.
@@ -17662,8 +17667,28 @@ fn answer_failed_assertion(
     let outcome = run_non_interactive(config, method, uri, body);
     if let Some(mode) = config.param.as_mut() {
         mode.round = round - 1;
+        // An answer that said nothing of the defaults (a `400`) saves none.
+        mode.pending.clear();
     }
     Some(outcome)
+}
+
+/// Save the defaults that were written since the `PUT /assert` they are of
+/// was last sent, now that it has answered: each that it does not fail on
+/// (`failing`, as `resolve_request_path` reads a path) holds, and is a value
+/// of the first parameters file from here on, so that the next run, here or
+/// against another environment, writes the same one. A default that is a
+/// secret is saved under `--save-secrets` only. What was saved is said, as
+/// for a value that was typed.
+fn settle_defaults(mode: &mut ParamMode, failing: &[String], api_path: &str) {
+    let held: Vec<(String, Value, bool)> =
+        std::mem::take(&mut mode.pending).into_iter().filter(|(path, _, _)| !failing.contains(&resolve_request_path(api_path, path))).collect();
+    if mode.file.is_empty() || held.is_empty() {
+        return;
+    }
+    let mut saved = Saved::default();
+    save_parameters(mode, &mut saved, held, api_path);
+    say_saved(mode, &saved);
 }
 
 /// What was saved to the parameters file for one failed assertion, to be
@@ -18740,6 +18765,15 @@ fn run_non_interactive(config: &mut Config, method: &str, uri: &str, body: &str)
     if config.quiet || config.check_only {
         config.last_response = Some((status.as_u16(), body_text));
         return outcome;
+    }
+
+    // `-m`: a `PUT /assert` that holds after defaults were written for it.
+    // They hold too, and are saved to the parameters file.
+    if status.is_success() && method.eq_ignore_ascii_case("PUT") && is_assert_uri(&config.api_path, actual_uri) {
+        let api_path = config.api_path.clone();
+        if let Some(mode) = config.param.as_mut().filter(|mode| !mode.pending.is_empty()) {
+            settle_defaults(mode, &[], &api_path);
+        }
     }
 
     // `-m`: a failed `PUT /assert` is answered by setting what it fails on,
@@ -42803,8 +42837,8 @@ PUT /flags/open true   > /tmp/f.json
     /// is written unasked. It is the first that is filled in, in front of
     /// what is suggested. What is no value to write is no default: a `null`,
     /// the mask, a directive the server did not read, what the assertion
-    /// itself rules out, and the default of a secret or of a path that was
-    /// not compared.
+    /// itself rules out, and the default of a path that was not compared.
+    /// A secret has a default as any value has: a key that was generated.
     #[test]
     fn failed_parameters_reads_the_default_a_failure_says() {
         let rows = failed_parameters(
@@ -42835,12 +42869,15 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!(row("list").default, Some(json!(["a", "b"])));
         assert_eq!(row("list").value(), Some(json!(["a", "b"])));
         assert_eq!(row("untyped").default, Some(json!({"identifiers": {"currencyCode": "SEK"}})));
-        for none in ["none", "masked", "unread", "excluded", "key", "set", "gone"] {
+        for none in ["none", "masked", "unread", "excluded", "gone"] {
             assert_eq!(row(none).default, None, "{none}");
         }
-        // Nothing of a secret's default is filled in.
-        assert!(row("key").secret && row("key").text.is_empty() && row("key").suggestions.is_empty());
+        // The default of a secret is one to write where the path held
+        // nothing, and is not written over a secret that is there.
+        assert!(row("key").secret && row("key").text == "hunter2");
+        assert_eq!(row("key").default_to_write(), Some(&json!("hunter2")));
         assert!(row("set").secret && row("set").text.is_empty());
+        assert!(row("set").default_withheld() && row("set").default_to_write().is_none());
         // A path no value can be put at has a default nobody writes.
         assert!(!row("~count").is_asked());
 
@@ -42885,8 +42922,8 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!((rows[0].text.as_str(), rows[0].picked, rows[0].default_withheld()), ("", None, true));
 
         // A type that is learned later (`~metadata`, for a server from
-        // before a failure said it) takes the default of a secret away too,
-        // and leaves what else was offered.
+        // before a failure said it) leaves a secret its default, and what
+        // else was offered.
         let mut rows = failed_parameters(
             r#"{"@type":"failed assertion","failures":{
                 "api/v1/c/late":{"was":null,"expected":{"is not":null},"default":"d","suggestions":["d","s"]}}}"#,
@@ -42894,8 +42931,9 @@ PUT /flags/open true   > /tmp/f.json
         .unwrap();
         assert_eq!((rows[0].default.clone(), rows[0].text.as_str()), (Some(json!("d")), "d"));
         rows[0].typed_as("secret?");
-        assert_eq!(rows[0].default, None);
-        assert_eq!(rows[0].suggestions, [json!("s")]);
+        assert!(rows[0].secret);
+        assert_eq!(rows[0].default_to_write(), Some(&json!("d")));
+        assert_eq!(rows[0].suggestions, [json!("d"), json!("s")]);
     }
 
     /// A failed assertion says the type of its path, and of the members of
