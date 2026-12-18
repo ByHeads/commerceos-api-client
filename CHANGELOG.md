@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.5.10
 
 - **`-m` takes several parameters files, and saves to the first.** `api -sm params.json -m tooling.json seed.api` was an error (`-m takes one parameters file`). Each file stands behind a `-m` of its own, and a path gets the value of the first file that has one, behind what a `-m '{…}'` says for it: a file behind the first is a backup, for the paths no file in front of it has a value for. It is for values that come from somewhere else, as from a tool that runs the client, beside the file a person fills in. Only the first file is written to: what is typed in the form is saved there, also over the value of another file, and a value that is found wrong is taken out of it alone. Every file is read before anything is sent, so one that is not there or is no parameters stops the run.
 
