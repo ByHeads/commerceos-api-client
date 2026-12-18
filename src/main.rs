@@ -700,7 +700,9 @@ struct Args {
     /// on, write them and assert again, until it holds. FILE (a .json file of
     /// path: value) gives values that are written without asking, and what
     /// is typed is saved to it. JSON is such an object on the command line
-    /// (`-m '{"api/v1/…": 1}'`); -m may be given several times
+    /// (`-m '{"api/v1/…": 1}'`); -m may be given several times: what is typed
+    /// is saved to the first FILE, and the others are only read, for the
+    /// paths the files in front of them have no value for
     #[arg(short = 'm', long = "param", value_name = "FILE|JSON", num_args = 0..=1, default_missing_value = "")]
     param: Vec<String>,
 
@@ -15845,15 +15847,21 @@ fn local_write_failed(config: &Config) -> RequestOutcome {
 // `-m`, `--param [FILE]`: parameter mode
 // ---------------------------------------------------------------------------
 
-/// What `-m` has to go by: the values of its parameters file, and what the
+/// What `-m` has to go by: the values of its parameters files, and what the
 /// rounds so far did to the paths of the assertion that is being answered.
 #[derive(Clone, Default)]
 struct ParamMode {
-    /// The parameters file: a path, as `resolve_request_path` reads it, and
-    /// the value to write there when an assertion fails on it.
+    /// What the command line said (`-m '{…}'`): a path, as
+    /// `resolve_request_path` reads it, and the value to write there when
+    /// an assertion fails on it. It comes before what a file says.
+    said: Vec<(String, Value)>,
+    /// The same of the first parameters file, the one that is saved to.
     defaults: Vec<(String, Value)>,
-    /// The parameters file as it was named, where there is one: a value
-    /// that is typed and taken is saved there.
+    /// The same of the parameters files behind the first, which are only
+    /// read: each has the paths that no file in front of it has.
+    backups: Vec<(String, Value)>,
+    /// The first parameters file as it was named, where there is one: a
+    /// value that is typed and taken is saved there.
     file: String,
     /// `--save-secrets`: a secret that is typed is saved too.
     save_secrets: bool,
@@ -15877,25 +15885,30 @@ enum ParamNote {
 
 impl ParamMode {
     /// What every `-m` of the command line gave: nothing (the word is
-    /// empty), the parameters file (`params.json`, `@params.json`) or
-    /// parameters written there (`{…}`, `[{…}, …]`). There is one file at
-    /// most. A value that is written on the command line comes before the
-    /// file's for its path, wherever it stands, and of two that are written
-    /// there the later one counts. It is not saved to the file.
+    /// empty), a parameters file (`params.json`, `@params.json`) or
+    /// parameters written there (`{…}`, `[{…}, …]`). A value that is
+    /// written on the command line comes before a file's for its path,
+    /// wherever it stands, and of two that are written there the later one
+    /// counts. Of two files the earlier one counts, and the first of them
+    /// is the one that is saved to: the others are only read.
     fn given(words: &[String], api_path: &str) -> Result<ParamMode, String> {
         let (inline, files): (Vec<&str>, Vec<&str>) =
             words.iter().map(String::as_str).filter(|word| !word.is_empty()).partition(|word| inline_parameters(word));
-        let files: Vec<&str> = files.into_iter().map(|file| file.strip_prefix('@').unwrap_or(file)).collect();
-        if let [first, second, ..] = files[..] {
-            return Err(format!("-m takes one parameters file, and {} and {} were given", first, second));
+        let mut files = files.into_iter().map(|file| file.strip_prefix('@').unwrap_or(file));
+        let mut mode = ParamMode::read(files.next().unwrap_or_default(), api_path)?;
+        for file in files {
+            for (path, value) in ParamMode::read(file, api_path)?.defaults {
+                if !mode.backups.iter().any(|(named, _)| *named == path) {
+                    mode.backups.push((path, value));
+                }
+            }
         }
-        let mut mode = ParamMode::read(files.first().copied().unwrap_or_default(), api_path)?;
         for text in inline {
             let refused = |what: &str| format!("the parameters of -m: {}", what);
             let json = normalize_request_text(text).map_err(|e| refused(&e))?;
             for (path, value) in parameter_values(&json, api_path).map_err(|e| refused(&e))? {
-                mode.defaults.retain(|(named, _)| *named != path);
-                mode.defaults.push((path, value));
+                mode.said.retain(|(named, _)| *named != path);
+                mode.said.push((path, value));
             }
         }
         Ok(mode)
@@ -15913,25 +15926,28 @@ impl ParamMode {
     }
 
     /// Save `values` (each by the path of the value itself, as the
-    /// assertion writes it) to the parameters file, and have them as its
-    /// values from here on. The file keeps what it holds: see
-    /// `params_text_with`.
+    /// assertion writes it) to the first parameters file, and have them as
+    /// its values from here on, in front of what the command line said for
+    /// their paths. The file keeps what it holds: see `params_text_with`.
     fn save(&mut self, values: &[(String, Value)], api_path: &str) -> Result<(), String> {
         self.rewrite(|text| Some((params_text_with(text, values, api_path)?, true)))?;
         for (path, value) in values {
             let path = resolve_request_path(api_path, path);
+            self.said.retain(|(named, _)| *named != path);
             self.defaults.retain(|(named, _)| *named != path);
             self.defaults.push((path, value.clone()));
         }
         Ok(())
     }
 
-    /// Take the value of `path` out of the parameters file, and no longer
-    /// have it as one of its values: it was found wrong. Whether the file
-    /// had one.
+    /// Take the value of `path` out of the first parameters file, and no
+    /// longer have it as one of its values, nor as one the command line
+    /// said: it was found wrong. Whether the file had one. A file that is
+    /// only read keeps its value, here and on disk.
     fn remove(&mut self, path: &str, api_path: &str) -> Result<bool, String> {
         let had = self.rewrite(|text| params_text_without(text, path, api_path))?;
         let path = resolve_request_path(api_path, path);
+        self.said.retain(|(named, _)| *named != path);
         self.defaults.retain(|(named, _)| *named != path);
         Ok(had)
     }
@@ -15955,8 +15971,17 @@ impl ParamMode {
         Ok(did)
     }
 
+    /// The value to write to `path`: what the command line said, else what
+    /// the first file has, else what the first of the others that names it
+    /// has.
     fn default_for(&self, path: &str) -> Option<&Value> {
-        self.defaults.iter().find(|(named, _)| named == path).map(|(_, value)| value)
+        [&self.said, &self.defaults, &self.backups].into_iter().flatten().find(|(named, _)| named == path).map(|(_, value)| value)
+    }
+
+    /// Whether the first parameters file, the one that is saved to, has a
+    /// value for `path`.
+    fn file_has(&self, path: &str) -> bool {
+        self.defaults.iter().any(|(named, _)| named == path)
     }
 }
 
@@ -17671,7 +17696,7 @@ fn save_parameters(mode: &mut ParamMode, saved: &mut Saved, typed: Vec<(String, 
         return;
     }
     let paths: Vec<String> = values.iter().map(|(path, _)| resolve_request_path(api_path, path)).collect();
-    let had: Vec<String> = paths.iter().filter(|path| mode.default_for(path).is_some()).cloned().collect();
+    let had: Vec<String> = paths.iter().filter(|path| mode.file_has(path)).cloned().collect();
     match mode.save(&values, api_path) {
         Ok(()) => {
             for path in paths {
@@ -43515,13 +43540,12 @@ PUT /flags/open true   > /tmp/f.json
         // A `null` there is no value, and leaves the file's.
         assert_eq!(given(&[path, r#"{"api/v1/a/b": null}"#]).unwrap().default_for("/api/v1/a/b"), Some(&json!(1)));
         // `-m` alone, any number of times, has no values.
-        assert!(given(&["", ""]).unwrap().defaults.is_empty());
+        assert!(given(&["", ""]).unwrap().default_for("/api/v1/a/b").is_none());
 
         // The file is the one file: its values are not changed by a save
         // of what the command line said.
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{ "api/v1/a/b": 1, "api/v1/a/c": 2 }"#);
 
-        assert_eq!(given(&["a.json", "@b.json"]).err().unwrap(), "-m takes one parameters file, and a.json and b.json were given");
         assert!(given(&["{,}"]).err().unwrap().starts_with("the parameters of -m: "));
         assert_eq!(given(&[r#"{"a": [1}"#]).err().unwrap(), "the parameters of -m: unclosed body (depth 1)");
         assert_eq!(given(&[r#"{"/a/b": 1}"#]).err().unwrap(), "the parameters of -m: \"/a/b\" is not a path from api/");
@@ -43530,6 +43554,66 @@ PUT /flags/open true   > /tmp/f.json
         for (word, names) in [("{}", true), (" {\"a\":1}", true), ("[{}]", true), (" [ {\"a\":1}]", true), ("[]", true), ("@p.txt", true), ("P.JSON", true), ("seed.api", false), ("PUT", false), ("[1]", false)] {
             assert_eq!(names_parameters(word), names, "{word}");
         }
+    }
+
+    #[test]
+    fn the_first_parameters_file_is_saved_to_and_the_others_are_only_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            fs::write(&file, text).unwrap();
+            file.to_str().unwrap().to_string()
+        };
+        let own = file("own.json", "{\n  \"api/v1/a/b\": 1,\n  \"api/v1/a/n\": null\n}\n");
+        let tool = file("tool.json", r#"{ "api/v1/a/b": 20, "api/v1/a/c": 20, "api/v1/a/n": 20, "api/v1/a/s": 20 }"#);
+        let last = file("last.json", r#"[{ "api/v1/a/c": 30, "api/v1/a/d": 31 }, { "api/v1/a/d": 30 }]"#);
+        let given = |words: &[&str]| ParamMode::given(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>(), "/api/v1");
+        let value = |mode: &ParamMode, path: &str| mode.default_for(&format!("/api/v1/a/{path}")).cloned();
+
+        // The earlier file counts for a path two of them name, and a `null`
+        // is no value: the next file's is taken. In one file that is a list
+        // the later object still counts.
+        let at = format!("@{}", tool);
+        let mut mode = given(&[&own, r#"{"api/v1/a/s": 0}"#, &at, "", &last]).unwrap();
+        assert_eq!(mode.file, own);
+        for (path, is) in [("b", json!(1)), ("c", json!(20)), ("n", json!(20)), ("d", json!(30)), ("s", json!(0))] {
+            assert_eq!(value(&mode, path), Some(is), "{path}");
+        }
+        assert_eq!(value(&mode, "z"), None);
+        // The order of the files is the order they are given in.
+        assert_eq!(value(&given(&[&last, &tool, &own]).unwrap(), "c"), Some(json!(30)));
+        assert_eq!(given(&[&last, &tool, &own]).unwrap().file, last);
+
+        // What is typed over a value of another file is saved to the first,
+        // which did not have it, and counts from then on.
+        let mut saved = Saved::default();
+        let typed = |path: &str, value: Value| vec![(path.to_string(), value, false)];
+        save_parameters(&mut mode, &mut saved, typed("api/v1/a/c", json!(2)), "/api/v1");
+        assert_eq!(fs::read_to_string(&own).unwrap(), "{\n  \"api/v1/a/b\": 1,\n  \"api/v1/a/n\": null,\n  \"api/v1/a/c\": 2\n}\n");
+        assert_eq!((value(&mode, "c"), saved.values.len(), saved.had.len()), (Some(json!(2)), 1, 0));
+        // Found wrong, it is taken out of the first file, as a value that
+        // was neither saved nor removed, and the other file's is back.
+        unsave_parameter(&mut mode, &mut saved, "api/v1/a/c", "/api/v1");
+        assert_eq!(fs::read_to_string(&own).unwrap(), "{\n  \"api/v1/a/b\": 1,\n  \"api/v1/a/n\": null\n}\n");
+        assert_eq!((value(&mode, "c"), saved.values.len(), saved.removed.len()), (Some(json!(20)), 0, 0));
+        // A value that only another file has is not removed from it.
+        unsave_parameter(&mut mode, &mut saved, "api/v1/a/d", "/api/v1");
+        assert_eq!((value(&mode, "d"), saved.removed.len(), saved.failed.is_none()), (Some(json!(30)), 0, true));
+        // The first file's own value goes, and the other file's is next.
+        unsave_parameter(&mut mode, &mut saved, "api/v1/a/b", "/api/v1");
+        assert_eq!((value(&mode, "b"), saved.removed.len()), (Some(json!(20)), 1));
+        // What is typed over what the command line said counts too.
+        save_parameters(&mut mode, &mut saved, typed("api/v1/a/s", json!(5)), "/api/v1");
+        assert_eq!(value(&mode, "s"), Some(json!(5)));
+        // Nothing was written to the files that are only read.
+        assert_eq!(fs::read_to_string(&tool).unwrap(), r#"{ "api/v1/a/b": 20, "api/v1/a/c": 20, "api/v1/a/n": 20, "api/v1/a/s": 20 }"#);
+        assert_eq!(fs::read_to_string(&last).unwrap(), r#"[{ "api/v1/a/c": 30, "api/v1/a/d": 31 }, { "api/v1/a/d": 30 }]"#);
+
+        // A file behind the first is read as the first is: one that is not
+        // there, or is no parameters, stops the run.
+        assert!(given(&[&own, "/nowhere/p.json"]).is_err());
+        let bad = file("bad.json", r#"{ "/a/b": 1 }"#);
+        assert_eq!(given(&[&own, &bad]).err().unwrap(), format!("parameters file {}: \"/a/b\" is not a path from api/", bad));
     }
 
     #[test]

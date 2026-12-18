@@ -1776,6 +1776,7 @@ api -sm params.json seed.api          # write the file's values, ask for the res
 api -sf --param params.json seed.api  # in CI: the file's values, then -f decides
 api -m params.json PUT /assert @asserts.json
 api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
+api -sm params.json -m tooling.json seed.api   # tooling.json is only read
 ```
 
 - **It is for a `PUT /assert` that answers `409 failed assertion`**: on a
@@ -1821,20 +1822,49 @@ api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
     string escaped), and its values are a file's values: each is written
     only to a path an assertion fails on, once, without asking, in front of
     a `default`, and a secret among them is the mask in the log.
-  - **`-m` may be given several times**: with one parameters file at most,
-    and any number of objects. Two files are an error (`-m takes one
-    parameters file, and a.json and b.json were given`).
-  - **What the command line says comes before the file** for the same
-    path, wherever the two stand, and of two objects the later one counts.
+  - **`-m` may be given several times**, with any number of objects and
+    of files (below).
+  - **What the command line says comes before every file** for the same
+    path, wherever they stand, and of two objects the later one counts.
     A `null` there is no value, and leaves the file's.
-  - **It is never saved to the parameters file**: it was said for this
-    run. What is typed in the form is still saved to the file, where one is
-    named. With no file nothing is saved, and `--save-secrets` is an error.
+  - **It is never saved to a parameters file**: it was said for this
+    run. What is typed in the form is still saved to the first file, where
+    one is named. With no file nothing is saved, and `--save-secrets` is an
+    error.
   - An object that can't be read stops the run before anything is sent:
     `error: the parameters of -m: …`.
   - A value on the command line is in the history of the shell and in the
     list of processes. Give a secret in the file, or type it in the form.
-- **What the file has no value for gets the `default` of its assertion**,
+- **`-m` takes several parameters files, each behind a `-m` of its own. What is typed is saved to the first,
+  and the others are only read.** They are for values that come from
+  somewhere else, a tool that runs the client or a set of values that
+  several environments share, beside the file a person fills in:
+
+  ```sh
+  api -sm params.json -m tooling.json -m shared.json seed.api
+  ```
+
+  - **A path gets the value of the first file that has one**, in the order
+    the files are given: `params.json`, then `tooling.json`, then
+    `shared.json`. A file behind the first is a backup: it says something
+    only of the paths no file in front of it has a value for. A `null` is
+    no value, so the next file's is taken. (In one file that is a list of
+    objects it is the later object that counts, as ever.)
+  - **A value of any of them is a file's value**: written only to a path
+    an assertion fails on, once, without asking, in front of a `default`,
+    and a secret among them is the mask in the log.
+  - **Only the first file is written to.** A value that is typed in the
+    form is saved there, also where it was typed over the value of another
+    file, and it counts from then on. A value that is found wrong is taken
+    out of the first file alone: another file keeps the value it has for
+    the path, and the next run writes that one.
+  - `--save-secrets` saves to the first file as well.
+  - **Every file is read before anything is sent.** One that is not there,
+    is no object of path: value, or has a key that is no path from `api/`
+    stops the run, whichever place it has.
+  - The line that says what was saved names the first file (`> params.json
+    (2 values)`). Nothing is said of the others.
+- **What no file has a value for gets the `default` of its assertion**,
   where the failed assertion answers one and the path held nothing. It is
   written as a value of the file is: once, without asking, with a terminal
   or without one.
@@ -2724,6 +2754,9 @@ Run it: `api -s workshop.api`.
 - **A parameters file for a run under `--me`** → its keys say the whole path, `api/me/v1/…`, as the assertions of such a run do.
 - **A JSON object pasted into a field of `-m` that fills other fields** → its keys begin with `api/`, so it is parameters. An object that is the value of one field has other keys, and is typed into the field.
 - **Pasted parameters that end the form** → every field had a value by then, and the form ends as on enter in its last field: a suggestion that was filled in is written too. Empty a field first (`ctrl+u`) to be left in the form.
+- **A second parameters file that is taken for the file to run** → `-m a.json b.json seed.api` runs `b.json`. Each file stands behind a `-m` of its own: `-m a.json -m b.json seed.api`.
+- **Expecting a typed value in the tool's parameters file** → what is typed is saved to the first file of the command line and to no other. Give the file that is to be filled in first, and a file that must stay as it is behind it.
+- **A value of a second parameters file that is not written** → a file in front of it, or a `-m '{…}'`, has a value for the path. The first file that names a path counts.
 - **Expecting a value given with `-m '{…}'` in the parameters file afterwards** → it is not saved there: it was said for one run. Only what is typed in the form is saved.
 - **Expecting `-m` to ask in CI** → without a terminal nothing is asked: the values of the parameters file and the defaults of the assertions are written, and what the assertion answers after that stands. Give every other value in the file, and run with `-f` so that a value that is missing stops the run.
 - **A `default` beside `"is not in": ["Pending"]`** → the assertion fails on a value that is there, and the default is not written over it: `warning: the default of … was not written: the path holds a value`, and the `409` stands. Beside a `default`, name only what the path holds when it holds nothing: `null`, `0`, `""`, `[]` or `{}`.
@@ -2792,6 +2825,7 @@ Run it: `api -s workshop.api`.
 - At the form of `-m` with values that should have been set, don't type them one by one: paste the parameters, the whole file or more than one of them in a list, and each field takes its own.
 - A parameters file need not be written by hand: `touch params.json` and one run of `api -sm params.json file.api` at a terminal saves what is typed in the form to it.
 - To give a file's `PUT /assert` what it lacks without a terminal, write the values in a JSON object of path: value and run `api -sf -m params.json file.api`: each value is written to its path only where the assertion fails on it, and the run stops with the `409` on stdout when something is still missing. A value with a sensible default need not be in that file: give its assertion a `default`, and name the path in the file only where an environment wants another value. One or two values need no file: `api -sf file.api -m '{ "api/v1/…/name": "Johnny" }'`, also beside a file, whose value for the same path it comes before.
+- A tool that runs a file for a person hands its own values over in a parameters file behind the person's: `api -sm params.json -m tool.json file.api`. The person's file wins where it has a value, what they type is saved to it, and the tool's file is never written to.
 - To see what a file checks without running it, `api --asserts file.api` prints every `PUT /assert` body it sends as one JSON array.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.
 - When someone asks for `.api` highlighting or completions in their editor, it is `api --install-editor <editor>`. Don't copy a grammar out of `editors/` by hand: the client holds the one that matches it.

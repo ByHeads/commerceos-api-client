@@ -14694,7 +14694,9 @@ fn param_mode_is_given_as_an_option_with_or_without_a_file() {
         (&["-sm", "bad.json", "p.api"], "error: parameters file bad.json: "),
         (&["-m", r#"{"api/v1/param/a":"Ann"}"#], "give a file to run or a request"),
         (&["-sm", "{,}", "p.api"], "error: the parameters of -m: "),
-        (&["-sm", "a.json", "-m", "@a.txt", "p.api"], "error: -m takes one parameters file, and a.json and a.txt were given"),
+        // A file behind the first is read as the first is.
+        (&["-sm", "a.json", "-m", "@gone.txt", "p.api"], "error: File not found: gone.txt"),
+        (&["-sm", "a.json", "-m", "short.json", "p.api"], "error: parameters file short.json: \"/param/a\" is not a path from api/"),
         (&["-s", "--save-secrets", "-m", r#"{"api/v1/param/a":"Ann"}"#, "p.api"], "error: --save-secrets saves to a parameters file"),
     ] {
         let server = RecordingServer::start();
@@ -15471,6 +15473,79 @@ fn param_mode_saves_what_is_typed_to_its_file() {
         assert_eq!((ran.code, ran.sent.len()), (Some(1), 0), "{args:?}");
         assert_eq!(ran.stderr.trim(), "error: --save-secrets saves to a parameters file: give one with -m <file>.json", "{args:?}");
     }
+}
+
+/// `-m` takes several parameters files. A path gets the value of the first
+/// file that has one, behind what the command line says, and a file behind
+/// the first is only read: what is typed is saved to the first.
+#[test]
+fn param_mode_reads_every_parameters_file_and_saves_to_the_first() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = concat!(
+        r#"PUT /assert {"api/v1/param/m/a":{"is not":null},"api/v1/param/m/b":{"is not":null},"#,
+        r#""api/v1/param/m/c":{"is not":null},"api/v1/param/m/d":{"is not":null}}"#
+    );
+    std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
+    let files = [
+        ("own.json", r#"{ "api/v1/param/m/a": "own", "api/v1/param/m/d": null }"#),
+        ("tool.json", r#"{ "api/v1/param/m/a": "tool", "api/v1/param/m/b": "tool", "api/v1/param/m/c": "tool" }"#),
+        ("last.json", r#"{ "api/v1/param/m/c": "last", "api/v1/param/m/d": "last", "api/v1/param/m/other": "never" }"#),
+    ];
+    for (name, text) in files {
+        std::fs::write(d.join(name), text).unwrap();
+    }
+    let said = r#"{ "api/v1/param/m/b": "said" }"#;
+    let ran = run_in(&server, d, &["-sf", "-m", "own.json", "-m", "tool.json", "-m", said, "--param", "@last.json", "p.api"]);
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.sent,
+        [asserted, "PUT /param/m/a \"own\"", "PUT /param/m/b \"said\"", "PUT /param/m/c \"tool\"", "PUT /param/m/d \"last\"", asserted, "GET /after"],
+        "{}",
+        ran.stdout
+    );
+    // No file was written to, and nothing is said of one.
+    for (name, text) in files {
+        assert_eq!(std::fs::read_to_string(d.join(name)).unwrap(), text, "{name}");
+    }
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+
+    // A file behind the first that can't be read stops the run before
+    // anything is sent, as the first does.
+    let server = RecordingServer::start();
+    let ran = run_in(&server, d, &["-sf", "-m", "own.json", "-m", "gone.json", "p.api"]);
+    assert_eq!((ran.code, ran.sent.len()), (Some(1), 0), "{}", ran.stderr);
+    assert!(ran.stderr.starts_with("error: ") && ran.stderr.contains("gone.json"), "{}", ran.stderr);
+    std::fs::write(d.join("bad.json"), r#"{ "param/m/a": 1 }"#).unwrap();
+    let ran = run_in(&server, d, &["-sf", "-m", "own.json", "-m", "bad.json", "p.api"]);
+    assert_eq!((ran.code, ran.sent.len()), (Some(1), 0), "{}", ran.stderr);
+    assert_eq!(ran.stderr.trim(), "error: parameters file bad.json: \"param/m/a\" is not a path from api/");
+}
+
+/// What is typed in the form is saved to the first parameters file. One
+/// behind it gave its value before the form, and is as it was after it.
+#[cfg(unix)]
+#[test]
+fn param_mode_saves_what_is_typed_to_the_first_of_its_files() {
+    let server = RecordingServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let asserted = r#"PUT /assert {"api/v1/param/x/name":{"is":"Johnny"},"api/v1/param/x/age":{"is not":null}}"#;
+    std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
+    std::fs::write(d.join("own.json"), "").unwrap();
+    let tool = r#"{ "api/v1/param/x/age": 7 }"#;
+    std::fs::write(d.join("tool.json"), tool).unwrap();
+    let mut term = open_param_form(&server, d, &["-s", "-m", "own.json", "-m", "tool.json", "p.api"], 100, 30);
+    assert_eq!(param_form(&term, 100)[1..3], ["api/v1/param/x", "  └──name: \"Johnny\""]);
+    term.send(b"\r");
+    assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
+    // The other file's value was written before anything was asked.
+    assert_eq!(without_checks(server.take(), asserted), [asserted, "PUT /param/x/age 7", asserted, "PUT /param/x/name \"Johnny\"", asserted]);
+    assert_eq!(std::fs::read_to_string(d.join("own.json")).unwrap(), "{\n  \"api/v1/param/x/name\": \"Johnny\"\n}\n");
+    assert_eq!(std::fs::read_to_string(d.join("tool.json")).unwrap(), tool);
+    let shown = pty::plain(&term.screen);
+    assert!(shown.contains("> own.json (1 value)") && !shown.contains("> tool.json"), "{shown}");
 }
 
 /// A value is written and asserted when it is confirmed in the form. One

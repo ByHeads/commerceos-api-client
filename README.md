@@ -414,7 +414,8 @@ Usage: api [OPTIONS] [METHOD] [URI] [BODY]
   -m, --param [FILE|JSON]         Ask for what a failed `PUT /assert` lacks, write it and assert again;
                                   FILE (.json, path: value) gives values that are written without asking,
                                   and what is typed is saved to it; JSON is such an object on the
-                                  command line ('{"api/v1/…": 1}'), and -m may be given several times
+                                  command line ('{"api/v1/…": 1}'), and -m may be given several times:
+                                  what is typed is saved to the first FILE, and the others are only read
       --save-secrets              With -m FILE: save a secret that is typed to FILE too, in plain text
       --describe <FILE>           Print the describe block of FILE as JSON; sends nothing
       --asserts <FILE>            Print every `PUT /assert` body FILE sends as one JSON array; sends nothing

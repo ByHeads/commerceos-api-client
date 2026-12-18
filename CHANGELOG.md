@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`-m` takes several parameters files, and saves to the first.** `api -sm params.json -m tooling.json seed.api` was an error (`-m takes one parameters file`). Each file stands behind a `-m` of its own, and a path gets the value of the first file that has one, behind what a `-m '{…}'` says for it: a file behind the first is a backup, for the paths no file in front of it has a value for. It is for values that come from somewhere else, as from a tool that runs the client, beside the file a person fills in. Only the first file is written to: what is typed in the form is saved there, also over the value of another file, and a value that is found wrong is taken out of it alone. Every file is read before anything is sent, so one that is not there or is no parameters stops the run.
+
 ## 3.5.9
 
 - **Tab completes the options of `api` in zsh, bash and fish.** `api --inst` and tab is `api --install-editor`. `api --shell-completions <shell>` prints the script for a shell, which loads it: `source <(api --shell-completions zsh)` in `~/.zshrc`, behind its `compinit`, or `eval "$(api --shell-completions bash)"` in `~/.bashrc`. An install with Homebrew puts the script where the shells look for it, so there is no line to add. Completed are the options of `--help` (with what each is, in zsh and fish), the words `--install-editor` takes, `.api` files behind the options that read one, `.json` files behind `-m`, and as the first word the methods and `.api` files. The script is written from the options the client has, and holds all it offers: tab starts no client, sends nothing and opens no keychain, so a URI and the name of a connection are not completed.
