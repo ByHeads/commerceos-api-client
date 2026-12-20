@@ -1065,8 +1065,8 @@ fn cases(dir: &Path) -> Vec<Case> {
         case("import of an unknown kind", r#"import svn x {"url":"https://example.invalid/r"}"#, None, &[])
             .fails("unknown import kind `svn`"),
         case("import of a missing ref", &import_missing_ref, None, &[]).fails("import ref not found: 9.9"),
-        case("import without a ref", r#"import git cl {"url":"https://example.invalid/r"}"#, None, &[])
-            .fails("`ref` is required"),
+        case("import with a ref that is no text", r#"import git cl {"url":"https://example.invalid/r","ref":5}"#, None, &[])
+            .fails("`ref` must be a non-empty string"),
         case("include then request", "seed.api\nGET /after", None, &["GET /inc1", "GET /inc2", "GET /after"]),
         case("missing include", "nope.api", Some(&["nope.api"]), &[]).fails("include not found: nope.api"),
         // Describe blocks: read, never sent

@@ -5396,6 +5396,32 @@ fn main() {
         }
         exit_process(run_language_server());
     }
+    // Route all credential I/O to a file instead of the OS keychain.
+    // Must happen before any keychain access below.
+    if args.no_keychain {
+        // Set to nothing is not set. The value is a path, whatever bytes it
+        // is written in.
+        let path = std::env::var_os("API_CREDENTIALS_FILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".api-credentials.json"));
+        enable_no_keychain(path);
+    }
+
+    // A document command sends nothing. An `auto` ref of a repository with
+    // releases still has to ask the COS for its version, and asks with the
+    // connection these options name, looked up only then.
+    if args.imports.is_some() || args.asserts.is_some() {
+        auto_refs_ask_later(DocumentConnection {
+            connection: args.connection.clone(),
+            base_uri: args.base_uri.clone(),
+            key: args.key.clone(),
+            token: args.token.clone(),
+            tenant: args.tenant.clone(),
+            one_password: args.one_password.clone(),
+            me: args.me,
+        });
+    }
     if let Some(file) = &args.imports {
         exit_process(print_imports(file, args.raw));
     }
@@ -5434,18 +5460,6 @@ fn main() {
             .collect();
         errln!("error: {} and {} is a request: give one of the two", file_run, request.join(" "));
         exit_process(1);
-    }
-
-    // Route all credential I/O to a file instead of the OS keychain.
-    // Must happen before any keychain access below.
-    if args.no_keychain {
-        // Set to nothing is not set. The value is a path, whatever bytes it
-        // is written in.
-        let path = std::env::var_os("API_CREDENTIALS_FILE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(".api-credentials.json"));
-        enable_no_keychain(path);
     }
 
     // `-t abc` is the tenant's host, https://abc.app.heads.com, and with it
@@ -5703,32 +5717,13 @@ fn main() {
 
     // Handle -c flag: load saved connection by alias or URL
     if let Some(ref connection_selector) = args.connection {
-        let envs = list_connections();
         // An exact alias first, then a URL, with or without its scheme.
-        let by_alias = envs.iter().find(|name| *name == connection_selector).and_then(|name| load_connection(name));
-        let found = by_alias.or_else(|| {
-            let mut fits: Vec<SavedConnection> = envs
-                .iter()
-                .filter_map(|name| load_connection(name))
-                .filter(|env| url_selects(&env.url, connection_selector))
-                .collect();
-            // Several connections to one host hold different credentials,
-            // and which of them to send is not something to guess.
-            if fits.len() > 1 {
-                let names: Vec<&str> = fits.iter().map(|env| env.name.as_str()).collect();
-                errln!(
-                    "Connection \"{}\" fits several saved connections: {}. Name one of them.",
-                    connection_selector,
-                    names.join(", ")
-                );
+        let env = match saved_connection_for(connection_selector) {
+            Ok(env) => env,
+            Err(problem) => {
+                errln!("{}", problem);
                 exit_process(1);
             }
-            fits.pop()
-        });
-        let Some(env) = found else {
-            errln!("Connection \"{}\" not found. Saved connections: {}", connection_selector,
-                if envs.is_empty() { "none".to_string() } else { envs.join(", ") });
-            exit_process(1);
         };
         loaded_connection_alias = env.name.clone();
         // A `-b` that names no host is no base URL beside `-c` either:
@@ -6051,6 +6046,7 @@ fn main() {
                 }
             }
         }
+        auto_refs_ask(&config);
         // A mistyped request would otherwise be reported as a missing include.
         match split_bulk_requests(&line, None) {
             Err(e) => {
@@ -9522,6 +9518,8 @@ struct FetchedImport {
     checkout: PathBuf,
     sha: String,
     stale: bool,
+    /// What an `auto` ref turned out to be.
+    auto: Option<AutoPick>,
 }
 
 /// Aliases declared at the interactive prompt, which live for the session.
@@ -9634,7 +9632,8 @@ fn parse_import_directive(
     let source = match kind_lower.as_str() {
         "git" => {
             let url = required("url")?;
-            let git_ref = required("ref")?;
+            // No `ref` is `auto`: the release that fits the COS of the run.
+            let git_ref = text_of("ref")?.unwrap_or_else(|| AUTO_REF.to_string());
             validate_import_url(&url).map_err(|e| format!("import {}: {}", alias, e))?;
             if git_ref.starts_with('-') || git_ref.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(format!("import {}: invalid ref `{}`", alias, git_ref));
@@ -9995,6 +9994,7 @@ fn resolved_imports() -> &'static ResolvedImports {
 /// typing an `import` again is how its user asks for the new commit.
 fn forget_resolved_imports() {
     resolved_imports().lock().unwrap().clear();
+    auto_state().version = None;
 }
 
 /// How long a checkout or an unpacked archive may go unused before a later
@@ -10360,7 +10360,7 @@ fn fetch_archive_import(
     let mut unpacked_now = false;
     let found = |sha: String, stale: bool| {
         let checkout = archives.join(&sha);
-        FetchedImport { checkout: checkout.canonicalize().unwrap_or(checkout), sha, stale }
+        FetchedImport { checkout: checkout.canonicalize().unwrap_or(checkout), sha, stale, auto: None }
     };
 
     let pinned_in_cache = sha256.filter(|sha| archives.join(sha).is_dir());
@@ -10474,12 +10474,449 @@ fn resolve_import_dir(
     dir.canonicalize().map_err(|e| format!("import {}: {}: {}", alias, raw, e))
 }
 
+/// The ref of an `import git` line that names none, or says `auto`: the
+/// release of the repository that fits the COS the run is connected to.
+const AUTO_REF: &str = "auto";
+
+/// The branch of a configuration for a COS that says no version, or is older
+/// than every release of the repository.
+const LEGACY_BRANCH: &str = "legacy";
+
+/// What an `auto` ref turned out to be.
+#[derive(Debug, Clone, PartialEq)]
+struct AutoPick {
+    /// The ref as an import line would name it: `v26.2.7`, `main`.
+    name: String,
+    /// Why this one, for the log: `COS 26.2.9`, `no releases`.
+    why: String,
+    /// What it is remembered under: the version the COS said, `?` for a COS
+    /// that said none, and nothing where the COS was not asked.
+    key: String,
+}
+
+/// The server an `auto` ref asks for its version.
+#[derive(Clone, PartialEq)]
+struct AutoServer {
+    about_url: String,
+    authorization: Option<String>,
+}
+
+/// How a document command (`--imports`, `--asserts`) was told to connect.
+/// Such a command sends nothing, so its connection is looked up only when an
+/// `auto` ref has to ask the server.
+#[derive(Clone, Default)]
+struct DocumentConnection {
+    connection: Option<String>,
+    base_uri: Option<String>,
+    key: Option<String>,
+    token: Option<String>,
+    tenant: Option<String>,
+    one_password: Option<String>,
+    me: bool,
+}
+
+#[derive(Default)]
+enum AutoConnection {
+    #[default]
+    None,
+    Known(AutoServer),
+    Later(DocumentConnection),
+}
+
+#[derive(Default)]
+struct AutoState {
+    connection: AutoConnection,
+    /// What the server said its version is, asked once per run.
+    version: Option<(AutoServer, Result<Option<String>, String>)>,
+}
+
+fn auto_state() -> std::sync::MutexGuard<'static, AutoState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<AutoState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The connection of `config` is the one an `auto` ref asks for its version.
+fn auto_refs_ask(config: &Config) {
+    let mut state = auto_state();
+    state.connection = match config.base_uri.is_empty() {
+        true => AutoConnection::None,
+        false => AutoConnection::Known(AutoServer {
+            about_url: format!("{}{}/about", config.base_uri, config.api_path),
+            authorization: auth_header(config),
+        }),
+    };
+}
+
+/// A document command asks with the connection its options name, when it
+/// has to ask at all.
+fn auto_refs_ask_later(given: DocumentConnection) {
+    auto_state().connection = AutoConnection::Later(given);
+}
+
+/// The connection a document command's options name, as a run resolves it:
+/// `-t`, `-b` with `-k`/`--token`, `-c`, `--1p`, else the default connection.
+fn document_connection(given: &DocumentConnection) -> Result<Config, String> {
+    let mut given = given.clone();
+    if let Some(name) = given.tenant.take() {
+        if given.base_uri.is_some() || given.one_password.is_some() {
+            return Err("-t names a tenant's host, and so does -b or --1p: give one of them".to_string());
+        }
+        let saved: Vec<(String, String)> = match given.connection {
+            Some(_) => Vec::new(),
+            None => list_connections()
+                .into_iter()
+                .filter_map(|alias| load_connection(&alias).map(|env| (alias, env.url)))
+                .collect(),
+        };
+        match tenant_target(&name, &saved)? {
+            TenantTarget::Connection(alias) => given.connection = Some(alias),
+            TenantTarget::Url(url) => given.base_uri = Some(url),
+        }
+    }
+    let mut config = Config::default();
+    if given.me {
+        config.api_path = "/api/me/v1".to_string();
+    }
+    if let Some(uri) = &given.base_uri {
+        if let Some(problem) = base_url_problem(uri) {
+            return Err(format!("invalid value for -b: {}", problem));
+        }
+        config.base_uri = normalize_base_uri(uri);
+    }
+    let explicit_auth = given.key.is_some() || given.token.is_some();
+    if let Some(selector) = &given.one_password {
+        let (base_uri, api_key) = get_1password_credentials(selector)?;
+        config.base_uri = base_uri;
+        config.api_key = api_key;
+    } else {
+        config.api_key = given.key.clone().unwrap_or_default();
+        config.token = given.token.clone().unwrap_or_default();
+        if let Some(selector) = &given.connection {
+            let env = saved_connection_for(selector)?;
+            let env = override_connection(&env, given.base_uri.as_deref(), given.key.as_deref(), given.token.as_deref());
+            apply_connection_to_config(&mut config, &env)?;
+        } else if given.base_uri.is_none() {
+            if let Some(env) = get_default_connection().and_then(|name| load_connection(&name)) {
+                match explicit_auth {
+                    // The URL alone: the credential of the command line wins.
+                    true => match connection_url_problem(&env.url) {
+                        Some(problem) => {
+                            return Err(format!("the default connection \"{}\" can't be used: {}", env.name, problem))
+                        }
+                        None => config.base_uri = normalize_base_uri(&env.url),
+                    },
+                    false => apply_connection_to_config(&mut config, &env)?,
+                }
+            }
+        }
+    }
+    if config.base_uri.is_empty() {
+        return Err(NO_AUTO_CONNECTION.to_string());
+    }
+    Ok(config)
+}
+
+const NO_AUTO_CONNECTION: &str = "there is no connection to ask. Give one (-c, -b, -t), or write a `ref`";
+
+/// The saved connection `-c <selector>` names: an alias, or the URL of
+/// exactly one saved connection.
+fn saved_connection_for(selector: &str) -> Result<SavedConnection, String> {
+    let envs = list_connections();
+    if let Some(env) = envs.iter().find(|name| *name == selector).and_then(|name| load_connection(name)) {
+        return Ok(env);
+    }
+    let mut fits: Vec<SavedConnection> = envs
+        .iter()
+        .filter_map(|name| load_connection(name))
+        .filter(|env| url_selects(&env.url, selector))
+        .collect();
+    // Several connections to one host hold different credentials, and which
+    // of them to send is not something to guess.
+    if fits.len() > 1 {
+        let names: Vec<&str> = fits.iter().map(|env| env.name.as_str()).collect();
+        return Err(format!(
+            "Connection \"{}\" fits several saved connections: {}. Name one of them.",
+            selector,
+            names.join(", ")
+        ));
+    }
+    fits.pop().ok_or_else(|| {
+        format!(
+            "Connection \"{}\" not found. Saved connections: {}",
+            selector,
+            if envs.is_empty() { "none".to_string() } else { envs.join(", ") }
+        )
+    })
+}
+
+/// The release version the COS of the run says it is based on, asked once:
+/// `None` for a COS that says none.
+fn auto_server_version() -> Result<Option<String>, String> {
+    let mut state = auto_state();
+    let server = match std::mem::take(&mut state.connection) {
+        AutoConnection::None => return Err(NO_AUTO_CONNECTION.to_string()),
+        AutoConnection::Known(server) => server,
+        AutoConnection::Later(given) => match document_connection(&given) {
+            Ok(config) => AutoServer {
+                about_url: format!("{}{}/about", config.base_uri, config.api_path),
+                authorization: auth_header(&config),
+            },
+            Err(e) => {
+                state.connection = AutoConnection::Later(given);
+                return Err(e);
+            }
+        },
+    };
+    state.connection = AutoConnection::Known(server.clone());
+    if let Some((asked, answer)) = &state.version {
+        if *asked == server {
+            return answer.clone();
+        }
+    }
+    let answer = ask_server_version(&server);
+    state.version = Some((server, answer.clone()));
+    answer
+}
+
+/// `GET /about`, and the version in its answer.
+fn ask_server_version(server: &AutoServer) -> Result<Option<String>, String> {
+    let mut request = timed(http_client().get(&server.about_url), 15);
+    if let Some(authorization) = &server.authorization {
+        request = request.header("Authorization", authorization);
+    }
+    let host = server.about_url.split("/api/").next().unwrap_or(&server.about_url);
+    let response = request.send().map_err(|_| format!("{} did not answer", host))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("{} answered {} to GET /about", host, status));
+    }
+    let about: Value = response.json().map_err(|_| format!("{} answered GET /about with what is no JSON", host))?;
+    Ok(version_in_about(&about))
+}
+
+/// The release a COS says it is based on (`cos-base-version`), or, for a COS
+/// from before it said so, the release it is (`cos-tag-version`). Only
+/// numbers and dots are a version: `unknown` is none.
+fn version_in_about(about: &Value) -> Option<String> {
+    ["cos-base-version", "cos-tag-version"].into_iter().find_map(|member| {
+        let version = about.get(member)?.as_str()?.trim();
+        let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+        release_numbers(version).map(|_| version.to_string())
+    })
+}
+
+/// The numbers of a version: `26.2.7`, `v26.2.4.1`.
+fn release_numbers(text: &str) -> Option<Vec<u64>> {
+    let digits = text.strip_prefix(['v', 'V']).unwrap_or(text);
+    let numbers: Vec<u64> = digits
+        .split('.')
+        .map(|part| match !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()) {
+            true => part.parse().ok(),
+            false => None,
+        })
+        .collect::<Option<_>>()?;
+    (numbers.len() <= 8).then_some(numbers)
+}
+
+/// Two versions in order, number by number: `26.2` is `26.2.0`.
+fn release_order(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let at = |numbers: &[u64], n: usize| numbers.get(n).copied().unwrap_or(0);
+    (0..a.len().max(b.len())).map(|n| at(a, n).cmp(&at(b, n))).find(|order| order.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// A ref of a remote that an `auto` ref may choose.
+#[derive(Debug, Clone, PartialEq)]
+struct RemoteRef {
+    /// As an import line would name it: `v26.2.7`.
+    name: String,
+    /// As git fetches it: `refs/heads/v26.2.7`.
+    full: String,
+    sha: String,
+}
+
+/// What a remote has for an `auto` ref to choose from.
+#[derive(Debug, Default)]
+struct AutoRemote {
+    /// Its releases, lowest first, one for each version.
+    releases: Vec<(Vec<u64>, RemoteRef)>,
+    legacy: Option<RemoteRef>,
+    /// The branch its `HEAD` is.
+    default: Option<RemoteRef>,
+}
+
+/// Read `git ls-remote --symref` output. A release is a branch or a tag
+/// that is named as a version of at least two numbers, with or without a
+/// `v`, and with or without `release/` or `pre-release/` in front of it.
+fn auto_remote(listing: &str) -> AutoRemote {
+    let mut remote = AutoRemote::default();
+    let lines: Vec<(&str, &str)> =
+        listing.lines().filter_map(|line| line.split_once('\t')).map(|(a, b)| (a.trim(), b.trim())).collect();
+    let head = lines.iter().find(|(_, name)| *name == "HEAD");
+    let default_full = head.and_then(|(what, _)| what.strip_prefix("ref:")).map(str::trim);
+    // (version, preference, ref): of two names for one version the plainer wins.
+    let mut releases: Vec<(Vec<u64>, u8, RemoteRef)> = Vec::new();
+    for (sha, full) in lines.iter().filter(|(sha, _)| is_full_sha(sha)) {
+        let (name, tag) = match (full.strip_prefix("refs/heads/"), full.strip_prefix("refs/tags/")) {
+            (Some(name), _) => (name, false),
+            (_, Some(name)) if !name.ends_with("^{}") => (name, true),
+            _ => continue,
+        };
+        // An annotated tag is the commit it points at.
+        let peeled = format!("{}^{{}}", full);
+        let sha = match tag {
+            true => lines.iter().find(|(_, n)| *n == peeled).map_or(*sha, |(sha, _)| *sha),
+            false => *sha,
+        };
+        let found = RemoteRef { name: name.to_string(), full: full.to_string(), sha: sha.to_ascii_lowercase() };
+        if !tag && name == LEGACY_BRANCH {
+            remote.legacy = Some(found.clone());
+        }
+        if Some(*full) == default_full {
+            remote.default = Some(found.clone());
+        }
+        let (version, prefixed) = match name.strip_prefix("release/").or(name.strip_prefix("pre-release/")) {
+            Some(rest) => (rest, name.starts_with("pre-") as u8 + 1),
+            None => (name, 0),
+        };
+        let Some(numbers) = release_numbers(version).filter(|numbers| numbers.len() >= 2) else { continue };
+        let preference = prefixed * 2 + !tag as u8;
+        match releases.iter_mut().find(|(known, _, _)| release_order(known, &numbers).is_eq()) {
+            Some(known) if known.1 > preference => *known = (numbers, preference, found),
+            Some(_) => {}
+            None => releases.push((numbers, preference, found)),
+        }
+    }
+    releases.sort_by(|a, b| release_order(&a.0, &b.0));
+    remote.releases = releases.into_iter().map(|(numbers, _, found)| (numbers, found)).collect();
+    remote
+}
+
+/// The ref of `url` an `auto` import takes, from what `git ls-remote
+/// --symref` listed.
+///
+/// A repository without releases is its default branch, and the COS is not
+/// asked. One with releases is the highest that is not above the release the
+/// COS is based on. A COS that says no version, or is older than every
+/// release, can only take the branch `legacy`.
+fn resolve_auto_ref(url: &str, listing: &str) -> Result<(AutoPick, RemoteRef), String> {
+    let remote = auto_remote(listing);
+    let no_default = || format!("import {}: the repository has no default branch for `auto` to take: write a `ref`", url);
+    if remote.releases.is_empty() && remote.legacy.is_none() {
+        let found = remote.default.ok_or_else(no_default)?;
+        return Ok((AutoPick { name: found.name.clone(), why: "no releases".to_string(), key: String::new() }, found));
+    }
+    let version = auto_server_version()
+        .map_err(|e| format!("import {}: its ref is `auto`, which goes by the version of the COS: {}", url, e))?;
+    choose_auto_ref(url, remote, version.as_deref())
+}
+
+/// `resolve_auto_ref` for a repository with releases or a `legacy` branch,
+/// with what the COS said its version is.
+fn choose_auto_ref(url: &str, remote: AutoRemote, version: Option<&str>) -> Result<(AutoPick, RemoteRef), String> {
+    let key = version.unwrap_or("?").to_string();
+    let why = match version {
+        Some(version) => format!("COS {}", version),
+        None => "COS says no version".to_string(),
+    };
+    let pick = |found: RemoteRef| Ok((AutoPick { name: found.name.clone(), why: why.clone(), key: key.clone() }, found));
+    if let Some(numbers) = version.and_then(release_numbers) {
+        // Releases are a `legacy` branch's company: without them a COS that
+        // has a version takes the default branch.
+        if remote.releases.is_empty() {
+            if let Some(found) = remote.default {
+                return pick(found);
+            }
+        }
+        let fits = remote.releases.iter().rev().find(|(release, _)| release_order(release, &numbers).is_le());
+        if let Some((_, found)) = fits {
+            return pick(found.clone());
+        }
+    }
+    if let Some(found) = remote.legacy {
+        return pick(found);
+    }
+    let releases: Vec<&str> = remote.releases.iter().map(|(_, found)| found.name.as_str()).collect();
+    Err(match version {
+        Some(version) => format!(
+            "import {}: no release of it is for COS {} (it has {}), and it has no `{}` branch: the configuration can't be used with this COS",
+            url,
+            version,
+            releases.join(", "),
+            LEGACY_BRANCH
+        ),
+        None => format!(
+            "import {}: this COS does not say its version, and the repository has no `{}` branch: the configuration can't be used with this COS",
+            url, LEGACY_BRANCH
+        ),
+    })
+}
+
+/// Where a repository's `auto` choices are remembered: a line for each
+/// version a COS said, `key<tab>name<tab>commit`, the latest last.
+fn auto_record_file(repo_cache: &std::path::Path) -> PathBuf {
+    repo_cache.join("refs").join(import_cache_key(AUTO_REF))
+}
+
+fn auto_records(repo_cache: &std::path::Path) -> Vec<(String, String, String)> {
+    let text = fs::read_to_string(auto_record_file(repo_cache)).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let (key, name, sha) = (parts.next()?, parts.next()?, parts.next()?);
+            (is_full_sha(sha) && !name.is_empty()).then(|| (key.to_string(), name.to_string(), sha.to_string()))
+        })
+        .collect()
+}
+
+/// Remembered for the day the remote can't be reached, and for a run that
+/// fetches nothing. A repository is one with releases or one without: what
+/// was remembered of it as the other kind is dropped.
+fn remember_auto(repo_cache: &std::path::Path, pick: &AutoPick, sha: &str) {
+    let mut records = auto_records(repo_cache);
+    records.retain(|(key, _, _)| *key != pick.key && key.is_empty() == pick.key.is_empty());
+    records.push((pick.key.clone(), pick.name.clone(), sha.to_string()));
+    let text: String = records.iter().map(|(key, name, sha)| format!("{}\t{}\t{}\n", key, name, sha)).collect();
+    let _ = fs::create_dir_all(repo_cache.join("refs"));
+    let _ = fs::write(auto_record_file(repo_cache), text);
+}
+
+/// What `auto` last resolved to for `url` on this machine, where its
+/// checkout is still in the cache. `ask` is whether the COS is asked for its
+/// version, to take what was chosen for that version: an editor does not
+/// ask, and takes the latest. A repository that was remembered as one
+/// without releases needs no answer.
+fn recalled_auto(url: &str, ask: bool) -> Result<Option<(PathBuf, String, AutoPick)>, String> {
+    let Ok(cache) = import_cache_dir() else { return Ok(None) };
+    let repo_cache = cache.join(import_cache_key(url));
+    let records = auto_records(&repo_cache);
+    let found = match records.last() {
+        None => return Ok(None),
+        Some(latest) if latest.0.is_empty() || !ask => Some(latest.clone()),
+        Some(_) => {
+            let version = auto_server_version()
+                .map_err(|e| format!("import {}: its ref is `auto`, which goes by the version of the COS: {}", url, e))?;
+            let key = version.unwrap_or_else(|| "?".to_string());
+            records.into_iter().find(|(known, _, _)| *known == key)
+        }
+    };
+    Ok(found.and_then(|(key, name, sha)| {
+        let why = match key.as_str() {
+            "" => "no releases".to_string(),
+            "?" => "COS says no version".to_string(),
+            version => format!("COS {}", version),
+        };
+        let checkout = repo_cache.join(&sha);
+        checkout.is_dir().then_some((checkout, sha, AutoPick { name, why, key }))
+    }))
+}
+
 /// Make `git_ref` of `url` available locally and return its checkout.
 ///
 /// A commit SHA already in the cache costs nothing. A tag or a branch is
 /// resolved with one `git ls-remote` and fetched only when it points at a
 /// commit the cache doesn't hold. If the remote gives no answer at all, the
-/// commit the ref last resolved to is used, marked stale.
+/// commit the ref last resolved to is used, marked stale. `auto` is the ref
+/// `resolve_auto_ref` chooses from the same one listing.
 fn fetch_git_import(url: &str, git_ref: &str) -> Result<FetchedImport, String> {
     let cache_dir = import_cache_dir()?;
     let memo_key = (cache_dir.clone(), "git", url.to_string(), git_ref.to_string());
@@ -10488,24 +10925,43 @@ fn fetch_git_import(url: &str, git_ref: &str) -> Result<FetchedImport, String> {
     }
 
     let repo_cache = cache_dir.join(import_cache_key(url));
-    let last_resolved = repo_cache.join("refs").join(import_cache_key(git_ref));
+    let is_auto = git_ref == AUTO_REF;
+    let mut auto = None;
+    // The name the commit is remembered under: for `auto`, the ref it chose.
+    let mut named = git_ref.to_string();
     let mut stale = false;
     let (mut sha, fetch_name) = if is_full_sha(git_ref) {
         (git_ref.to_ascii_lowercase(), git_ref.to_string())
     } else {
         let mut ls = git_command(None);
-        ls.args(["ls-remote", "--", url, git_ref]);
+        match is_auto {
+            true => ls.args(["ls-remote", "--symref", "--", url]),
+            false => ls.args(["ls-remote", "--", url, git_ref]),
+        };
         match run_git(ls) {
+            Ok(listing) if is_auto => {
+                let (pick, found) = resolve_auto_ref(url, &listing)?;
+                named = pick.name.clone();
+                auto = Some(pick);
+                (found.sha, found.full)
+            }
             Ok(listing) => pick_remote_ref(&listing, git_ref)
                 .ok_or_else(|| format!("import ref not found: {} in {}", git_ref, url))?,
             Err(e) => {
                 // Only for a remote that gave no answer. One that refused
                 // the login or has no such repository has said something.
-                let cached = fs::read_to_string(&last_resolved)
-                    .ok()
-                    .filter(|_| git_remote_did_not_answer(&e) || git_file_remote_is_gone(url))
-                    .map(|sha| sha.trim().to_string())
-                    .filter(|sha| is_full_sha(sha) && repo_cache.join(sha).is_dir());
+                let unanswered = git_remote_did_not_answer(&e) || git_file_remote_is_gone(url);
+                let cached = match (unanswered, is_auto) {
+                    (false, _) => None,
+                    (true, true) => recalled_auto(url, true)?.map(|(_, sha, pick)| {
+                        auto = Some(pick);
+                        sha
+                    }),
+                    (true, false) => fs::read_to_string(repo_cache.join("refs").join(import_cache_key(git_ref)))
+                        .ok()
+                        .map(|sha| sha.trim().to_string())
+                        .filter(|sha| is_full_sha(sha) && repo_cache.join(sha).is_dir()),
+                };
                 match cached {
                     Some(sha) => {
                         stale = true;
@@ -10520,12 +10976,15 @@ fn fetch_git_import(url: &str, git_ref: &str) -> Result<FetchedImport, String> {
     let fetched_now = !repo_cache.join(&sha).is_dir();
     if fetched_now {
         sha = fetch_into_cache(url, &fetch_name, &repo_cache)
-            .map_err(|e| format!("could not fetch import {} {}: {}", url, git_ref, e))?;
+            .map_err(|e| format!("could not fetch import {} {}: {}", url, named, e))?;
     }
     if !is_full_sha(git_ref) && !stale {
         // Remembered for the day the remote can't be reached.
         let _ = fs::create_dir_all(repo_cache.join("refs"));
-        let _ = fs::write(&last_resolved, &sha);
+        let _ = fs::write(repo_cache.join("refs").join(import_cache_key(&named)), &sha);
+        if let Some(pick) = &auto {
+            remember_auto(&repo_cache, pick, &sha);
+        }
     }
     let checkout = repo_cache.join(&sha);
     mark_import_used(&checkout);
@@ -10536,6 +10995,7 @@ fn fetch_git_import(url: &str, git_ref: &str) -> Result<FetchedImport, String> {
         checkout: checkout.canonicalize().unwrap_or(checkout),
         sha,
         stale,
+        auto,
     };
     resolved_imports().lock().unwrap().insert(memo_key, fetched.clone());
     Ok(fetched)
@@ -10942,6 +11402,7 @@ fn declare_import(
     // The last is the commit or the hash that was used, for `--imports`.
     let asked_offline = offline_imports_asked_by();
     let offline = asked_offline.is_some() && !matches!(spec.source, ImportSource::Dir { .. });
+    let mut auto_name = None;
     let (checkout, top, described, stale, resolved) = match &spec.source {
         ImportSource::Git { url, git_ref } => {
             let fetched = match asked_offline {
@@ -10949,7 +11410,11 @@ fn declare_import(
                 None => fetch_git_import(url, git_ref)?,
             };
             let short_sha: String = fetched.sha.chars().take(7).collect();
-            let described = format!("{} {} ({}", url, git_ref, short_sha);
+            let described = match &fetched.auto {
+                Some(pick) => format!("{} {} → {} ({}, {}", url, git_ref, pick.name, short_sha, pick.why),
+                None => format!("{} {} ({}", url, git_ref, short_sha),
+            };
+            auto_name = fetched.auto.map(|pick| pick.name);
             (fetched.checkout.clone(), fetched.checkout, described, fetched.stale, Some(fetched.sha))
         }
         ImportSource::Dir { path } => {
@@ -10995,7 +11460,7 @@ fn declare_import(
     if !program.import_notes.contains(&note) {
         program.import_notes.push(note);
     }
-    let listed = import_listing_entry(&spec, program.reading.as_deref(), &root, resolved, stale, offline);
+    let listed = import_listing_entry(&spec, program.reading.as_deref(), &root, resolved, auto_name, stale, offline);
     if !program.import_listing.contains(&listed) {
         program.import_listing.push(listed);
     }
@@ -11014,6 +11479,8 @@ fn import_listing_entry(
     file: Option<&std::path::Path>,
     directory: &std::path::Path,
     resolved: Option<String>,
+    // The ref an `auto` ref turned out to be.
+    auto_name: Option<String>,
     stale: bool,
     offline: bool,
 ) -> serde_json::Value {
@@ -11035,6 +11502,9 @@ fn import_listing_entry(
         ImportSource::Git { url, git_ref } => {
             put("url", url.clone().into());
             put("ref", git_ref.clone().into());
+            if let Some(name) = auto_name {
+                put("resolved", name.into());
+            }
             put("commit", resolved.into());
         }
         ImportSource::Archive { url, .. } => {
@@ -12031,6 +12501,10 @@ fn cached_import(source: &ImportSource) -> Option<(PathBuf, String)> {
     let (checkout, sha) = match source {
         ImportSource::Git { url, git_ref } => {
             let repo = cache.join(import_cache_key(url));
+            if git_ref == AUTO_REF {
+                // An editor asks nobody: what `auto` chose last.
+                return recalled_auto(url, false).ok().flatten().map(|(checkout, sha, _)| (checkout, sha));
+            }
             let sha = match is_full_sha(git_ref) {
                 true => git_ref.to_ascii_lowercase(),
                 false => remembered(repo.join("refs").join(import_cache_key(git_ref))).filter(|sha| is_full_sha(sha))?,
@@ -12077,7 +12551,16 @@ fn cached_import_dir(spec: &ImportSpec) -> Option<PathBuf> {
 /// but for the marker of what is used, so that a later fetch does not clear
 /// out what a machine runs offline.
 fn offline_import(spec: &ImportSpec, asked_by: &str) -> Result<FetchedImport, String> {
-    let Some((checkout, sha)) = cached_import(&spec.source) else {
+    // `auto` still goes by the version of the COS, which is no remote of an
+    // import: what was chosen for that version here is what is run.
+    let (cached, auto) = match &spec.source {
+        ImportSource::Git { url, git_ref } if git_ref == AUTO_REF => match recalled_auto(url, true)? {
+            Some((checkout, sha, pick)) => (Some((checkout, sha)), Some(pick)),
+            None => (None, None),
+        },
+        source => (cached_import(source), None),
+    };
+    let Some((checkout, sha)) = cached else {
         let what = match &spec.source {
             ImportSource::Git { url, git_ref } => format!("{} {}", url, git_ref),
             ImportSource::Archive { url, .. } => url.clone(),
@@ -12089,7 +12572,7 @@ fn offline_import(spec: &ImportSpec, asked_by: &str) -> Result<FetchedImport, St
         ));
     };
     mark_import_used(&checkout);
-    Ok(FetchedImport { checkout: checkout.canonicalize().unwrap_or(checkout), sha, stale: false })
+    Ok(FetchedImport { checkout: checkout.canonicalize().unwrap_or(checkout), sha, stale: false, auto })
 }
 
 /// The directory each import alias of `text` stands for: an `import dir`
@@ -14859,6 +15342,7 @@ fn run_bulk_program(config: &mut Config, contents: &str, base_dir: Option<&std::
         config.bulk_silent = true;
     }
 
+    auto_refs_ask(config);
     let program = match split_bulk_requests(contents, base_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -21349,6 +21833,7 @@ fn looks_like_a_path(word: &str) -> bool {
 /// a declined confirm, a request that got no answer, or esc stops the
 /// remaining steps; a plain line answered with an error status does not.
 fn run_program_line(state: &mut AppState, stdout: &mut io::Stdout, line: &str) -> io::Result<()> {
+    auto_refs_ask(&state.config);
     // A fetch can take a moment; say what the prompt is busy with.
     let imports = line.lines().any(|l| split_first_word(l.trim()).0.eq_ignore_ascii_case("import"));
     if imports && matches!(classify_prompt_line(line), PromptLine::Program) {
@@ -34065,6 +34550,128 @@ mod tests {
     }
 
     #[test]
+    fn an_import_without_a_ref_is_auto() {
+        for line in [
+            r#"import git cl { "url": "https://example.com/r" }"#,
+            r#"import git cl { "url": "https://example.com/r", "ref": "auto" }"#,
+        ] {
+            let spec = parse_import_directive(line, None, None).unwrap();
+            assert_eq!(
+                spec.source,
+                ImportSource::Git { url: "https://example.com/r".to_string(), git_ref: "auto".to_string() },
+                "{line}"
+            );
+        }
+    }
+
+    /// `git ls-remote --symref` output for a default branch and `refs`.
+    fn remote_listing(refs: &[&str]) -> String {
+        let sha = |n: usize| format!("{:040x}", n + 1);
+        let mut listing = format!("ref: refs/heads/main\tHEAD\n{}\tHEAD\n{}\trefs/heads/main\n", sha(0), sha(0));
+        for (n, name) in refs.iter().enumerate() {
+            listing.push_str(&format!("{}\t{}\n", sha(n + 1), name));
+        }
+        listing
+    }
+
+    fn chosen(refs: &[&str], version: Option<&str>) -> Result<(String, String, String), String> {
+        choose_auto_ref("URL", auto_remote(&remote_listing(refs)), version)
+            .map(|(pick, found)| (pick.name, found.full, pick.why))
+    }
+
+    #[test]
+    fn auto_reads_the_releases_of_a_remote() {
+        let remote = auto_remote(&remote_listing(&[
+            "refs/heads/v26.2.10",
+            "refs/heads/v26.2.7",
+            "refs/heads/26.1",
+            "refs/heads/release/v25.1.10.1",
+            "refs/heads/pre-release/v26.3.0",
+            "refs/heads/feature/x",
+            "refs/heads/v2",
+            "refs/heads/v46-release",
+            "refs/heads/v26.2.7-rc1",
+            "refs/heads/legacy",
+            "refs/tags/v24.1.0",
+            "refs/tags/v24.1.0^{}",
+            "refs/tags/legacy",
+        ]));
+        let names: Vec<&str> = remote.releases.iter().map(|(_, found)| found.name.as_str()).collect();
+        // Lowest first, by the numbers and not by the text.
+        assert_eq!(names, ["v24.1.0", "release/v25.1.10.1", "26.1", "v26.2.7", "v26.2.10", "pre-release/v26.3.0"]);
+        assert_eq!(remote.default.as_ref().map(|found| found.full.as_str()), Some("refs/heads/main"));
+        // `legacy` is the branch, never a tag of that name.
+        assert_eq!(remote.legacy.as_ref().map(|found| found.full.as_str()), Some("refs/heads/legacy"));
+        // An annotated tag is the commit it points at.
+        let tag = &remote.releases[0].1;
+        assert_eq!((tag.full.as_str(), tag.sha.as_str()), ("refs/tags/v24.1.0", &*format!("{:040x}", 13)));
+    }
+
+    #[test]
+    fn auto_prefers_the_plainer_name_of_one_version() {
+        let named = |refs: &[&str]| auto_remote(&remote_listing(refs)).releases[0].1.full.clone();
+        assert_eq!(named(&["refs/heads/release/v26.2.7", "refs/heads/v26.2.7"]), "refs/heads/v26.2.7");
+        assert_eq!(named(&["refs/heads/v26.2.7", "refs/tags/v26.2.7"]), "refs/tags/v26.2.7");
+        assert_eq!(named(&["refs/heads/pre-release/v26.2.7", "refs/heads/release/v26.2.7"]), "refs/heads/release/v26.2.7");
+        // `26.2` and `26.2.0` are one version.
+        assert_eq!(auto_remote(&remote_listing(&["refs/heads/v26.2", "refs/heads/v26.2.0"])).releases.len(), 1);
+    }
+
+    #[test]
+    fn auto_takes_the_highest_release_that_is_not_above_the_cos() {
+        let refs = ["refs/heads/v26.2.4", "refs/heads/v26.2.7", "refs/heads/v26.2.10", "refs/heads/legacy"];
+        let name = |version: &str| chosen(&refs, Some(version)).unwrap().0;
+        assert_eq!(name("26.2.7"), "v26.2.7");
+        assert_eq!(name("26.2.9"), "v26.2.7");
+        assert_eq!(name("26.2.10"), "v26.2.10");
+        assert_eq!(name("27.1"), "v26.2.10");
+        assert_eq!(name("26.2.4.1"), "v26.2.4");
+        assert_eq!(chosen(&refs, Some("26.2.9")).unwrap().2, "COS 26.2.9");
+        // Older than every release, or no version at all: only `legacy`.
+        assert_eq!(chosen(&refs, Some("26.2.3")).unwrap(), ("legacy".to_string(), "refs/heads/legacy".to_string(), "COS 26.2.3".to_string()));
+        assert_eq!(chosen(&refs, None).unwrap().0, "legacy");
+        assert_eq!(chosen(&refs, None).unwrap().2, "COS says no version");
+    }
+
+    #[test]
+    fn auto_without_a_legacy_branch_refuses_a_cos_no_release_is_for() {
+        let refs = ["refs/heads/v26.2.4", "refs/heads/v26.2.7"];
+        let old = chosen(&refs, Some("25.1.11")).unwrap_err();
+        assert!(old.contains("no release of it is for COS 25.1.11 (it has v26.2.4, v26.2.7)"), "{old}");
+        assert!(old.contains("no `legacy` branch"), "{old}");
+        let unversioned = chosen(&refs, None).unwrap_err();
+        assert!(unversioned.contains("this COS does not say its version"), "{unversioned}");
+        assert!(unversioned.contains("no `legacy` branch"), "{unversioned}");
+    }
+
+    #[test]
+    fn auto_with_only_a_legacy_branch_gives_a_cos_with_a_version_the_default_branch() {
+        let refs = ["refs/heads/legacy"];
+        assert_eq!(chosen(&refs, Some("26.2.7")).unwrap().1, "refs/heads/main");
+        assert_eq!(chosen(&refs, None).unwrap().1, "refs/heads/legacy");
+    }
+
+    #[test]
+    fn the_version_of_a_cos_is_its_base_version_and_else_its_tag_version() {
+        let version = |about: serde_json::Value| version_in_about(&about);
+        assert_eq!(version(json!({ "cos-base-version": "26.2.7", "cos-tag-version": "unknown" })), Some("26.2.7".to_string()));
+        assert_eq!(version(json!({ "cos-base-version": "26.2.7", "cos-tag-version": "26.2.4" })), Some("26.2.7".to_string()));
+        assert_eq!(version(json!({ "cos-tag-version": "26.2.4.1" })), Some("26.2.4.1".to_string()));
+        assert_eq!(version(json!({ "cos-base-version": "unknown", "cos-tag-version": "26.2.4" })), Some("26.2.4".to_string()));
+        assert_eq!(version(json!({ "cos-base-version": "v26.2.7" })), Some("26.2.7".to_string()));
+        for none in [
+            json!({ "cos-base-version": "unknown", "cos-tag-version": "unknown" }),
+            json!({}),
+            json!({ "cos-base-version": 26 }),
+            json!({ "cos-base-version": "main; rm -rf" }),
+            json!({ "cos-base-version": "26..2" }),
+            json!({ "cos-base-version": "" }),
+        ] {
+            assert_eq!(version(none.clone()), None, "{none}");
+        }
+    }
+
+    #[test]
     fn import_directive_rejects_what_it_cannot_mean() {
         let ok_body = r#"{ "url": "https://example.com/r", "ref": "1.0" }"#;
         for (line, expected) in [
@@ -34076,7 +34683,6 @@ mod tests {
             (format!("import git a/b {ok_body}"), "invalid import alias `a/b`"),
             ("import git cl https://example.com/r".to_string(), "invalid import"),
             ("import git cl [1]".to_string(), "invalid import"),
-            (r#"import git cl { "url": "https://example.com/r" }"#.to_string(), "`ref` is required"),
             (r#"import git cl { "ref": "1.0" }"#.to_string(), "`url` is required"),
             (r#"import git cl { "url": "https://example.com/r", "ref": 2.1 }"#.to_string(), "`ref` must be a non-empty string"),
             (r#"import git cl { "url": "https://example.com/r", "ref": "1.0", "tag": "x" }"#.to_string(), "unknown key `tag`"),

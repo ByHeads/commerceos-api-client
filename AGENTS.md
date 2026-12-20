@@ -460,7 +460,7 @@ way, so a batch can swap one `import` line for another and keep its includes.
 
 | Kind | Where the files come from | Keys |
 |---|---|---|
-| `git` | a git repository | `url`, `ref`, optional `path` |
+| `git` | a git repository | `url`, optional `ref` and `path` |
 | `dir` | a directory on this machine, used where it is | `path` |
 | `archive` | a downloaded `.tar.gz`, `.tar` or `.zip` | `url`, optional `sha256`, `token_env`, `path` |
 
@@ -476,7 +476,7 @@ import git cl @cloddy.json
 | Key | |
 |---|---|
 | `url` | required. `https://…`, `ssh://…`, `git@host:path`, or `file://…` |
-| `ref` | required. A tag, a branch, or a full 40-character commit SHA |
+| `ref` | optional. A tag, a branch, or a full 40-character commit SHA. Without it, or as `"auto"`, [the release that fits the COS](#a-ref-that-follows-the-cos-ref-auto-or-no-ref) |
 | `path` | optional. A subdirectory of the repository for the alias to stand for |
 
 - Fetching uses the `git` on the `PATH` and your normal git credentials; it
@@ -493,6 +493,60 @@ import git cl @cloddy.json
   one `git ls-remote` per run and is fetched only when it points at a new
   commit. A branch is therefore looked up again on every run: pin a tag or a
   SHA when the batch must be repeatable.
+
+##### A ref that follows the COS (`"ref": "auto"`, or no `ref`)
+
+```
+import git cos { "url": "https://github.com/ByHeads/cos-config" }
+```
+
+An `import git` line with no `ref`, or with `"ref": "auto"`, takes the
+release of the repository that fits the COS the run is connected to. It is
+for a configuration that has a branch for each COS release: the line stays
+as it is when the COS is updated.
+
+- **A release is a branch or a tag named as a version**: `v26.2.7` or
+  `26.2.7`, of two numbers or more, and the same behind `release/` or
+  `pre-release/`. Versions are compared number by number: `v26.2.10` is
+  above `v26.2.9`.
+- **The COS is asked which release it is based on**: one `GET /about` a
+  run, before the import is fetched, and so before the `url` gate. Its
+  `cos-base-version` is the version, which a build from `develop` or a
+  feature branch has too. A COS from before that member is its
+  `cos-tag-version`, which only a release build has.
+- **The highest release that is not above the version of the COS is
+  taken**: a COS based on `26.2.9` gets `v26.2.7` where that is the newest
+  at or below it.
+- **A repository without releases is its default branch** (`main`), and
+  the COS is not asked: such an import needs no connection.
+- **A COS that says no version, or is older than every release, takes the
+  branch `legacy`**, and nothing else. A repository with releases and no
+  `legacy` branch can't be used with such a COS, and the batch stops before
+  anything is sent: `import <url>: this COS does not say its version, and
+  the repository has no `legacy` branch: the configuration can't be used
+  with this COS`. A `legacy` branch is a configuration that uses no
+  `PUT /assert` and nothing else an older API lacks.
+- **The log says what was taken and why**: `import cos
+  https://github.com/ByHeads/cos-config auto → v26.2.7 (cb8bfda, COS
+  26.2.9)`, or `auto → main (cb8bfda, no releases)`, `auto → legacy
+  (78cbf6e, COS says no version)`.
+- **`-p`, `--imports` and `--asserts` ask the COS too**, where the
+  repository has releases, with the connection the command line names
+  (`-c`, `-b` with `-k`, `-t`, or the default connection): `api -c staging
+  --imports file.api`. Without one it is an error that says so: `its ref is
+  `auto`, which goes by the version of the COS: there is no connection to
+  ask. Give one (-c, -b, -t), or write a `ref``. A file with no such import
+  needs no connection, as ever.
+- **Under `--offline-imports` the COS is still asked**, since it is no
+  remote of an import, and what `auto` chose for that version on this
+  machine is what runs. A version nothing was chosen for here is `… auto is
+  not in the cache`. A remote that gives no answer is stood in for the same
+  way.
+- An editor's completion asks nobody: behind an alias of such an import it
+  offers what `auto` chose last.
+- An imported file may leave out its `ref` too, and goes by the same COS.
+- To run another ref than the one that fits, write it: `"ref": "main"`. A
+  branch that is itself called `auto` can't be named.
 
 #### `import dir`
 
@@ -898,7 +952,8 @@ omnium/omnium.api
 | `kind` | `"git"`, `"dir"` or `"archive"` |
 | `directory` | the absolute directory the alias stands for: with `path` applied and, for an archive, inside its one top directory |
 | `url` | `git`, `archive`: the URL as written |
-| `ref` | `git`: the ref as written |
+| `ref` | `git`: the ref as written, and `"auto"` where the line has none |
+| `resolved` | `git`: the ref an `auto` ref turned out to be (`"v26.2.7"`, `"main"`). Absent for a ref that is written |
 | `commit` | `git`: the full commit the ref resolved to |
 | `sha256` | `archive`: the hash of the archive that was used, whether or not the line pins one |
 | `path` | the `path` key as written, where the line has one |
@@ -2751,6 +2806,9 @@ Run it: `api -s workshop.api`.
 - **`import … @cloddy.json` run from another directory** → the `@` path is relative to the working directory, like every `@file`, not to the `.api` file. Run from the directory that holds the JSON, or give an absolute or `~/` path.
 - **`warning: import x: `@data/a.json` is test/data/a.json, … and not data/a.json`** → the imported file has that body next to it and another one from the top of its import. Imported, the line sends the first; run by its path from the top of its repository, the second. Remove or rename one of the two.
 - **A unit's body that is missing, and still sent** → an `@file` of an imported file that is not next to it is read from the top of the import, where a file of the same relative path may stand. `File not found` is said only where it is in neither place.
+- **`import <url>: … the repository has no `legacy` branch: the configuration can't be used with this COS`** → the import has no `ref`, its repository has release branches, and the COS says no version (it is from before `cos-base-version` and no release build) or is older than every release. Such a COS runs the repository's `legacy` branch and nothing else. Write a `ref` to run a branch all the same.
+- **`its ref is `auto`, which goes by the version of the COS: there is no connection to ask`** → `--imports`, `--asserts` or `-p` read a file whose import has no `ref`, and the repository has releases. Give the connection (`api -c staging --imports file.api`), or write a `ref`.
+- **Expecting an import with no `ref` to run `main` against a `develop` build** → a build from `develop` says the release it is based on, and gets that release's branch. `main` is `"ref": "main"`.
 - **An alias used in an included file** → `include not found: cl/sv.api`. Aliases don't carry into includes; repeat the `import` in the file that uses it.
 - **Importing a branch and expecting yesterday's run** → a branch is re-resolved every run. Pin a tag or a SHA, and check the commit in the `import …` log line.
 - **`… is not in the cache, and --offline-imports fetches nothing`** → the run was told to fetch no import, and this one was never fetched on this machine, or its checkout is gone from the cache. A tag or a branch is in the cache only under the name it was fetched by: `main` is not there because the tag of the same commit is. Run once without the switch (`api --imports file.api` fetches and sends nothing).
@@ -2856,5 +2914,6 @@ Run it: `api -s workshop.api`.
 - Lay a file you wrote or changed out with `api --format file.api` before handing it over: it changes blanks only, and what it prints is what an editor's format command would make of the file.
 - When someone asks for `.api` highlighting or completions in their editor, it is `api --install-editor <editor>`. Don't copy a grammar out of `editors/` by hand: the client holds the one that matches it.
 - When someone asks for tab completion of `api` in their shell, it is `api --shell-completions <shell>`, loaded by the shell's own startup file.
+- Leave the `ref` out of an `import git` of a configuration that has a branch for each COS release (`cos-config`): the line then follows the COS, and the log says which branch it took. Write a `ref` only to pin a run to one.
 - To read a file of an import yourself, ask `api --imports file.api` for the directory its alias stands for. Don't rebuild a path into the import cache: its layout is the client's own.
 - Run with `--no-keychain` and an absolute `API_CREDENTIALS_FILE` so nothing depends on an unlocked keychain or on the working directory.

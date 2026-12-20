@@ -233,7 +233,7 @@ GET /people~take(5) > /tmp/people.json
 | `# …` | comment; `//`, `#`, and `/* */` also work inside JSON bodies |
 | `{ "title": {…}, "description": {…}, "docsLink": "…" }` | describe block: one per file, before its first request, import or include; texts are keyed by locale |
 | `path/to/file.api` | include, relative to the including file; globs allowed |
-| `import git <alias> {"url":…,"ref":…}` | fetch a git repository (tag, branch or SHA) and include from it as `alias/file.api`; the JSON may be `@file.json` |
+| `import git <alias> {"url":…,"ref":…}` | fetch a git repository (tag, branch or SHA) and include from it as `alias/file.api`; the JSON may be `@file.json`. Without `ref`, or with `"ref": "auto"`, it is the release branch that fits the COS of the run (its `cos-base-version` in `GET /about`), `main` for a repository without release branches, and `legacy` for a COS that says no version |
 | `import dir <alias> {"path":…}` | the same for a local directory, used where it is |
 | `import archive <alias> {"url":…,"sha256":…}` | the same for a downloaded `.tar.gz`, `.tar` or `.zip`; `sha256` pins it, `token_env` names a bearer-token variable |
 | `sleep N` | pause (`2`, `500ms`, `1.5s`) |

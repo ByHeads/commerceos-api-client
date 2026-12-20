@@ -3662,3 +3662,307 @@ fn offline_marks_what_it_uses_and_changes_nothing_else_in_the_cache() {
     assert!(cached_checkout(&dir, &second).is_dir());
     assert_eq!(recorded(&refs), before);
 }
+
+// ----- a ref that follows the COS (`"ref": "auto"`, or no `ref`) -----
+
+/// A repository whose `main` and every branch of `branches` each hold a
+/// `which.api` that sends `GET /which/<branch>` (a `/` of the name as `-`).
+fn branched_repository(repo: &Path, branches: &[&str]) -> String {
+    commit(repo, &[("which.api", b"GET /which/main\n")], None);
+    for branch in branches {
+        git(repo, &["checkout", "-q", "-b", branch, "main"]);
+        commit(repo, &[("which.api", format!("GET /which/{}\n", branch.replace('/', "-")).as_bytes())], None);
+    }
+    git(repo, &["checkout", "-q", "main"]);
+    repo_url(repo)
+}
+
+/// An import line with no `ref`, and what it brings in.
+fn auto_batch(url: &str) -> String {
+    format!("import git lib {{ \"url\": \"{url}\" }}\nlib/which.api\n")
+}
+
+const BASED_ON_26_2_9: &str = r#"{"cos-tag-version":"unknown","cos-base-version":"26.2.9"}"#;
+const NO_VERSION: &str = r#"{"cos-tag":"agent/x@8238b38286","cos-tag-version":"unknown"}"#;
+
+#[test]
+fn auto_takes_the_release_branch_for_the_version_the_cos_is_based_on() {
+    let (_guard, dir) = temp();
+    let url = branched_repository(&dir.join("repo"), &["v26.2.4", "v26.2.7", "v26.2.10", "legacy"]);
+    let server = Server::start(BASED_ON_26_2_9, Vec::new());
+    // No `ref`, and `auto` written out: the same.
+    let written = format!("import git lib {{ \"url\": \"{url}\", \"ref\": \"auto\" }}\nlib/which.api\n");
+    for batch in [auto_batch(&url), written] {
+        let ran = run_batch(&dir, server.port, "-s", &batch);
+        assert!(ran.ok, "{}", ran.stderr);
+        // The COS is asked once, before the import is fetched.
+        assert_eq!(server.sent(), ["GET /about", "GET /which/v26.2.7"]);
+        let line = ran.stdout.lines().find(|line| line.starts_with("import lib")).unwrap_or_else(|| panic!("{}", ran.stdout));
+        assert!(line.starts_with(&format!("import lib {url} auto → v26.2.7 (")), "{line}");
+        assert!(line.ends_with(", COS 26.2.9)"), "{line}");
+    }
+}
+
+#[test]
+fn auto_goes_by_the_tag_version_of_a_cos_that_says_no_base_version() {
+    let (_guard, dir) = temp();
+    let url = branched_repository(&dir.join("repo"), &["v26.2.4", "v26.2.7"]);
+    let server = Server::start(r#"{"cos-tag-version":"26.2.4"}"#, Vec::new());
+    let ran = run_batch(&dir, server.port, "-s", &auto_batch(&url));
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /about", "GET /which/v26.2.4"]);
+}
+
+#[test]
+fn auto_takes_the_default_branch_of_a_repository_without_releases_and_asks_no_cos() {
+    let (_guard, dir) = temp();
+    let url = branched_repository(&dir.join("repo"), &["feature/x", "v2"]);
+    let server = Server::start(BASED_ON_26_2_9, Vec::new());
+    let ran = run_batch(&dir, server.port, "-s", &auto_batch(&url));
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /which/main"]);
+    assert!(ran.stdout.contains(&format!("import lib {url} auto → main (")), "{}", ran.stdout);
+    assert!(ran.stdout.contains(", no releases)"), "{}", ran.stdout);
+
+    // So it is listed without a connection too.
+    let mut bare = Command::new(assert_cmd::cargo::cargo_bin("api"));
+    bare.args(["--no-keychain", "--imports", "batch.api"])
+        .current_dir(&dir)
+        .env("API_IMPORT_CACHE", dir.join(".import-cache"))
+        .env_remove("API_CREDENTIALS_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let entries = listed(&finish(bare, ""));
+    assert_eq!(member(&entries[0], "ref"), "auto");
+    assert_eq!(member(&entries[0], "resolved"), "main");
+}
+
+#[test]
+fn auto_gives_a_cos_without_a_version_the_legacy_branch_or_nothing() {
+    let (_guard, dir) = temp();
+    let server = Server::start(NO_VERSION, Vec::new());
+    let with_legacy = branched_repository(&dir.join("with"), &["v26.2.7", "legacy"]);
+    let ran = run_batch(&dir, server.port, "-s", &auto_batch(&with_legacy));
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /about", "GET /which/legacy"]);
+    assert!(ran.stdout.contains("auto → legacy ("), "{}", ran.stdout);
+    assert!(ran.stdout.contains(", COS says no version)"), "{}", ran.stdout);
+
+    let without = branched_repository(&dir.join("without"), &["v26.2.7"]);
+    let ran = run_batch(&dir, server.port, "-s", &format!("GET /own\n{}", auto_batch(&without)));
+    assert!(!ran.ok);
+    assert!(
+        ran.stderr.contains(&format!(
+            "error: import {without}: this COS does not say its version, and the repository has no `legacy` branch"
+        )),
+        "{}",
+        ran.stderr
+    );
+    // Nothing of the batch was sent.
+    assert_eq!(server.sent(), ["GET /about"]);
+}
+
+#[test]
+fn auto_gives_a_cos_older_than_every_release_the_legacy_branch_or_nothing() {
+    let (_guard, dir) = temp();
+    let server = Server::start(r#"{"cos-base-version":"25.1.11"}"#, Vec::new());
+    let with_legacy = branched_repository(&dir.join("with"), &["v26.2.4", "v26.2.7", "legacy"]);
+    let ran = run_batch(&dir, server.port, "-s", &auto_batch(&with_legacy));
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /about", "GET /which/legacy"]);
+
+    let without = branched_repository(&dir.join("without"), &["v26.2.4", "v26.2.7"]);
+    let ran = run_batch(&dir, server.port, "-s", &auto_batch(&without));
+    assert!(!ran.ok);
+    assert!(
+        ran.stderr.contains("no release of it is for COS 25.1.11 (it has v26.2.4, v26.2.7), and it has no `legacy` branch"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(server.sent(), ["GET /about"]);
+}
+
+#[test]
+fn auto_reads_release_tags_and_prefixed_branches_and_orders_them_by_number() {
+    let (_guard, dir) = temp();
+    let repo = dir.join("repo");
+    let url = branched_repository(&repo, &["release/v26.2.9", "v26.2.10"]);
+    // A tag of `main`, annotated: a release too.
+    git(&repo, &["tag", "-a", "26.2.8", "-m", "release", "main"]);
+    for (version, expected, named) in [
+        ("26.2.8", "main", "26.2.8"),
+        ("26.2.9", "release-v26.2.9", "release/v26.2.9"),
+        ("26.2.10", "v26.2.10", "v26.2.10"),
+    ] {
+        let answer: &'static str = Box::leak(format!(r#"{{"cos-base-version":"{version}"}}"#).into_boxed_str());
+        let server = Server::start(answer, Vec::new());
+        let ran = run_batch(&dir, server.port, "-s", &auto_batch(&url));
+        assert!(ran.ok, "{version}: {}", ran.stderr);
+        assert_eq!(server.sent(), ["GET /about".to_string(), format!("GET /which/{expected}")], "{version}");
+        assert!(ran.stdout.contains(&format!("auto → {named} (")), "{version}: {}", ran.stdout);
+    }
+}
+
+#[test]
+fn auto_is_listed_with_the_ref_it_chose_and_previewed() {
+    let (_guard, dir) = temp();
+    let repo = dir.join("repo");
+    let url = branched_repository(&repo, &["v26.2.7"]);
+    let server = Server::start(BASED_ON_26_2_9, Vec::new());
+    let entries = listed(&list_imports(&dir, server.port, &[], &auto_batch(&url)));
+    assert_eq!(member_names(&entries[0]), ["file", "alias", "kind", "directory", "url", "ref", "resolved", "commit"]);
+    assert_eq!(member(&entries[0], "ref"), "auto");
+    assert_eq!(member(&entries[0], "resolved"), "v26.2.7");
+    assert_eq!(member(&entries[0], "commit"), git(&repo, &["rev-parse", "v26.2.7"]));
+    // The listing asked the COS its version and sent nothing else.
+    assert_eq!(server.sent(), ["GET /about"]);
+
+    // A ref that is written is listed as it was: no `resolved`.
+    let entries = listed(&list_imports(&dir, server.port, &[], &import_git("lib", &url, "v26.2.7")));
+    assert_eq!(member_names(&entries[0]), ["file", "alias", "kind", "directory", "url", "ref", "commit"]);
+    assert_eq!(server.sent(), Vec::<String>::new());
+
+    std::fs::write(dir.join("batch.api"), auto_batch(&url)).unwrap();
+    let mut cmd = api(&dir, server.port);
+    cmd.args(["-sp", "batch.api"]);
+    let ran = finish(cmd, "n\n");
+    assert!(ran.stderr.contains(&format!("import lib {url} auto → v26.2.7 (")), "{}", ran.stderr);
+    assert_eq!(server.sent(), ["GET /about"]);
+
+    // `--asserts` follows the import the same way.
+    let mut cmd = api(&dir, server.port);
+    cmd.args(["--asserts", "batch.api"]);
+    let ran = finish(cmd, "");
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(ran.stdout.trim(), "[]");
+}
+
+#[test]
+fn auto_without_a_connection_says_so_and_a_cos_that_does_not_answer_is_an_error() {
+    let (_guard, dir) = temp();
+    let url = branched_repository(&dir.join("repo"), &["v26.2.7"]);
+    std::fs::write(dir.join("batch.api"), auto_batch(&url)).unwrap();
+    let bare = |args: &[&str]| {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("api"));
+        cmd.args(args)
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("API_IMPORT_CACHE", dir.join(".import-cache"))
+            .env_remove("API_CREDENTIALS_FILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        finish(cmd, "")
+    };
+    let ran = bare(&["--no-keychain", "--imports", "batch.api"]);
+    assert!(!ran.ok);
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert!(
+        ran.stderr.contains(&format!(
+            "error: import {url}: its ref is `auto`, which goes by the version of the COS: there is no connection to ask"
+        )),
+        "{}",
+        ran.stderr
+    );
+
+    // Nothing listens on port 1.
+    let ran = bare(&["--no-keychain", "-b", "http://127.0.0.1:1", "-k", "x", "--imports", "batch.api"]);
+    assert!(!ran.ok);
+    assert!(ran.stderr.contains("which goes by the version of the COS: http://127.0.0.1:1 did not answer"), "{}", ran.stderr);
+
+    // A COS that answers with an error has not said its version.
+    let server = Server::start("1", Vec::new());
+    let base = format!("http://127.0.0.1:{}/missing", server.port);
+    let ran = bare(&["--no-keychain", "-b", &base, "-k", "x", "-s", "batch.api"]);
+    assert!(!ran.ok);
+    assert!(ran.stderr.contains("answered 404 Not Found to GET /about"), "{}", ran.stderr);
+
+    // A connection of the credentials file is used by a document command.
+    let server = Server::start(BASED_ON_26_2_9, Vec::new());
+    let credentials = dir.join("credentials.json");
+    std::fs::write(
+        &credentials,
+        format!(
+            r#"{{"connections":[{{"name":"local","url":"http://127.0.0.1:{}","auth_type":"key","credential":"k"}}],"default":"local"}}"#,
+            server.port
+        ),
+    )
+    .unwrap();
+    for args in [&["--no-keychain", "--imports", "batch.api"][..], &["--no-keychain", "-c", "local", "--imports", "batch.api"]] {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("api"));
+        cmd.args(args)
+            .current_dir(&dir)
+            .env("API_IMPORT_CACHE", dir.join(".import-cache"))
+            .env("API_CREDENTIALS_FILE", &credentials)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let entries = listed(&finish(cmd, ""));
+        assert_eq!(member(&entries[0], "resolved"), "v26.2.7", "{args:?}");
+        assert_eq!(server.sent(), ["GET /about"], "{args:?}");
+    }
+}
+
+#[test]
+fn auto_uses_what_it_chose_last_when_the_remote_is_gone_and_offline() {
+    let (_guard, dir) = temp();
+    let repo = dir.join("repo");
+    let url = branched_repository(&repo, &["v26.2.4", "v26.2.7"]);
+    let batch = auto_batch(&url);
+    let newer = Server::start(BASED_ON_26_2_9, Vec::new());
+    let older = Server::start(r#"{"cos-base-version":"26.2.5"}"#, Vec::new());
+
+    // Offline with nothing fetched yet: the error, and no git.
+    std::fs::write(dir.join("batch.api"), &batch).unwrap();
+    let ran = run_offline(&dir, newer.port, &["-s"]);
+    assert!(!ran.ok);
+    assert!(
+        ran.stderr.contains(&format!("import lib: {url} auto is not in the cache, and --offline-imports fetches nothing")),
+        "{}",
+        ran.stderr
+    );
+    newer.sent();
+
+    for (server, branch) in [(&newer, "v26.2.7"), (&older, "v26.2.4")] {
+        let ran = run_batch(&dir, server.port, "-s", &batch);
+        assert!(ran.ok, "{}", ran.stderr);
+        assert_eq!(server.sent(), ["GET /about".to_string(), format!("GET /which/{branch}")]);
+    }
+
+    // Offline: the COS is still asked, and what was chosen for its version runs.
+    for (server, branch) in [(&newer, "v26.2.7"), (&older, "v26.2.4")] {
+        let ran = run_offline(&dir, server.port, &["-s"]);
+        assert!(ran.ok, "{}", ran.stderr);
+        assert_eq!(server.sent(), ["GET /about".to_string(), format!("GET /which/{branch}")]);
+        assert!(ran.stdout.contains(&format!("auto → {branch} (")), "{}", ran.stdout);
+        assert!(ran.stdout.contains(", offline)"), "{}", ran.stdout);
+    }
+    // A version nothing was chosen for here is not in the cache.
+    let other = Server::start(r#"{"cos-base-version":"26.2.8"}"#, Vec::new());
+    let ran = run_offline(&dir, other.port, &["-s"]);
+    assert!(!ran.ok);
+    assert!(ran.stderr.contains("auto is not in the cache"), "{}", ran.stderr);
+
+    // The remote is gone: the same, marked as a cached copy.
+    std::fs::rename(&repo, dir.join("moved-away")).unwrap();
+    let ran = run_batch(&dir, older.port, "-s", &batch);
+    assert!(ran.ok, "{}", ran.stderr);
+    assert_eq!(older.sent(), ["GET /about", "GET /which/v26.2.4"]);
+    assert!(ran.stdout.contains("auto → v26.2.4 ("), "{}", ran.stdout);
+    assert!(ran.stdout.contains("cached copy: remote unreachable)"), "{}", ran.stdout);
+}
+
+#[test]
+fn auto_in_an_imported_file_goes_by_the_same_cos() {
+    let (_guard, dir) = temp();
+    let inner = branched_repository(&dir.join("inner"), &["v26.2.7"]);
+    let outer = dir.join("outer");
+    commit(&outer, &[("run.api", format!("import git lib {{ \"url\": \"{inner}\" }}\nlib/which.api\n").as_bytes())], None);
+    let server = Server::start(BASED_ON_26_2_9, Vec::new());
+    let batch = format!("import git out {{ \"url\": \"{}\" }}\nout/run.api\n", repo_url(&outer));
+    let ran = run_batch(&dir, server.port, "-s", &batch);
+    assert!(ran.ok, "{}", ran.stderr);
+    // The outer repository has no releases and asks nothing; the inner asks once.
+    assert_eq!(server.sent(), ["GET /about", "GET /which/v26.2.7"]);
+}
