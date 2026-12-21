@@ -2112,6 +2112,23 @@ api -sm params.json -m tooling.json seed.api   # tooling.json is only read
     secret): the cursor steps over it and `backspace` takes it out. What is
     said of the field says how many lines it holds (`must not be null  28
     lines`), of a secret too.
+    - **Until a key is pressed in the field, its first lines stand in rows
+      under its name**, to be looked at before enter writes them:
+
+      ```
+      └──certificate:
+      │  -----BEGIN CERTIFICATE-----
+      │  MIIEyjCCArKgAwIBAgIIG8/maByOzV4wDQYJKoZIhvcNAQELBQAwcTELMAkGA1UE
+      │  BhMCU0UxEjAQBgNVBAgTCVN0b2NraG9s  … 26 more lines
+      └──installPath:
+      ```
+
+      That is right after the paste, and whenever the cursor comes to a
+      field that holds such a value, from another field. Enter confirms
+      it as ever. Any other key makes the field one line again and does
+      what it does there. A secret is dots, a row a line. The terminal's
+      cursor is not drawn while the rows are there, and on a terminal too
+      short for them the field is one line throughout.
     - **The line ends and blanks behind the last line of a paste are
       dropped**: they can't be seen, and whether a selection took them is
       chance. A paste into an empty field loses the blanks in front too.

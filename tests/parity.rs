@@ -14961,9 +14961,28 @@ fn param_mode_asks_whether_a_written_line_break_is_one() {
 
     // The lines themselves, as a terminal pastes them, into a secret:
     // nothing is asked, and enter writes the key with its lines.
+    // Until a key is pressed its first lines stand in rows under the name
+    // of the field, dots for a secret, and the cursor is not drawn.
+    let mark = term.screen.len();
     term.paste(&format!("{}\r", key.replace('\n', "\r")));
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
+    let at = form.iter().position(|line| line == "  └──secretkey:").unwrap_or_else(|| panic!("{form:#?}"));
+    let dots = |count: usize| "•".repeat(count);
+    assert_eq!(
+        form[at + 1..at + 5],
+        [format!("  │  {}", dots(27)), format!("  │  {}", dots(4)), format!("  │  {}  … 1 more line", dots(4)), "  └──pem:".to_string()],
+        "{form:#?}"
+    );
+    assert!(term.screen[mark..].ends_with("\x1b[?25l"), "{:?}", &term.screen[mark..]);
+    assert!(!asked(&term) && form.iter().any(|line| line.ends_with("  4 lines")), "{form:#?}");
+    assert!(writes(&server).is_empty());
+    // A key in the field makes it one line again, and the cursor is drawn.
+    let mark = term.screen.len();
+    term.send(b"\x1b[D");
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    assert!(term.screen[mark..].ends_with("\x1b[?25h"), "{:?}", &term.screen[mark..]);
     assert_eq!(param_typed(&form, "secretkey"), "•".repeat(key.chars().count()), "{form:#?}");
     assert!(!asked(&term) && form.iter().any(|line| line.ends_with("  4 lines")), "{form:#?}");
     assert_eq!(form.last().unwrap(), PARAM_KEYS);
@@ -15044,6 +15063,19 @@ fn param_mode_asks_whether_a_written_line_break_is_one() {
     assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).iter().any(|line| line.contains("KEY-----↵AAAA↵BBBB↵-----END"))), "{}", term.screen);
     term.pump(Duration::from_millis(300));
     assert!(!asked(&term));
+    // Back in its field with an arrow, its lines stand in rows again, and
+    // an arrow away leaves it one line. Nothing is written by either.
+    let sent = server.seen();
+    term.send(b"\x1b[A");
+    assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).iter().any(|line| line == "  └──pem:")), "{}", term.screen);
+    term.pump(Duration::from_millis(300));
+    let form = param_form(&term, 100);
+    let at = form.iter().position(|line| line == "  └──pem:").unwrap();
+    assert_eq!(form[at + 1..at + 5], ["  │  -----BEGIN PRIVATE KEY-----", "  │  AAAA", "  │  BBBB  … 1 more line", "  └──note:"], "{form:#?}");
+    term.send(b"\x1b[B");
+    assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).iter().any(|line| line.contains("KEY-----↵AAAA↵BBBB↵-----END"))), "{}", term.screen);
+    term.pump(Duration::from_millis(300));
+    assert_eq!(server.seen(), sent);
 
     // A text whose `\n` is no line break: the cursor starts on no there.
     // `n` says so at once, and it is written as it is typed.

@@ -6,7 +6,9 @@
 # it into a field (the key is made there and then, and is used for nothing):
 #
 #   # 1. The lines themselves, as a .pem file has them. Nothing is asked:
-#   #    the field shows a ↵ for each line break, and enter writes it.
+#   #    its first lines stand in rows under the field, and enter writes
+#   #    it. Any other key makes it one line, a ↵ for each line break, and
+#   #    ↑ back to the field shows the rows again.
 #   openssl genpkey -algorithm RSA 2>/dev/null | pbcopy
 #
 #   # 2. One line with \n written out, as a JSON file or an environment
