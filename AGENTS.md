@@ -2090,7 +2090,8 @@ api -sm params.json -m tooling.json seed.api   # tooling.json is only read
     what the value is. A field that is empty and not typed in has none, and
     an empty field is still not written. Any other value is JSON where what
     is typed is JSON (`42`, `true`, `{"a": 1}`), in the colours of that
-    JSON, and text otherwise. `ctrl+u` empties the field.
+    JSON, and text otherwise. `ctrl+u` empties the field. A text that can
+    be read in more than one way is asked about (below).
   - **A list is typed as the JSON array it is** (`["kiosk", "24h"]`), also
     a list of texts: a field whose type is a list (`string[]`) is no text,
     and has no quotes drawn around it. What is no list there is not sent,
@@ -2105,6 +2106,84 @@ api -sm params.json -m tooling.json seed.api   # tooling.json is only read
     `backspace` and `delete` take out a character, `ctrl+w` the word in
     front, `ctrl+k` what is behind the cursor and `ctrl+u` all of it. Of a
     value too long for its line the part the cursor is in is shown.
+  - **A value of several lines is pasted with its lines**: a private key, a
+    certificate, as its `.pem` file has it. The field stays one line, and a
+    line break in it is one character, drawn as a dim `↵` (a dot in a
+    secret): the cursor steps over it and `backspace` takes it out. What is
+    said of the field says how many lines it holds (`must not be null  28
+    lines`), of a secret too.
+    - **The line ends and blanks behind the last line of a paste are
+      dropped**: they can't be seen, and whether a selection took them is
+      chance. A paste into an empty field loses the blanks in front too.
+    - In a field that holds a list, and where a list or an object is typed
+      into a field of no type, a pasted line end is no part of the value
+      and is dropped: JSON that was laid out over lines is pasted as it is.
+    - What is written and saved is JSON, so a line break is `\n` there:
+      `PUT <path> "-----BEGIN…\nMIIJ…"`, and one line in the parameters
+      file.
+  - **A text that can be read in more than one way is asked about, and is
+    not written before it is said which it is.** A key is often copied as
+    one line with `\n` written out, as a JSON file or an environment
+    variable has it, and `C:\new` is written the same way and means
+    something else. So nothing is read for escapes unasked: the readings
+    are listed under what is said of the field, with what each makes of the
+    text.
+
+    ```
+    api/v1/config/oauth2
+      └──privateKeyPem: •••••••••••••••••••••••••••••••••••••••••••••
+
+    must not be null
+    ❯ with line breaks   28 lines · 1 704 characters
+        -----BEGIN PRIVATE KEY-----
+        ••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••
+        … 25 more
+        -----END PRIVATE KEY-----
+      as typed           1 line · 1 731 characters
+
+    ↑/↓ to choose how it is read, enter to take it, esc to go back
+    ```
+
+    - **The readings of a text**: `as typed`, character for character,
+      which every text has. `with line breaks` (`escapes read` where no
+      line break is among them) for a text with a backslash that is the
+      inside of a JSON string: `\n`, `\r\n`, `\t`, `\"`, `\\` and `\uXXXX`
+      are read, every one of them. `without its quotes` for a text that
+      opens and closes with `"` and is a JSON string. Readings that make
+      the same value are one.
+    - **A text with one reading is not asked about**: `hunter2`, a key
+      pasted with its lines, and `C:\Users\name` and `^\d+$`, where `\U`
+      and `\d` are no escapes.
+    - **It is for a field that holds a text**: a secret, a string, and a
+      field of no type where what is typed is no JSON. There `"42"` in its
+      quotes is the JSON string it is, as ever, and nothing is asked.
+    - **A paste puts the cursor among the readings at once**, on the one
+      that reads the most. Typed key by key, the readings are listed as
+      soon as there are several, drawn again at every key, and the cursor
+      stays in the field: enter goes to them and writes nothing.
+    - **Among the readings `↑`/`↓` move, enter takes the one the cursor is
+      on**, and writes and asserts it as enter does a field, and esc goes
+      back to the field with nothing chosen. Any other key goes back to
+      the field too and does what it does there.
+    - **Under the reading the cursor is on stands its value**: its first
+      two lines and its last, with what is between them counted. A secret
+      is dots there, each line as long as it is, but for the armour of a
+      PEM block (`-----BEGIN PRIVATE KEY-----`), which says what kind of
+      key it is. On a terminal with no room for it the readings stand
+      alone.
+    - **The field then holds the value that was chosen**, a `↵` where a
+      line break was read, and is not asked about again until its text is
+      changed.
+    - **Nothing writes a text whose reading is not chosen**: an arrow
+      leaves its field as it is, with a red block behind it, and on the
+      last field the form does not end: the cursor goes to the readings of
+      the first such field.
+    - **A value that was given is not asked about**: a suggestion or a
+      default that is filled in, and the value that pasted parameters or a
+      parameters file have for the field. They are JSON and say what they
+      mean: `\n` there is a line break, and `\\n` a backslash and an `n`.
+    - **To type a line break, type `\n`** and take the reading with line
+      breaks. Enter confirms, as ever.
   - **An array or an object is on one line**, a blank behind each comma
     and colon (`["Ann", "Bob"]`), in the colours of the JSON it is. One
     that is suggested and confirmed is written as the value it is, also
@@ -2858,7 +2937,11 @@ Run it: `api -s workshop.api`.
 - **`$this/!!^.+$`, `{2}` in a pattern** → a `+` is written `%2B` (as it is, the request answers `400`: the selector addresses nothing), and a quantifier in braces is not read at all: the assertion fails for every value.
 - **`"@resolveValue"` beside `is`, on the assertion** → `400`: a directive stands where a value does, `"is": { "@resolveValue": "…" }`. And `{ "@resolveValue": "5" }` addresses nothing: a number is `{ "@value": 5 }`.
 - **A path in the form of `-m` that says `this server did not read the `@resolveValue` of the assertion`** → the server is from before directives were read in an assertion, and sent the directive back as written. The client does not write it. Run against a server that reads them.
-- **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name, and it shows as `""Ann""`. A value whose type is a string is the text that is typed, and the form draws the quotes around it.
+- **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the form draws the quotes of a text itself, so it shows as `""Ann""`, and the form asks which is meant: `without its quotes` is `Ann`, `as typed` has the quotes in the name.
+- **A key pasted into the form of `-m` that stops at a list of readings** → it was copied as one line with `\n` written out, which is also how a path such as `C:\new` is written. Enter takes `with line breaks`, the reading the cursor is on. Nothing was written before that.
+- **The form of `-m` that does not end on enter in its last field** → a field above holds a text whose reading was not chosen (a red block stands behind it), and the cursor went to its readings. Choose one, or empty the field (`ctrl+u`).
+- **A key that is one long line on the server, written by a client up to 3.5.12** → the form dropped the line breaks of a paste, and wrote a `\n` that was written out as a backslash and an `n`. Paste it again.
+- **A pasted key that is confirmed halfway, on a terminal without bracketed paste** → such a terminal sends a pasted line break as enter. Paste the key as one line with `\n` written out, and take the reading with line breaks.
 - **`-b` alone, expecting the default connection's key** → none is sent, and the request is answered `401`. Add `-k`, or `-c <name>` to lend that connection's credential to the other host.
 - **`"token_env": "<the token>"`** → rejected or reported as an unset variable. It takes the *name* of an environment variable, so the secret stays out of the file.
 - **`import dir cl { "path": "cl" }`** → `import alias … clashes`. An alias can't share its name with a file or directory next to the `.api` file; name the alias something else.
@@ -2905,6 +2988,7 @@ Run it: `api -s workshop.api`.
 - A file that only works with a setting should say so itself: `set { "fail-fast": true }` above its `PUT /assert` lines, `"include-nulls": true` in a file whose output is applied elsewhere. It then runs the same by hand as from a tool.
 - Add `-f` (`-sf`) so a failed request stops the batch: check the exit code, and on failure read the error body from the end of stdout (everything after the last `└─HTTP/1.1 …` line; it is usually several lines of JSON). Without it a batch exits 0 however many plain requests failed.
 - Open a file with a [describe block](#describe-block) (`title`, `description`, `docsLink`) so a tool or a person can tell what it does; read one with `api --describe file.api`, which sends nothing.
+- A key or a certificate is pasted into the form of `-m` as it is, in its lines or as one line with `\n` written out. In a parameters file it is a JSON string, one line with `\n`: nothing asks there, since JSON says what it means.
 - At the form of `-m` with values that should have been set, don't type them one by one: paste the parameters, the whole file or more than one of them in a list, and each field takes its own.
 - For a value that is generated and must be the same everywhere (a key that two environments share), give its assertion a `default` that generates it and run every environment with the same parameters file, `--save-secrets` beside it where the value is a secret: the first run generates and saves it, and the others write what the file has.
 - A parameters file need not be written by hand: `touch params.json` and one run of `api -sm params.json file.api` at a terminal saves what is typed in the form to it.
