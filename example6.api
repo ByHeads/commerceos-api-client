@@ -11,7 +11,9 @@
 #
 #   # 2. One line with \n written out, as a JSON file or an environment
 #   #    variable has it. A line under the field asks whether they are line
-#   #    breaks: enter or y says yes, n says no, ←/→ choose, esc goes back.
+#   #    breaks, with the cursor on yes: enter or y says yes, n says no, ←/→
+#   #    choose, esc goes back. Over it the text is shown as the answer the
+#   #    cursor is on makes it: move between yes and no to see both.
 #   openssl genpkey -algorithm RSA 2>/dev/null | awk 'NR>1{printf "\\n"}{printf "%s",$0}' | pbcopy
 #
 #   # 3. The same with \r\n written out: it is asked about as that, and
@@ -21,7 +23,9 @@
 # `privateKey` is a secret and is dots; `certificate` is a text, and shows
 # what is pasted. In `installPath` and `greeting`, type:
 #
-#   C:\new            asked: yes is a line break, no a backslash and an n
+#   C:\new            asked, the cursor on no: yes is a line break, no a
+#                     backslash and an n
+#   a\nb\nc\nd        asked, the cursor on yes: three \n or more
 #   C:\Users\me       not asked: no \n is written out in it
 #   first\nsecond     the question is there as soon as the \n is; enter goes to it
 #   a\\nb             not asked: the backslash is written out itself

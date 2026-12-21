@@ -17069,6 +17069,117 @@ fn with_line_breaks_read(text: &str) -> String {
     out
 }
 
+/// Whether the line breaks written out in `text` are most likely line
+/// breaks: the answer the cursor starts on where it is asked. A `\r\n` is,
+/// since nothing else is written so, and so is what a block of PEM has
+/// (`-----BEGIN`) and a text with three of them or more. One or two `\n`
+/// alone may as well be a path (`C:\new`), and start on no.
+fn line_breaks_are_likely(text: &str) -> bool {
+    let found = written_line_breaks(text);
+    found.iter().any(|(from, to)| to - from == 4) || found.len() >= 3 || (!found.is_empty() && text.contains("-----BEGIN"))
+}
+
+/// How many rows show what a text is under each answer, while it is asked
+/// whether its line breaks are line breaks.
+const PREVIEW_ROWS: usize = 3;
+
+/// What the text of a field is under the answer the cursor is on, in
+/// `PREVIEW_ROWS` rows of at most `room` columns. Under yes each row is a
+/// line of it, the first three, and the last says how many more there are.
+/// Under no it is the text as it is typed, folded over the rows and cut
+/// where they end. Of a secret every character is a dot but the line breaks
+/// that are written out, so that its shape is what shows. With each row
+/// comes what is said behind it, dimmed.
+fn line_break_preview(text: &str, secret: bool, yes: bool, room: usize) -> Vec<(String, String)> {
+    let breaks = written_line_breaks(text);
+    // What is drawn, character for character: a line break that is written
+    // out is as it is typed, and one that is in the text is one character.
+    let drawn = |from: usize, to: usize| -> String {
+        text[from..to]
+            .chars()
+            .map(|c| match c {
+                '\n' => LINE_END.to_string(),
+                '\r' => "␍".to_string(),
+                _ if secret => SECRET_DOT.to_string(),
+                c => c.to_string(),
+            })
+            .collect()
+    };
+    let cut = |line: &str, room: usize| -> String {
+        if str_width(line) <= room {
+            return line.to_string();
+        }
+        let mut out = String::new();
+        let mut width = 0;
+        for c in line.chars() {
+            if width + char_width(c) + 1 > room {
+                break;
+            }
+            width += char_width(c);
+            out.push(c);
+        }
+        if room > 0 {
+            out.push('…');
+        }
+        out
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if yes {
+        let read = with_line_breaks_read(text);
+        let lines: Vec<&str> = read.split('\n').collect();
+        for (at, line) in lines.iter().take(PREVIEW_ROWS).enumerate() {
+            let line: String = if secret { SECRET_DOT.repeat(line.chars().count()) } else { line.replace('\r', "␍") };
+            let more = lines.len().saturating_sub(PREVIEW_ROWS);
+            let said = match (at + 1 == PREVIEW_ROWS, more) {
+                (true, 1) => "  … 1 more line".to_string(),
+                (true, 2..) => format!("  … {} more lines", grouped(more)),
+                _ => String::new(),
+            };
+            let said = if str_width(&said) + 4 <= room { said } else { String::new() };
+            rows.push((cut(&line, room - str_width(&said)), said));
+        }
+    } else {
+        // The text as it is typed, with what is written out in it. A
+        // line break that is written out is not folded apart, where a row
+        // has room for it whole.
+        let mut rest: Vec<String> = Vec::new();
+        let mut from = 0;
+        for (start, end) in breaks {
+            rest.extend(drawn(from, start).chars().map(String::from));
+            rest.push(text[start..end].to_string());
+            from = end;
+        }
+        rest.extend(drawn(from, text.len()).chars().map(String::from));
+        if room < 5 {
+            rest = rest.concat().chars().map(String::from).collect();
+        }
+        rest.reverse();
+        while rows.len() < PREVIEW_ROWS && !rest.is_empty() {
+            let last = rows.len() + 1 == PREVIEW_ROWS;
+            let (mut row, mut width) = (String::new(), 0);
+            while let Some(piece) = rest.last() {
+                // The last row keeps a column for the mark that it is cut.
+                let keep = usize::from(last && rest.len() > 1);
+                if width + str_width(piece) + keep > room {
+                    break;
+                }
+                width += str_width(piece);
+                row.push_str(piece);
+                rest.pop();
+            }
+            if row.is_empty() {
+                break;
+            }
+            if last && !rest.is_empty() {
+                row.push('…');
+            }
+            rows.push((row, String::new()));
+        }
+    }
+    rows.resize(PREVIEW_ROWS, (String::new(), String::new()));
+    rows
+}
+
 /// What of a paste goes into the field of `row`, where the cursor stands.
 /// The line ends of a paste are line breaks (a terminal sends them as
 /// carriage returns) and stay, in a field that holds a text; in one that
@@ -18718,7 +18829,8 @@ fn flash_shade(ms: u128) -> Option<u16> {
 /// A text with line breaks written out in it (`\n`) has a line under its
 /// field that asks whether they are line breaks, drawn again at every key.
 /// `answer` is the answer the cursor is on while it is in that line: yes
-/// or no.
+/// or no. The value then stands under the name of its field as that answer
+/// makes it, in `PREVIEW_ROWS` rows, where there is room for them.
 fn param_form_lines_with(
     rows: &[ParamRow],
     chosen: usize,
@@ -18749,7 +18861,7 @@ fn param_form_lines_with(
     // bold, and a value that is an array or an object in the colours of the
     // JSON it is. The other fields are faded, so that the one stands out.
     let longest = rows.iter().filter(|row| row.is_asked()).map(|row| str_width(&named(row).1)).max().unwrap_or(0);
-    let fields = |width: usize| -> (Vec<String>, usize) {
+    let fields = |width: usize, previewed: bool| -> (Vec<String>, usize) {
         let name_width = longest.min((width.saturating_sub(7) / 2).max(1));
         let value_room = width.saturating_sub(7 + name_width);
         let mut units: Vec<String> = Vec::new();
@@ -18787,6 +18899,13 @@ fn param_form_lines_with(
             let fits = cut == typed;
             let value = if quoted { format!("\"{}\"", cut) } else { cut };
             let lead = format!("  {}{}:{} ", BRANCH, name, pad);
+            // While it is asked how its text is read, the value stands
+            // under the name, as the answer makes it.
+            if at == chosen && previewed {
+                column = str_width(&lead).min(width);
+                units.push(format!("  {}{}:", BRANCH.dimmed(), name.bold()));
+                continue;
+            }
             let plain = format!("{}{}", lead, value);
             // On a terminal too narrow for a name and a value the line is cut.
             let line = if str_width(&plain) > width {
@@ -18890,9 +19009,9 @@ fn param_form_lines_with(
         (format!("  {} {} {} {}", "└────".dimmed(), question, yes, no), column)
     });
     // A path is said once over the fields that follow each other under it.
-    let cost = |first: usize, last: usize| -> usize {
+    let cost = |first: usize, last: usize, preview: usize| -> usize {
         let mut said: Option<&String> = None;
-        let mut total = usize::from(asked.is_some() && first <= chosen && chosen <= last);
+        let mut total = if asked.is_some() && first <= chosen && chosen <= last { 1 + preview } else { 0 };
         for heading in &headings[first..=last] {
             total += 1 + usize::from(heading.is_some() && heading.as_ref() != said);
             said = heading.as_ref();
@@ -18908,6 +19027,14 @@ fn param_form_lines_with(
         usize::from(title) + tree + info + if blanks { usize::from(title) + 1 + usize::from(info > 0) } else { 0 } + 1
     };
     // The field that is typed in keeps the path it stands under.
+    // What the text is under the answer the cursor is on is the first to
+    // go: it is there where its field, the title and what is said of the
+    // field have room beside it.
+    let preview = match answer.filter(|_| asked.is_some() && width >= 12) {
+        Some(_) if avail == usize::MAX || total(true, cost(chosen, chosen, PREVIEW_ROWS), info.len(), true) <= avail => PREVIEW_ROWS,
+        _ => 0,
+    };
+    let cost = |first: usize, last: usize| cost(first, last, preview);
     let own = cost(chosen, chosen);
     let blanks = avail == usize::MAX || total(true, cost(0, headings.len() - 1), info.len(), true) <= avail;
     while !info.is_empty() && total(true, own, info.len(), blanks) > avail {
@@ -18922,7 +19049,14 @@ fn param_form_lines_with(
     while last + 1 < headings.len() && cost(first, last + 1) <= fits {
         last += 1;
     }
-    let (units, mut column) = fields(width);
+    let (units, mut column) = fields(width, preview > 0);
+    let previewed: Vec<String> = match answer.filter(|_| preview > 0) {
+        Some(yes) => line_break_preview(&row.text, row.secret, yes, width.saturating_sub(5))
+            .into_iter()
+            .map(|(text, said)| format!("  {}  {}{}", "│".dimmed(), text, said.dimmed()).trim_end().to_string())
+            .collect(),
+        None => Vec::new(),
+    };
     let mut tree: Vec<String> = Vec::new();
     let mut line = 0;
     let mut said: Option<String> = None;
@@ -18938,6 +19072,7 @@ fn param_form_lines_with(
         // What is asked of the field stands under it, and has the cursor
         // while it is answered.
         if let Some((question, on_answer)) = asked.as_ref().filter(|_| at == chosen) {
+            tree.extend(previewed.iter().cloned());
             if answer.is_some() {
                 (line, column) = (tree.len(), *on_answer);
             }
@@ -19099,6 +19234,12 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
             queue!(screen, cursor::MoveUp(below))?;
         }
         queue!(screen, cursor::MoveToColumn(column as u16))?;
+        // On what is asked the answer that is marked is the cursor: the
+        // terminal's own is not drawn over it.
+        match answer.is_some() && rows[chosen].question().is_some() {
+            true => queue!(screen, cursor::Hide)?,
+            false => queue!(screen, cursor::Show)?,
+        }
         screen.flush()?;
         above = line as u16;
 
@@ -19160,7 +19301,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
                 Pasted::Text => {
                     let pasted = pasted_into_field(&text, row);
                     row.insert(&pasted);
-                    answer = Some(true).filter(|_| row.question().is_some());
+                    answer = row.question().map(|_| line_breaks_are_likely(&row.text));
                 }
                 Pasted::Refused(why) => {
                     notice = Some((format!("not taken: {}", why), true));
@@ -19187,7 +19328,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
                         Some(at) => chosen = at,
                         None => break Ok(FormEnd::Write),
                     }
-                    answer = Some(true).filter(|_| rows[chosen].question().is_some());
+                    answer = rows[chosen].question().map(|_| line_breaks_are_likely(&rows[chosen].text));
                     if !is_wrong(&rows[chosen]) {
                         flash = None;
                     }
@@ -19204,7 +19345,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
                         if rows[chosen].question().is_some() {
                             // A text with line breaks written out: enter
                             // goes to what is asked of it, and writes nothing.
-                            answer = Some(true);
+                            answer = Some(line_breaks_are_likely(&rows[chosen].text));
                         } else if !confirm(check, rows, chosen, &mut flash) {
                             // The cursor stays in the field that is wrong.
                         } else if place + 1 < asked.len() {
@@ -19219,7 +19360,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
                                 Some(wrong) => chosen = wrong,
                                 None => break Ok(FormEnd::Write),
                             }
-                            answer = Some(true).filter(|_| rows[chosen].question().is_some());
+                            answer = rows[chosen].question().map(|_| line_breaks_are_likely(&rows[chosen].text));
                         }
                     }
                     // An arrow leaves the field, and what was typed in it
@@ -19272,7 +19413,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
     if above > 0 {
         let _ = queue!(screen, cursor::MoveUp(above));
     }
-    let _ = execute!(screen, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown), DisableBracketedPaste);
+    let _ = execute!(screen, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown), cursor::Show, DisableBracketedPaste);
     if !was_raw {
         terminal::disable_raw_mode()?;
     }
@@ -44344,8 +44485,8 @@ PUT /flags/open true   > /tmp/f.json
         }
         // Of a secret the same is asked, and the field is dots.
         let secret = vec![pasted(key_field("secret?"), &KEY.replace('\n', "\\n"))];
-        let (lines, line, _) = drawn(&secret, 0, 100, 40, Some(true));
-        assert_eq!(lines[line - 1..=line], [format!("  └──privateKeyPem: {}", "•".repeat(66)), question.clone()], "{lines:#?}");
+        let (lines, line, _) = drawn(&secret, 0, 100, 40, None);
+        assert_eq!(lines[line..=line + 1], [format!("  └──privateKeyPem: {}", "•".repeat(66)), question.clone()], "{lines:#?}");
         assert!(!lines.iter().any(|line| line.contains("BEGIN") || line.ends_with(" lines")), "{lines:#?}");
         // On a terminal with little room the field and what is asked of it
         // are what stays, and the cursor is where it is.
@@ -44353,8 +44494,10 @@ PUT /flags/open true   > /tmp/f.json
             let (lines, line, _) = drawn(&rows, 0, 100, height, Some(false));
             assert!(lines.len() < height && lines[line] == question, "{height}: {lines:#?}");
             // With room for more than one line of the tree, its field is
-            // there above it.
+            // there above it. What the text is under the answer is not:
+            // it is the first to go.
             assert_eq!(line > 0 && lines[line - 1].starts_with("  └──privateKeyPem: "), height > 3, "{height}: {lines:#?}");
+            assert!(!lines.iter().any(|line| line.starts_with("  │")), "{height}: {lines:#?}");
             let (lines, line, _) = drawn(&rows, 0, 100, height, None);
             assert!(lines.len() < height && lines[line].starts_with("  └──privateKeyPem: "), "{height}: {lines:#?}");
         }
@@ -44366,6 +44509,86 @@ PUT /flags/open true   > /tmp/f.json
         // A field it is still to be said of, and that the cursor has left,
         // has no such line: it is asked where the cursor is.
         assert!(!drawn(&rows, 1, 100, 40, None).0.iter().any(|line| line.contains("treat inline")));
+    }
+
+    #[test]
+    fn the_answer_the_cursor_starts_on_is_the_likely_one() {
+        // A `\r\n`, a block of PEM and three line breaks or more are line
+        // breaks. One or two `\n` alone may be a path.
+        for (text, yes) in [
+            ("a\\r\\nb", true),
+            ("-----BEGIN CERTIFICATE-----\\nMIIE", true),
+            ("a\\nb\\nc\\nd", true),
+            ("a\\nb\\r\\nc", true),
+            ("C:\\new", false),
+            ("C:\\new\\notes", false),
+            ("C:\\Users\\name", false),
+            ("a\\\\r\\\\nb\\nc", false),
+        ] {
+            assert_eq!(line_breaks_are_likely(text), yes, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_shown_as_the_answer_makes_it() {
+        let rows = |text: &str, secret: bool, yes: bool, room: usize| -> Vec<String> {
+            line_break_preview(text, secret, yes, room).into_iter().map(|(text, said)| format!("{text}{said}")).collect()
+        };
+        let one_line = KEY.replace('\n', "\\r\\n");
+        // Yes: a row a line, the first three, and how many more there are.
+        assert_eq!(rows(&one_line, false, true, 60), ["-----BEGIN PRIVATE KEY-----", "AAAA", "BBBB  … 1 more line"]);
+        // No: the text as it is typed, folded over the rows.
+        assert_eq!(rows(&one_line, false, false, 80), [one_line.as_str(), "", ""]);
+        let folded = |room: usize| -> Vec<String> { one_line.chars().collect::<Vec<_>>().chunks(room).map(|row| row.iter().collect()).collect() };
+        // A line break that is written out is not folded apart.
+        assert_eq!(rows(&one_line, false, false, 30), ["-----BEGIN PRIVATE KEY-----", "\\r\\nAAAA\\r\\nBBBB\\r\\n-----END P", "RIVATE KEY-----"]);
+        // What does not fit in the rows is cut, in both.
+        let (no, yes) = (rows(&one_line, false, false, 12), rows(&one_line, false, true, 12));
+        assert_eq!(no, ["-----BEGIN P", "RIVATE KEY--", "---\\r\\nAAAA…"]);
+        assert_eq!(yes, ["-----BEGIN …", "AAAA", "BBBB"]);
+        // Of a secret the shape is what shows: every character is a dot
+        // but the line breaks that are written out.
+        assert_eq!(rows("ab\\ncd\\r\\nef", true, false, 40), ["••\\n••\\r\\n••", "", ""]);
+        assert_eq!(rows("ab\\ncd\\r\\nef", true, true, 40), ["••", "••", "••"]);
+        // It is as high under one answer as under the other, whatever the
+        // text, so that what is asked stands where it stood.
+        assert_eq!(rows("C:\\new", false, true, 40), ["C:", "ew", ""]);
+        assert_eq!(rows("C:\\new", false, false, 40), ["C:\\new", "", ""]);
+        // A line break that is in the text already is one under both.
+        assert_eq!(rows("a\nb\\nc\\nd\\ne", false, true, 40), ["a", "b", "c  … 2 more lines"]);
+        assert_eq!(rows("a\nb\\nc", false, false, 40), ["a↵b\\nc", "", ""]);
+        for (room, yes) in [(0, true), (0, false), (1, true), (1, false), (3, true), (3, false)] {
+            let drawn = rows(&one_line, true, yes, room);
+            assert!(drawn.len() == PREVIEW_ROWS && drawn.iter().all(|row| str_width(row) <= room), "{room}: {drawn:?}");
+        }
+
+        // In the form it stands under the name of its field, which has no
+        // value behind it then, and over what is asked.
+        let fields = vec![pasted(key_field("secret?"), &one_line), key_field("string")];
+        let drawn = |answer: Option<bool>| -> (Vec<String>, usize) {
+            let (lines, line, _) = param_form_lines_with(&fields, 0, 100, 40, None, None, answer);
+            (lines.iter().map(|line| visible_text(line).trim_end().to_string()).collect(), line)
+        };
+        let question = format!("  └──── {ASKS_RN} yes no");
+        let (lines, line) = drawn(Some(true));
+        let dots = |count: usize| "•".repeat(count);
+        assert_eq!(
+            lines[line - 4..=line],
+            ["  └──privateKeyPem:".to_string(), format!("  │  {}", dots(27)), format!("  │  {}", dots(4)), format!("  │  {}  … 1 more line", dots(4)), question.clone()],
+            "{lines:#?}"
+        );
+        let (lines, at) = drawn(Some(false));
+        assert_eq!(at, line);
+        assert_eq!(
+            lines[line - 4..=line],
+            ["  └──privateKeyPem:".to_string(), format!("  │  {0}\\r\\n{1}\\r\\n{1}\\r\\n{2}", dots(27), dots(4), dots(25)), "  │".to_string(), "  │".to_string(), question.clone()],
+            "{lines:#?}"
+        );
+        assert!(!lines.iter().any(|line| line.contains("BEGIN")), "{lines:#?}");
+        // While the cursor is in the field the value is behind its name.
+        let (lines, line) = drawn(None);
+        assert!(lines[line].starts_with("  └──privateKeyPem: •") && lines[line + 1] == question, "{lines:#?}");
+        assert!(!lines.iter().any(|line| line.starts_with("  │")), "{lines:#?}");
     }
 
     #[test]

@@ -2156,14 +2156,45 @@ api -sm params.json -m tooling.json seed.api   # tooling.json is only read
     - **It is for a field that holds a text**: a secret, a string, and a
       field of no type where what is typed is no JSON. There a text in its
       quotes is the JSON string it is, as ever, and nothing is asked.
-    - **A paste puts the cursor on the question at once**, on yes. Typed
-      key by key, the line is there as soon as a `\n` is, and the cursor
-      stays in the field: enter goes to the question and writes nothing.
+    - **A paste puts the cursor on the question at once.** Typed key by
+      key, the line is there as soon as a `\n` is, and the cursor stays in
+      the field: enter goes to the question and writes nothing.
     - **At the question `←`/`→` move between yes and no, and enter takes
-      the one the cursor is on**, which is the one that is marked. `y` and
-      `n` say it at once. What is said is written and asserted as enter
-      does a field. Esc goes back to the field with nothing said, and any
-      other key goes back to it too and does what it does there.
+      the one the cursor is on**, which is the one that is marked: the
+      terminal's own cursor is not drawn there. `y` and `n` say it at
+      once. What is said is written and asserted as enter does a field.
+      Esc goes back to the field with nothing said, and any other key goes
+      back to it too and does what it does there.
+    - **The cursor starts on the answer that is likely.** On yes for a
+      text with a `\r\n` in it, which nothing else is written as, for one
+      with `-----BEGIN` in it, and for one with three `\n` or more. On no
+      for any other: one or two `\n` alone may be a path (`C:\new`). It is
+      where the cursor starts and no more: nothing is said before enter,
+      `y` or `n`.
+    - **At the question the text is shown as the answer makes it**, in
+      three rows under the name of its field, and it changes as the cursor
+      moves between the answers:
+
+      ```
+      └──certificate:                          └──certificate:
+      │  -----BEGIN CERTIFICATE-----            │  -----BEGIN CERTIFICATE-----\r\nMIIEyjCCArKg…
+      │  MIIEyjCCArKgAwIBAgIIG8/maByOzV4w       │
+      │  BhMCU0UxEjAQ  … 26 more lines          │
+      └──── treat inline \r\n … yes no         └──── treat inline \r\n … yes no
+      ```
+
+      - **Under yes a row is a line**, the first three, and the third says
+        how many more there are. A line too long for its row is cut (`…`).
+      - **Under no it is the text as it is typed**, folded over the three
+        rows and cut where they end.
+      - **It is three rows under both**, so what is asked stands where it
+        stood.
+      - **Of a secret every character is a dot but the `\n` and `\r\n`
+        that are written out**: what shows is where its lines break, and
+        not what it holds.
+      - On a terminal too short for it the three rows are the first to go,
+        and the field is drawn as it is elsewhere. While the cursor is in
+        the field, the value stands behind its name as ever.
     - **Nothing writes a text it is still to be said of**: an arrow leaves
       its field as it is, with a red block behind it, and on the last field
       the form does not end: the cursor goes to the question of the first
@@ -2928,8 +2959,9 @@ Run it: `api -s workshop.api`.
 - **`"@resolveValue"` beside `is`, on the assertion** → `400`: a directive stands where a value does, `"is": { "@resolveValue": "…" }`. And `{ "@resolveValue": "5" }` addresses nothing: a number is `{ "@value": 5 }`.
 - **A path in the form of `-m` that says `this server did not read the `@resolveValue` of the assertion`** → the server is from before directives were read in an assertion, and sent the directive back as written. The client does not write it. Run against a server that reads them.
 - **Typing `"Ann"` with its quotes for a name in the form of `-m`** → the quotes are part of the name, and it shows as `""Ann""`. A value whose type is a string is the text that is typed, and the form draws the quotes around it.
-- **A key pasted into the form of `-m` that stops at `treat inline \n as line breaks?`** → it was copied as one line with `\n` written out. Enter, or `y`, says yes. Nothing was written before that.
-- **A path that the form of `-m` asks `treat inline \n as line breaks?` about** → `C:\new` and `C:\Users\name` have a `\n` in them. Say no (`n`), and the text is written as it is typed.
+- **A key pasted into the form of `-m` that stops at `treat inline \n as line breaks?`** → it was copied as one line with `\n` written out. The cursor is on yes there, and the text is shown as yes makes it: enter, or `y`, says so. Nothing was written before that.
+- **A path that the form of `-m` asks `treat inline \n as line breaks?` about** → `C:\new` and `C:\Users\name` have a `\n` in them. The cursor starts on no for such a text: enter, or `n`, says so, and the text is written as it is typed.
+- **Enter at `treat inline \n as line breaks?` that took the wrong answer** → enter takes the answer that is marked, and which one the cursor starts on goes by the text: yes for a `\r\n`, a `-----BEGIN` or three `\n` or more, and else no. The rows over the question show the text as the marked answer makes it. Empty the field (`ctrl+u`) and type it again to be asked again.
 - **Expecting yes to read `\t`, `\"` or the quotes around a pasted string** → only `\n` and `\r\n` are read. A key copied out of a JSON file in its quotes keeps them: copy what is between the quotes.
 - **The form of `-m` that does not end on enter in its last field** → a field above holds a text with a `\n` it was not said of (a red block stands behind it), and the cursor went to its question. Answer it, or empty the field (`ctrl+u`).
 - **A key that is one long line on the server, written by a client up to 3.5.12** → the form dropped the line breaks of a paste, and wrote a `\n` that was written out as a backslash and an `n`. Paste it again.

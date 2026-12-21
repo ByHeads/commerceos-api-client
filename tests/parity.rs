@@ -14926,6 +14926,11 @@ const PARAM_KEYS: &str = "↑/↓ to move, tab for suggestions, enter to confirm
 /// the field, which goes to the question, not by an arrow that leaves the
 /// field, and esc at the question goes back to the field. What is written
 /// and saved is JSON, a line break `\n`.
+///
+/// While it is answered the text stands under the name of its field as the
+/// answer the cursor is on makes it, the terminal's cursor is not drawn,
+/// and the answer the cursor starts on is the likely one: yes for a key,
+/// no for `C:\new`.
 #[cfg(unix)]
 #[test]
 fn param_mode_asks_whether_a_written_line_break_is_one() {
@@ -14976,20 +14981,35 @@ fn param_mode_asks_whether_a_written_line_break_is_one() {
     term.paste(&key.replace('\n', "\\n"));
     assert!(pump_until(&mut term, Duration::from_secs(5), asked), "{}", term.screen);
     term.pump(Duration::from_millis(300));
+    // The field and the lines under it, down to what is asked.
+    let previewed = |term: &pty::Prompt, name: &str| -> Vec<String> {
+        let form = param_form(term, 100);
+        let at = form.iter().position(|line| line.starts_with(&format!("  └──{name}:"))).unwrap_or_else(|| panic!("{form:#?}"));
+        let end = form.iter().position(|line| line.contains("treat inline")).unwrap_or_else(|| panic!("{form:#?}"));
+        form[at..=end].to_vec()
+    };
     let form = param_form(&term, 100);
-    assert_eq!(under(&term, "pem"), QUESTION, "{form:#?}");
     assert_eq!(form.last().unwrap(), QUESTION_KEYS);
-    assert_eq!(param_typed(&form, "pem"), format!("\"{}\"", key.replace('\n', "\\n")));
+    // A key: the cursor starts on yes, and the text is shown as yes makes
+    // it, under the name of its field. The terminal's cursor is not drawn.
+    assert_eq!(
+        previewed(&term, "pem"),
+        ["  └──pem:", "  │  -----BEGIN PRIVATE KEY-----", "  │  AAAA", "  │  BBBB  … 1 more line", QUESTION],
+        "{form:#?}"
+    );
     assert!(term.screen[mark..].contains("\x1b[7myes\x1b[0m no"), "{:?}", &term.screen[mark..]);
-    // Right goes to no, and left back.
+    assert!(term.screen[mark..].ends_with("\x1b[?25l"), "{:?}", &term.screen[mark..]);
+    // Right goes to no, which shows the text as it is typed, and left back.
     let mark = term.screen.len();
     term.send(b"\x1b[C");
     term.pump(Duration::from_millis(300));
     assert!(term.screen[mark..].contains("yes \x1b[7mno\x1b[0m"), "{:?}", &term.screen[mark..]);
+    assert_eq!(previewed(&term, "pem"), ["  └──pem:", &format!("  │  {}", key.replace('\n', "\\n")), "  │", "  │", QUESTION]);
     let mark = term.screen.len();
     term.send(b"\x1b[D");
     term.pump(Duration::from_millis(300));
     assert!(term.screen[mark..].contains("\x1b[7myes\x1b[0m no"), "{:?}", &term.screen[mark..]);
+    assert_eq!(previewed(&term, "pem")[1..4], ["  │  -----BEGIN PRIVATE KEY-----", "  │  AAAA", "  │  BBBB  … 1 more line"]);
     // Esc goes back to the field with nothing said: the form is still
     // there, the question too, and neither answer is marked.
     let mark = term.screen.len();
@@ -14998,6 +15018,9 @@ fn param_mode_asks_whether_a_written_line_break_is_one() {
     term.pump(Duration::from_millis(300));
     assert_eq!(under(&term, "pem"), QUESTION);
     assert!(!term.screen[mark..].contains("\x1b[7m"), "{:?}", &term.screen[mark..]);
+    // The value is behind the name of its field again, and the cursor is drawn.
+    assert_eq!(param_typed(&param_form(&term, 100), "pem"), format!("\"{}\"", key.replace('\n', "\\n")));
+    assert!(term.screen[mark..].ends_with("\x1b[?25h"), "{:?}", &term.screen[mark..]);
     // An arrow that leaves the field writes nothing of it, and the field
     // keeps what was typed. It is asked where the cursor is.
     term.send(b"\x1b[B");
@@ -15022,12 +15045,14 @@ fn param_mode_asks_whether_a_written_line_break_is_one() {
     term.pump(Duration::from_millis(300));
     assert!(!asked(&term));
 
-    // A text whose `\n` is no line break: `n` says so at once, and it is
-    // written as it is typed.
+    // A text whose `\n` is no line break: the cursor starts on no there.
+    // `n` says so at once, and it is written as it is typed.
+    let mark = term.screen.len();
     term.paste("C:\\new");
     assert!(pump_until(&mut term, Duration::from_secs(5), asked), "{}", term.screen);
     term.pump(Duration::from_millis(300));
-    assert_eq!(under(&term, "note"), QUESTION);
+    assert_eq!(previewed(&term, "note"), ["  └──note:", "  │  C:\\new", "  │", "  │", QUESTION]);
+    assert!(term.screen[mark..].contains("yes \x1b[7mno\x1b[0m"), "{:?}", &term.screen[mark..]);
     term.send(b"n");
     assert!(pump_until(&mut term, Duration::from_secs(10), |_| writes(&server).len() == 3), "{}", term.screen);
     assert_eq!(writes(&server)[2], "PUT /param/typed/note \"C:\\\\new\"");
@@ -15041,6 +15066,8 @@ fn param_mode_asks_whether_a_written_line_break_is_one() {
     assert!(pump_until(&mut term, Duration::from_secs(5), asked), "{}", term.screen);
     term.pump(Duration::from_millis(300));
     assert_eq!(param_form(&term, 100).iter().find(|line| line.contains("treat inline")).unwrap(), "  └──── treat inline \\r\\n as line breaks? yes no");
+    // A `\r\n` is a line break: the cursor starts on yes.
+    assert_eq!(previewed(&term, "crlf")[1..4], ["  │  \"a", "  │  b\"", "  │"]);
     term.send(b"y");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(
