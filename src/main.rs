@@ -17002,63 +17002,71 @@ struct ParamRow {
 /// Where the text of a field came from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Said {
-    /// It was typed or pasted: a text with several readings is asked about.
+    /// It was typed or pasted: a text with line breaks written out in it
+    /// (`\n`) is asked about.
     Typed,
     /// It is a value that was given: a suggestion, a default, the value
     /// pasted parameters have for the field. It says what it means.
     Given,
-    /// A reading of it was chosen: the text is the value, a string,
+    /// It was said how it is read: the text is the value, a string,
     /// character for character.
     Chosen,
 }
 
-/// One way to read a text that was typed or pasted into a field.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Reading {
-    /// The string in the quotes the text opens and closes with.
-    Unquoted,
-    /// The text with its escapes read, as the inside of a JSON string.
-    Escapes,
-    /// The text, character for character.
-    AsTyped,
-}
-
-/// `inside` read as the inside of a JSON string (`\n`, `\t`, `\"`, `\\`,
-/// `\uXXXX`), or none where it is not one: `C:\Users`, where `\U` is no
-/// escape. A line break that stands in it is one of the value.
-fn read_as_json_string(inside: &str) -> Option<String> {
-    let mut json = String::with_capacity(inside.len() + 2);
-    json.push('"');
-    for c in inside.chars() {
-        match c {
-            '\n' => json.push_str("\\n"),
-            '\t' => json.push_str("\\t"),
-            c => json.push(c),
+/// The line breaks that are written out in `text`, as a JSON file or an
+/// environment variable has them: `\n` and `\r\n`, a backslash and a letter.
+/// Each is given by the bytes it takes up. A backslash that is written out
+/// itself (`\\n`) is a backslash, and the `n` behind it is an `n`.
+fn written_line_breaks(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            at += 1;
+            continue;
         }
+        let behind = &bytes[at + 1..];
+        let length = match () {
+            _ if behind.starts_with(b"r\\n") => 4,
+            _ if behind.starts_with(b"n") => 2,
+            _ => 0,
+        };
+        if length > 0 {
+            found.push((at, at + length));
+        }
+        // A backslash and what it stands in front of are passed together.
+        at += length.max(2);
     }
-    json.push('"');
-    serde_json::from_str::<String>(&json).ok()
+    found
 }
 
-/// The readings of a text, each with the value it gives, the one that reads
-/// the most first: the string in its quotes, the text with its escapes
-/// read, the text as typed. Readings that give the same value are one, and
-/// as typed is always among them.
-fn readings(text: &str) -> Vec<(Reading, String)> {
-    let mut all: Vec<(Reading, String)> = Vec::new();
-    let mut add = |reading: Reading, value: Option<String>| {
-        if let Some(value) = value.filter(|value| all.iter().all(|(_, other)| other != value)) {
-            all.push((reading, value));
-        }
+/// What is asked of a text that has line breaks written out in it, by the
+/// one it has: `\r\n` where every one of them is that, and else `\n`. None
+/// for a text that has none.
+fn line_break_question(text: &str) -> Option<String> {
+    let found = written_line_breaks(text);
+    let written = match found.iter().all(|(from, to)| to - from == 4) {
+        _ if found.is_empty() => return None,
+        true => "\\r\\n",
+        false => "\\n",
     };
-    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-        add(Reading::Unquoted, read_as_json_string(&text[1..text.len() - 1]));
+    Some(format!("treat inline {} as line breaks?", written))
+}
+
+/// `text` with each line break that is written out in it as the line break
+/// it stands for: one for a `\n` and one for a `\r\n`. Everything else is
+/// as it is typed, a quote and any other backslash too.
+fn with_line_breaks_read(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (start, end) in written_line_breaks(text) {
+        out.push_str(&text[from..start]);
+        out.push('\n');
+        from = end;
     }
-    if text.contains('\\') {
-        add(Reading::Escapes, read_as_json_string(text));
-    }
-    add(Reading::AsTyped, Some(text.to_string()));
-    all
+    out.push_str(&text[from..]);
+    out
 }
 
 /// What of a paste goes into the field of `row`, where the cursor stands.
@@ -17093,72 +17101,11 @@ fn grouped(count: usize) -> String {
     out
 }
 
-/// What the keys do while one of the readings of a text is chosen.
-const READING_KEYS: &str = "↑/↓ to choose how it is read, enter to take it, esc to go back";
+/// What the keys do while it is asked how a text is read.
+const QUESTION_KEYS: &str = "←/→ to choose, enter to confirm, esc to go back";
 /// What a line break in a field is drawn as, and a carriage return.
 const LINE_END: char = '↵';
 const DIM: &str = "\x1b[2m";
-
-/// The readings of a text, for the person to choose from: a line for each,
-/// with what it is called and how many lines and characters its value has.
-/// Under the one the cursor is on (`on`) stands the value itself where
-/// `with_value`: its first two lines and its last, with what is between
-/// counted. `marked` is the cursor being among them. A secret is dots, each
-/// line as long as it is, but for the armour of a PEM block, which says
-/// what kind of key it is and is no secret.
-fn reading_lines(all: &[(Reading, String)], on: usize, marked: bool, secret: bool, width: usize, with_value: bool) -> Vec<String> {
-    let lines_of = |value: &str| value.split('\n').count();
-    let typed_lines = all.iter().find(|(reading, _)| *reading == Reading::AsTyped).map_or(1, |(_, value)| lines_of(value));
-    let name = |reading: Reading, value: &str| match reading {
-        Reading::Unquoted => "without its quotes",
-        Reading::Escapes if lines_of(value) > typed_lines => "with line breaks",
-        Reading::Escapes => "escapes read",
-        Reading::AsTyped => "as typed",
-    };
-    let counted = |count: usize, of: &str| format!("{} {}{}", grouped(count), of, if count == 1 { "" } else { "s" });
-    let longest = all.iter().map(|(reading, value)| name(*reading, value).len()).max().unwrap_or(0);
-    // The armour and nothing else: a key on one line opens and closes as
-    // armour does, and is a secret.
-    let is_armour = |line: &str| {
-        let label = line.strip_prefix("-----BEGIN ").or_else(|| line.strip_prefix("-----END ")).and_then(|rest| rest.strip_suffix("-----"));
-        label.is_some_and(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '))
-    };
-    let shown = |line: &str| -> String {
-        let line = line.trim_end_matches('\r');
-        let line: String = match secret && !is_armour(line) {
-            true => SECRET_DOT.repeat(line.chars().count()),
-            false => line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect(),
-        };
-        format!("    {}", fit_to_width(&line, width.saturating_sub(4)))
-    };
-    let mut out: Vec<String> = Vec::new();
-    for (at, (reading, value)) in all.iter().enumerate() {
-        let called = name(*reading, value);
-        let counts = format!("{} · {}", counted(lines_of(value), "line"), counted(value.chars().count(), "character"));
-        let plain = fit_to_width(&format!("{:<1$}   {2}", called, longest, counts), width.saturating_sub(2));
-        out.push(match at == on {
-            true if plain.len() > called.len() => {
-                let mark = if marked { "❯" } else { " " };
-                format!("{} {}{}", mark, called.bold(), plain[called.len()..].dimmed())
-            }
-            true => format!("{} {}", if marked { "❯" } else { " " }, plain),
-            false => format!("  {}", plain).dimmed().to_string(),
-        });
-        if at != on || !with_value {
-            continue;
-        }
-        let lines: Vec<&str> = value.split('\n').collect();
-        if lines.len() <= 4 {
-            out.extend(lines.iter().map(|line| shown(line)));
-        } else {
-            out.push(shown(lines[0]));
-            out.push(shown(lines[1]));
-            out.push(format!("    … {} more", grouped(lines.len() - 3)).dimmed().to_string());
-            out.push(shown(lines[lines.len() - 1]));
-        }
-    }
-    out
-}
 
 /// `text` as the parts of a painted line, in `colour`, with each line break
 /// in it dimmed.
@@ -17565,28 +17512,32 @@ impl ParamRow {
         }
     }
 
-    /// The readings of what was typed or pasted, where it has several: the
-    /// person is asked which it is, and nothing is written before. None for
-    /// a text with one reading, for a value that was given or chosen, and
+    /// What is asked of what was typed or pasted, where it has line breaks
+    /// written out in it (`\n`, `\r\n`): whether they are line breaks.
+    /// Nothing is written before that is said. None for a text that has
+    /// none, for a value that was given or that it was said of already, and
     /// for a field that holds a list, a number or an object: what is JSON
     /// there says what it means.
-    fn asks(&self) -> Vec<(Reading, String)> {
-        if self.said != Said::Typed || self.text.is_empty() || (self.list && !self.secret) {
-            return Vec::new();
+    fn question(&self) -> Option<String> {
+        if self.said != Said::Typed || (self.list && !self.secret) {
+            return None;
         }
         if !self.secret && !self.textual {
             let typed = self.text.trim();
             if typed.starts_with(['[', '{']) || serde_json::from_str::<Value>(typed).is_ok() {
-                return Vec::new();
+                return None;
             }
         }
-        Some(readings(&self.text)).filter(|all| all.len() > 1).unwrap_or_default()
+        line_break_question(&self.text)
     }
 
-    /// Take a reading of the text: the field holds its value from here on,
-    /// until it is typed in again.
-    fn choose(&mut self, value: String) {
-        self.text = value;
+    /// Say how the text is read: with the line breaks that are written out
+    /// in it as line breaks (`yes`), or as it is typed. The field holds
+    /// that value from here on, until it is typed in again.
+    fn answer(&mut self, yes: bool) {
+        if yes {
+            self.text = with_line_breaks_read(&self.text);
+        }
         (self.said, self.picked, self.caret, self.changed) = (Said::Chosen, None, None, true);
     }
 
@@ -18764,9 +18715,10 @@ fn flash_shade(ms: u128) -> Option<u16> {
 /// `notice` stands in the place of the keys, in red where it says that
 /// something was not done: what came of parameters that were pasted.
 ///
-/// A text with several readings has them listed under what is said of its
-/// field, drawn again at every key. `reading` is the one the cursor is on
-/// while it is among them, which is then where the cursor is put.
+/// A text with line breaks written out in it (`\n`) has a line under its
+/// field that asks whether they are line breaks, drawn again at every key.
+/// `answer` is the answer the cursor is on while it is in that line: yes
+/// or no.
 fn param_form_lines_with(
     rows: &[ParamRow],
     chosen: usize,
@@ -18774,7 +18726,7 @@ fn param_form_lines_with(
     height: usize,
     flash: Option<Instant>,
     notice: Option<&(String, bool)>,
-    reading: Option<usize>,
+    answer: Option<bool>,
 ) -> (Vec<String>, usize, usize) {
     const BRANCH: &str = "└──";
     // The rule goes to the last column of the terminal. Every other line
@@ -18854,9 +18806,9 @@ fn param_form_lines_with(
                 // A field that was passed with nothing in it: a red block
                 // where its value is still to be typed.
                 format!("  {}{}{}:{}\x1b[0m \x1b[41m \x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad)
-            } else if coloured && !row.asks().is_empty() && str_width(&plain) + 2 <= width {
-                // A text whose reading is still to be chosen: it is not
-                // written, and a red block stands behind it.
+            } else if coloured && row.question().is_some() && str_width(&plain) + 2 <= width {
+                // A text it is still to be said of how it is read: it is
+                // not written, and a red block stands behind it.
                 format!("  {}{}{}:{} {}\x1b[0m \x1b[41m \x1b[0m", BRANCH.dimmed(), FADED_FG, name, pad, value)
             } else if coloured && row.rejected.is_some() && row.rejected == row.value() {
                 // A value that was found wrong, and is still there.
@@ -18892,9 +18844,9 @@ fn param_form_lines_with(
     }
     let mut needs = param_needs(row, true);
     // How many lines a value has, where it has several: of a secret too.
-    let pending = row.asks();
+    let pending = row.question();
     let held = row.text.split('\n').count();
-    if held > 1 && pending.is_empty() {
+    if held > 1 && pending.is_none() {
         needs.push((format!("{}{} lines", if needs.is_empty() { "" } else { "  " }, grouped(held)), Some(DIM)));
     }
     if !needs.is_empty() {
@@ -18915,14 +18867,32 @@ fn param_form_lines_with(
     let keys = match notice {
         Some((said, true)) => fit_to_width(&collapse_newlines_for_log(said), width).red().to_string(),
         Some((said, false)) => fit_to_width(said, width),
-        None if reading.is_some() && !pending.is_empty() => fit_to_width(READING_KEYS, width).dimmed().to_string(),
+        None if answer.is_some() && pending.is_some() => fit_to_width(QUESTION_KEYS, width).dimmed().to_string(),
         None => fit_to_width(PARAM_KEYS, width).dimmed().to_string(),
     };
 
+    // What is asked of the text of the field the cursor is on, in a line
+    // of its own under the field, and the column the cursor has in it: on
+    // the answer it is on, which is the one that is marked. While the
+    // cursor is in the field neither is.
+    let asked: Option<(String, usize)> = pending.as_ref().map(|question| {
+        let lead = format!("  └──── {} ", question);
+        let plain = format!("{}yes no", lead);
+        let column = str_width(&lead) + if answer == Some(false) { 4 } else { 0 };
+        if str_width(&plain) > width {
+            return (fit_to_width(&plain, width), column.min(width));
+        }
+        let (yes, no) = match answer {
+            Some(true) => ("yes".reversed(), "no".normal()),
+            Some(false) => ("yes".normal(), "no".reversed()),
+            None => ("yes".dimmed(), "no".dimmed()),
+        };
+        (format!("  {} {} {} {}", "└────".dimmed(), question, yes, no), column)
+    });
     // A path is said once over the fields that follow each other under it.
     let cost = |first: usize, last: usize| -> usize {
         let mut said: Option<&String> = None;
-        let mut total = 0;
+        let mut total = usize::from(asked.is_some() && first <= chosen && chosen <= last);
         for heading in &headings[first..=last] {
             total += 1 + usize::from(heading.is_some() && heading.as_ref() != said);
             said = heading.as_ref();
@@ -18939,19 +18909,6 @@ fn param_form_lines_with(
     };
     // The field that is typed in keeps the path it stands under.
     let own = cost(chosen, chosen);
-    // The readings of a text that has several, under what is said of its
-    // field: with the value of the one the cursor is on where there is room
-    // for it, and else the readings alone. `marked` is how far from the end
-    // of what is said the reading stands that the cursor is on.
-    let mut marked: Option<usize> = None;
-    if !pending.is_empty() {
-        let on = reading.unwrap_or(0).min(pending.len() - 1);
-        let with_value = reading_lines(&pending, on, reading.is_some(), row.secret, width, true);
-        let roomy = avail == usize::MAX || total(true, own, info.len() + with_value.len(), false) <= avail;
-        let listed = if roomy { with_value } else { reading_lines(&pending, on, reading.is_some(), row.secret, width, false) };
-        marked = reading.map(|_| listed.len() - on);
-        info.extend(listed);
-    }
     let blanks = avail == usize::MAX || total(true, cost(0, headings.len() - 1), info.len(), true) <= avail;
     while !info.is_empty() && total(true, own, info.len(), blanks) > avail {
         info.remove(0);
@@ -18965,7 +18922,7 @@ fn param_form_lines_with(
     while last + 1 < headings.len() && cost(first, last + 1) <= fits {
         last += 1;
     }
-    let (units, column) = fields(width);
+    let (units, mut column) = fields(width);
     let mut tree: Vec<String> = Vec::new();
     let mut line = 0;
     let mut said: Option<String> = None;
@@ -18978,6 +18935,14 @@ fn param_form_lines_with(
             line = tree.len();
         }
         tree.push(of_field);
+        // What is asked of the field stands under it, and has the cursor
+        // while it is answered.
+        if let Some((question, on_answer)) = asked.as_ref().filter(|_| at == chosen) {
+            if answer.is_some() {
+                (line, column) = (tree.len(), *on_answer);
+            }
+            tree.push(question.clone());
+        }
     }
     // With room for one line only, it is the one that is typed on.
     let cut = tree.len().saturating_sub(fits).min(line);
@@ -19001,17 +18966,12 @@ fn param_form_lines_with(
     if blanks && !info.is_empty() {
         lines.push(String::new());
     }
-    // The cursor stands on the reading it is on, while it is among them.
-    let on_reading = marked.filter(|from_end| *from_end <= info.len()).map(|from_end| lines.len() + info.len() - from_end);
     lines.extend(info);
     if blanks {
         lines.push(String::new());
     }
     lines.push(keys);
-    match on_reading {
-        Some(line) => (lines, line, 0),
-        None => (lines, line, column),
-    }
+    (lines, line, column)
 }
 
 /// What the rule over the form says.
@@ -19072,15 +19032,15 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
     // What came of parameters that were pasted, said in the place of the
     // keys until the next key: in red where nothing was taken of them.
     let mut notice: Option<(String, bool)> = None;
-    // The reading the cursor is on, while it is among the readings of the
-    // text of the field: a text with several is not written before one of
-    // them is chosen.
-    let mut reading: Option<usize> = None;
+    // The answer the cursor is on, while it is asked whether the line
+    // breaks written out in the text of the field (`\n`) are line breaks:
+    // such a text is not written before that is said.
+    let mut answer: Option<bool> = None;
     // Confirm the value of a field: whether the form may go on from it.
     let confirm = |check: &mut dyn FnMut(&mut ParamRow, &Value, bool) -> Checked, rows: &mut [ParamRow], at: usize, flash: &mut Option<Instant>| -> bool {
-        // A text that can be read in several ways is not written unasked:
+        // A text it is still to be said of how it is read is not written:
         // not by an arrow that leaves its field, and not when the form ends.
-        if !rows[at].asks().is_empty() {
+        if rows[at].question().is_some() {
             return false;
         }
         rows[at].changed = false;
@@ -19121,7 +19081,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
             check(row, &value, false);
         }
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, flash, notice.as_ref(), reading);
+        let (lines, line, column) = param_form_lines_with(rows, chosen, width as usize, height as usize, flash, notice.as_ref(), answer);
         // A terminal that was made narrower has folded the lines that no
         // longer fit, the rule first of all: the form is higher than it was
         // drawn.
@@ -19155,44 +19115,52 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
         }
         let left = chosen;
         let before = rows[chosen].text.clone();
-        // Among the readings of a text: the arrows move between them, enter
-        // takes the one the cursor is on, and writes it as enter does a
-        // field, and esc goes back to the field with nothing chosen. Any
+        // While it is asked how the text is read: left and right move
+        // between yes and no, enter takes the one the cursor is on, `y` and
+        // `n` say it at once, and esc goes back to the field with nothing
+        // said. What is said is confirmed as enter confirms a field. Any
         // other key goes back to the field too, and does what it does there.
-        if let Some(on) = reading {
-            let all = rows[chosen].asks();
-            match &read {
-                Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release => match key.code {
-                    KeyCode::Up | KeyCode::Down if !all.is_empty() => {
-                        let step = if key.code == KeyCode::Up { all.len() - 1 } else { 1 };
-                        reading = Some((on.min(all.len() - 1) + step) % all.len());
+        let mut read = read;
+        if let Some(yes) = answer.filter(|_| rows[chosen].question().is_some()) {
+            let key = match &read {
+                Ok(Event::Key(key)) if key.kind != event::KeyEventKind::Release => Some(*key),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let said = match key.code {
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                        answer = Some(!yes);
                         continue;
                     }
                     KeyCode::Esc => {
-                        reading = None;
+                        answer = None;
                         continue;
                     }
-                    KeyCode::Enter => {
-                        reading = None;
-                        if let Some((_, value)) = all.into_iter().nth(on) {
-                            rows[chosen].choose(value);
-                        }
-                    }
-                    _ => reading = None,
-                },
-                Ok(Event::Paste(_)) => reading = None,
-                _ => {}
+                    KeyCode::Enter => Some(yes),
+                    KeyCode::Char('y' | 'Y') if types_a_character(key.modifiers) => Some(true),
+                    KeyCode::Char('n' | 'N') if types_a_character(key.modifiers) => Some(false),
+                    _ => None,
+                };
+                answer = None;
+                if let Some(yes) = said {
+                    rows[chosen].answer(yes);
+                    read = Ok(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+                }
+            } else if matches!(read, Ok(Event::Paste(_))) {
+                answer = None;
             }
+        } else {
+            answer = None;
         }
         let row = &mut rows[chosen];
         match read {
             Err(e) => break Err(e),
             Ok(Event::Paste(text)) => match pasted_parameters(&text) {
-                // A text with several readings is asked about at once.
+                // A text with line breaks written out is asked about at once.
                 Pasted::Text => {
                     let pasted = pasted_into_field(&text, row);
                     row.insert(&pasted);
-                    reading = Some(0).filter(|_| !row.asks().is_empty());
+                    answer = Some(true).filter(|_| row.question().is_some());
                 }
                 Pasted::Refused(why) => {
                     notice = Some((format!("not taken: {}", why), true));
@@ -19219,7 +19187,7 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
                         Some(at) => chosen = at,
                         None => break Ok(FormEnd::Write),
                     }
-                    reading = Some(0).filter(|_| !rows[chosen].asks().is_empty());
+                    answer = Some(true).filter(|_| rows[chosen].question().is_some());
                     if !is_wrong(&rows[chosen]) {
                         flash = None;
                     }
@@ -19233,10 +19201,10 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
                     KeyCode::Char('c') if ctrl => break Ok(FormEnd::Quit),
                     KeyCode::Esc => break Ok(FormEnd::GaveUp),
                     KeyCode::Enter => {
-                        if !rows[chosen].asks().is_empty() {
-                            // A text with several readings: enter goes to
-                            // them, and writes nothing.
-                            reading = Some(0);
+                        if rows[chosen].question().is_some() {
+                            // A text with line breaks written out: enter
+                            // goes to what is asked of it, and writes nothing.
+                            answer = Some(true);
                         } else if !confirm(check, rows, chosen, &mut flash) {
                             // The cursor stays in the field that is wrong.
                         } else if place + 1 < asked.len() {
@@ -19245,13 +19213,13 @@ fn ask_parameters(rows: &mut [ParamRow], check: &mut dyn FnMut(&mut ParamRow, &V
                             // A field that was passed with the arrows was
                             // not confirmed: the first that is wrong is
                             // where the cursor goes.
-                            // One whose reading is still to be
-                            // chosen is asked about there.
+                            // One it is still to be said of how it
+                            // is read is asked about there.
                             match asked.iter().copied().find(|at| !confirm(check, rows, *at, &mut flash)) {
                                 Some(wrong) => chosen = wrong,
                                 None => break Ok(FormEnd::Write),
                             }
-                            reading = Some(0).filter(|_| !rows[chosen].asks().is_empty());
+                            answer = Some(true).filter(|_| rows[chosen].question().is_some());
                         }
                     }
                     // An arrow leaves the field, and what was typed in it
@@ -44200,18 +44168,20 @@ PUT /flags/open true   > /tmp/f.json
     }
 
     const KEY: &str = "-----BEGIN PRIVATE KEY-----\nAAAA\nBBBB\n-----END PRIVATE KEY-----";
+    const ASKS_N: &str = "treat inline \\n as line breaks?";
+    const ASKS_RN: &str = "treat inline \\r\\n as line breaks?";
 
     #[test]
     fn a_pasted_key_keeps_its_lines() {
         // A terminal sends the line ends of a paste as carriage returns.
         // They are line breaks, in a secret, a text and a field of no type.
         // The line end behind the last line is gone, and nothing is asked:
-        // the text has one reading.
+        // no line break is written out in it.
         for kind in ["secret?", "strict string?", ""] {
             for paste in [format!("{}\r", KEY.replace('\n', "\r")), format!("  {}\r\n\r\n  ", KEY.replace('\n', "\r\n")), KEY.to_string()] {
                 let row = pasted(key_field(kind), &paste);
                 assert_eq!(row.value(), Some(json!(KEY)), "{kind}: {paste:?}");
-                assert!(row.asks().is_empty(), "{kind}");
+                assert_eq!(row.question(), None, "{kind}");
             }
         }
         // Other control characters are dropped, as they were.
@@ -44229,7 +44199,7 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!(row.value(), Some(json!(["a", "b"])));
         let row = pasted(key_field(""), "{\r  \"a\": 1\r}\r");
         assert_eq!(row.value(), Some(json!({"a": 1})));
-        assert!(row.asks().is_empty());
+        assert_eq!(row.question(), None);
 
         // A line break is one character of the field, drawn as one: the
         // cursor stands where it stood, and what is said of the field says
@@ -44247,232 +44217,207 @@ PUT /flags/open true   > /tmp/f.json
     }
 
     #[test]
-    fn the_readings_of_a_text() {
-        use Reading::{AsTyped, Escapes, Unquoted};
-        let read = |text: &str| -> Vec<(Reading, String)> { readings(text) };
+    fn line_breaks_that_are_written_out_are_found() {
         let one_line = KEY.replace('\n', "\\n");
-        let cases: Vec<(String, Vec<(Reading, &str)>)> = vec![
-            (one_line.clone(), vec![(Escapes, KEY), (AsTyped, &one_line)]),
-            ("first\\nsecond".to_string(), vec![(Escapes, "first\nsecond"), (AsTyped, "first\\nsecond")]),
-            ("C:\\new".to_string(), vec![(Escapes, "C:\new"), (AsTyped, "C:\\new")]),
-            ("a\\\\nb".to_string(), vec![(Escapes, "a\\nb"), (AsTyped, "a\\\\nb")]),
-            ("a\\r\\n\\t\\\"\\u00e5".to_string(), vec![(Escapes, "a\r\n\t\"å"), (AsTyped, "a\\r\\n\\t\\\"\\u00e5")]),
-            // In its quotes: the string in them. Its escapes can't be read
-            // without taking the quotes off.
-            ("\"a\\nb\"".to_string(), vec![(Unquoted, "a\nb"), (AsTyped, "\"a\\nb\"")]),
-            ("\"Ann\"".to_string(), vec![(Unquoted, "Ann"), (AsTyped, "\"Ann\"")]),
-            // One reading: no backslash, or a backslash that starts no
-            // escape, or quotes that hold no string.
-            ("hunter2".to_string(), vec![(AsTyped, "hunter2")]),
-            ("C:\\Users\\name".to_string(), vec![(AsTyped, "C:\\Users\\name")]),
-            ("^\\d+$".to_string(), vec![(AsTyped, "^\\d+$")]),
-            ("a\\".to_string(), vec![(AsTyped, "a\\")]),
-            ("\"a\" and \"b\"".to_string(), vec![(AsTyped, "\"a\" and \"b\"")]),
-            ("\"".to_string(), vec![(AsTyped, "\"")]),
-            (KEY.to_string(), vec![(AsTyped, KEY)]),
+        // The text, what is asked of it, and what it is with its line
+        // breaks read.
+        let cases: Vec<(&str, Option<&str>, &str)> = vec![
+            (&one_line, Some(ASKS_N), KEY),
+            ("first\\nsecond", Some(ASKS_N), "first\nsecond"),
+            ("C:\\new", Some(ASKS_N), "C:\new"),
+            // `\r\n` is one line break, and is what is asked about where
+            // every line break of the text is written so.
+            ("a\\r\\nb\\r\\nc", Some(ASKS_RN), "a\nb\nc"),
+            ("a\\r\\nb\\nc", Some(ASKS_N), "a\nb\nc"),
+            ("\\n\\n", Some(ASKS_N), "\n\n"),
+            // Everything else is as it is typed: its quotes, another
+            // escape, a character of several bytes.
+            ("\"a\\nb\"", Some(ASKS_N), "\"a\nb\""),
+            ("a\\tb\\n", Some(ASKS_N), "a\\tb\n"),
+            ("é\\né", Some(ASKS_N), "é\né"),
+            // A backslash that is written out is a backslash, and what is
+            // behind it is no line break. Three of them are one and a `\n`.
+            ("a\\\\nb", None, "a\\\\nb"),
+            ("a\\\\\\nb", Some(ASKS_N), "a\\\\\nb"),
+            ("a\\\\r\\nb", Some(ASKS_N), "a\\\\r\nb"),
+            // No line break is written out: nothing is asked.
+            ("hunter2", None, "hunter2"),
+            ("C:\\Users\\me", None, "C:\\Users\\me"),
+            // A `\n` is one wherever it stands: in `\name` too, which is why
+            // it is asked and not read.
+            ("C:\\Users\\name", Some(ASKS_N), "C:\\Users\name"),
+            ("^\\d+$", None, "^\\d+$"),
+            ("a\\rb", None, "a\\rb"),
+            ("a\\", None, "a\\"),
+            ("\\", None, "\\"),
+            ("", None, ""),
+            (KEY, None, KEY),
         ];
-        for (text, expected) in &cases {
-            let expected: Vec<(Reading, String)> = expected.iter().map(|(reading, value)| (*reading, value.to_string())).collect();
-            assert_eq!(read(text), expected, "{text}");
+        for (text, asked, read) in cases {
+            assert_eq!(line_break_question(text).as_deref(), asked, "{text}");
+            assert_eq!(with_line_breaks_read(text), read, "{text}");
         }
-        // A line break that stands in the text is one of the value, where
-        // an escape is read beside it.
-        assert_eq!(read("a\nb\\tc")[0], (Escapes, "a\nb\tc".to_string()));
-        // The reading that reads the most is the first, which is the one
-        // the cursor is put on.
-        assert_eq!(key_field("string").asks().len(), 0);
-        assert_eq!(pasted(key_field("secret?"), &one_line).asks()[0], (Escapes, KEY.to_string()));
     }
 
     #[test]
-    fn a_text_with_one_reading_is_not_asked_about() {
+    fn a_text_without_written_line_breaks_is_not_asked_about() {
         for kind in ["secret?", "strict string?", ""] {
-            for text in ["hunter2", "C:\\Users\\name", "^\\d+$", KEY] {
-                assert!(pasted(key_field(kind), text).asks().is_empty(), "{kind}: {text}");
+            for text in ["hunter2", "C:\\Users\\me", "^\\d+$", "\"Ann\"", "a\\\\nb", KEY] {
+                assert_eq!(pasted(key_field(kind), text).question(), None, "{kind}: {text}");
             }
-            assert_eq!(pasted(key_field(kind), "C:\\new").asks().len(), 2, "{kind}");
+            assert_eq!(pasted(key_field(kind), "C:\\new").question().as_deref(), Some(ASKS_N), "{kind}");
+            assert_eq!(pasted(key_field(kind), "a\\r\\nb").question().as_deref(), Some(ASKS_RN), "{kind}");
         }
         // What is JSON in a field of no type says what it means, and so
-        // does what opens as a list or an object does. A text and a secret
-        // in their quotes are asked about.
-        for text in ["\"a\\nb\"", "42", "[\"a\\nb\"", "{\"a\": \"b\\n\""] {
-            assert!(pasted(key_field(""), text).asks().is_empty(), "{text}");
+        // does what opens as a list or an object does.
+        for text in ["\"a\\nb\"", "[\"a\\nb\"", "{\"a\": \"b\\n\""] {
+            assert_eq!(pasted(key_field(""), text).question(), None, "{text}");
         }
         assert_eq!(pasted(key_field(""), "\"a\\nb\"").value(), Some(json!("a\nb")));
-        assert_eq!(pasted(key_field("string"), "\"a\\nb\"").asks().len(), 2);
-        assert!(pasted(key_field("string[]?"), "[\"a\\nb\"]").asks().is_empty());
+        assert_eq!(pasted(key_field("string[]?"), "[\"a\\nb\"]").question(), None);
+        // In a text and a secret the quotes are part of what is typed, and
+        // stay: only the line breaks are asked about.
+        for kind in ["secret?", "string"] {
+            let mut row = pasted(key_field(kind), "\"a\\nb\"");
+            assert_eq!(row.question().as_deref(), Some(ASKS_N), "{kind}");
+            row.answer(true);
+            assert_eq!(row.value(), Some(json!("\"a\nb\"")), "{kind}");
+        }
         // A value that was given is not asked about: a suggestion that is
         // picked, and the value pasted parameters have for the field.
         let mut row = key_field("string");
         row.suggestions = vec![json!("C:\\new")];
         row.pick(0);
-        assert!(row.asks().is_empty());
-        assert_eq!(row.value(), Some(json!("C:\\new")));
+        assert_eq!((row.question(), row.value()), (None, Some(json!("C:\\new"))));
         // Typed in, it is a text that was typed.
         row.edit(KeyCode::Char('s'), KeyModifiers::NONE);
-        assert_eq!(row.asks().len(), 2);
+        assert_eq!(row.question().as_deref(), Some(ASKS_N));
     }
 
     #[test]
-    fn the_preview_follows_what_is_typed() {
-        let mut rows = vec![key_field("strict string?")];
-        let shown = |rows: &[ParamRow]| -> Vec<String> { param_form_lines(rows, 0, 100, 40).0.iter().map(|line| visible_text(line)).collect() };
+    fn what_is_asked_of_a_text_follows_what_is_typed() {
+        let mut rows = vec![key_field("strict string?"), key_field("string")];
+        rows[1].path = "api/v1/config/oauth2/certificate".to_string();
+        let drawn = |rows: &[ParamRow], chosen: usize, width: usize, height: usize, answer: Option<bool>| {
+            let (lines, line, column) = param_form_lines_with(rows, chosen, width, height, None, None, answer);
+            (lines.iter().map(|line| visible_text(line).trim_end().to_string()).collect::<Vec<_>>(), line, column)
+        };
+        let shown = |rows: &[ParamRow]| drawn(rows, 0, 100, 40, None).0;
         let type_in = |rows: &mut [ParamRow], text: &str| text.chars().for_each(|c| assert!(rows[0].edit(KeyCode::Char(c), KeyModifiers::NONE)));
-        let listed = |rows: &[ParamRow]| shown(rows).iter().any(|line| line.contains("as typed"));
+        let asked = |rows: &[ParamRow]| shown(rows).iter().any(|line| line.contains("treat inline"));
+        let question = format!("  └──── {ASKS_N} yes no");
         type_in(&mut rows, "ab");
-        assert!(!listed(&rows));
-        // A backslash alone starts no escape.
+        assert!(!asked(&rows));
+        // A backslash alone is no line break.
         type_in(&mut rows, "\\");
-        assert!(!listed(&rows));
+        assert!(!asked(&rows));
         type_in(&mut rows, "n");
-        let lines = shown(&rows);
-        let at = lines.iter().position(|line| line.contains("with line breaks")).unwrap_or_else(|| panic!("{lines:#?}"));
-        // The cursor is in the field: no reading is marked, the value of
-        // the first stands under it, and the keys are the form's.
-        assert_eq!(lines[at..at + 4], ["  with line breaks   2 lines · 3 characters", "    ab", "    ", "  as typed           1 line · 4 characters"], "{lines:#?}");
+        // It is asked in a line of its own under the field. The cursor is
+        // in the field, and the keys are the form's.
+        let (lines, line, column) = drawn(&rows, 0, 100, 40, None);
+        assert_eq!(lines[line..line + 3], ["  └──privateKeyPem: \"ab\\n\"", &question, "  └──certificate:"], "{lines:#?}");
+        assert_eq!(column, "  └──privateKeyPem: \"ab\\n".chars().count());
         assert_eq!(lines.last().unwrap(), PARAM_KEYS);
-        assert!(!lines.iter().any(|line| line.ends_with(" lines")), "{lines:#?}");
         type_in(&mut rows, "cd");
-        assert_eq!(shown(&rows)[at..at + 3], ["  with line breaks   2 lines · 5 characters", "    ab", "    cd"]);
-        // An escape that reads no line break is called what it is.
-        type_in(&mut rows, "\\t");
-        assert!(shown(&rows)[at].starts_with("  with line breaks   2 lines · 6"), "{:#?}", shown(&rows));
+        assert!(asked(&rows));
+        // Gone when no line break is written out in the text.
+        (0..3).for_each(|_| assert!(rows[0].edit(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert!(!asked(&rows), "{:#?}", shown(&rows));
+        type_in(&mut rows, "n");
+        assert!(asked(&rows));
+        // What is asked about is what is written: `\r\n` where every line
+        // break is that.
         rows[0].edit(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        type_in(&mut rows, "a\\tb");
-        assert!(shown(&rows).iter().any(|line| line == "  escapes read   1 line · 3 characters"), "{:#?}", shown(&rows));
-        type_in(&mut rows, "\\");
-        assert!(!listed(&rows));
-        // Gone when the text has one reading again.
-        rows[0].edit(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        type_in(&mut rows, "ab\\n");
-        assert!(listed(&rows));
-        rows[0].edit(KeyCode::Backspace, KeyModifiers::NONE);
-        assert!(!listed(&rows));
+        type_in(&mut rows, "a\\r\\nb");
+        assert!(shown(&rows).contains(&format!("  └──── {ASKS_RN} yes no")), "{:#?}", shown(&rows));
+        type_in(&mut rows, "\\nc");
+        assert!(shown(&rows).contains(&question), "{:#?}", shown(&rows));
 
-        // Among the readings the cursor stands on the one it is on, whose
-        // value is the one shown, and the keys say what they do there.
-        let mut rows = vec![pasted(key_field("strict string?"), &KEY.replace('\n', "\\n"))];
-        rows.push(key_field("string"));
-        for on in [0, 1] {
-            let (lines, line, column) = param_form_lines_with(&rows, 0, 100, 40, None, None, Some(on));
-            let lines: Vec<String> = lines.iter().map(|line| visible_text(line)).collect();
-            assert_eq!(column, 0);
-            assert!(lines[line].starts_with(["❯ with line breaks   4 lines · 63 characters", "❯ as typed           1 line · 66 characters"][on]), "{lines:#?}");
-            assert_eq!(lines.iter().filter(|line| line.starts_with('❯')).count(), 1);
-            assert_eq!(lines.iter().filter(|line| line.starts_with("    ")).count(), [4, 1][on], "{lines:#?}");
-            assert_eq!(lines.last().unwrap(), READING_KEYS);
+        // While it is answered the cursor stands on the answer it is on,
+        // and the keys say what they do there.
+        for (answer, at) in [(true, 0), (false, 4)] {
+            let (lines, line, column) = drawn(&rows, 0, 100, 40, Some(answer));
+            assert_eq!(lines[line], question, "{lines:#?}");
+            assert_eq!(column, question.chars().count() - "yes no".len() + at);
+            assert_eq!(lines.last().unwrap(), QUESTION_KEYS);
+            assert_eq!(lines.iter().filter(|line| line.contains("treat inline")).count(), 1);
         }
-        // A value of many lines: its first two and its last, with what is
-        // between them counted.
-        let long = (1..=28).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\\n");
-        let lines = reading_lines(&readings(&long), 0, true, false, 100, true);
-        let lines: Vec<String> = lines.iter().map(|line| visible_text(line)).collect();
-        assert_eq!(lines[..5], ["❯ with line breaks   28 lines · 214 characters", "    line 1", "    line 2", "    … 25 more", "    line 28"]);
-        assert_eq!(grouped(1704), "1 704");
-        assert_eq!((grouped(999), grouped(1000), grouped(1234567)), ("999".to_string(), "1 000".to_string(), "1 234 567".to_string()));
-        // A value is cut to the width.
-        let lines = reading_lines(&readings(&long), 1, true, false, 30, true);
-        assert!(lines.iter().all(|line| str_width(&visible_text(line)) <= 30), "{lines:#?}");
-        // On a terminal with no room for the value the readings stand
-        // alone, and the field is still there with what is typed in it.
-        let (lines, line, _) = param_form_lines_with(&rows, 0, 100, 9, None, None, Some(0));
-        let lines: Vec<String> = lines.iter().map(|line| visible_text(line)).collect();
-        assert!(lines.len() <= 8 && lines[line].starts_with("❯ with line breaks") && !lines.iter().any(|line| line.starts_with("    ")), "{lines:#?}");
-        assert!(lines.iter().any(|line| line.starts_with("  as typed")), "{lines:#?}");
-        assert!(lines.iter().any(|line| line.starts_with("  └──privateKeyPem: ")), "{lines:#?}");
-        // A field whose reading is still to be chosen, and that the cursor
-        // has left, is not drawn as one that is done.
-        let (lines, _, _) = param_form_lines(&rows, 1, 100, 40);
-        assert!(!lines.iter().any(|line| visible_text(line).contains("as typed")), "{lines:#?}");
+        // Of a secret the same is asked, and the field is dots.
+        let secret = vec![pasted(key_field("secret?"), &KEY.replace('\n', "\\n"))];
+        let (lines, line, _) = drawn(&secret, 0, 100, 40, Some(true));
+        assert_eq!(lines[line - 1..=line], [format!("  └──privateKeyPem: {}", "•".repeat(66)), question.clone()], "{lines:#?}");
+        assert!(!lines.iter().any(|line| line.contains("BEGIN") || line.ends_with(" lines")), "{lines:#?}");
+        // On a terminal with little room the field and what is asked of it
+        // are what stays, and the cursor is where it is.
+        for height in 3..9 {
+            let (lines, line, _) = drawn(&rows, 0, 100, height, Some(false));
+            assert!(lines.len() < height && lines[line] == question, "{height}: {lines:#?}");
+            // With room for more than one line of the tree, its field is
+            // there above it.
+            assert_eq!(line > 0 && lines[line - 1].starts_with("  └──privateKeyPem: "), height > 3, "{height}: {lines:#?}");
+            let (lines, line, _) = drawn(&rows, 0, 100, height, None);
+            assert!(lines.len() < height && lines[line].starts_with("  └──privateKeyPem: "), "{height}: {lines:#?}");
+        }
+        for width in [12, 30, 44, 45, 46] {
+            let (lines, line, column) = drawn(&rows, 0, width, 40, Some(false));
+            assert!(lines.iter().all(|line| str_width(line) <= width) && column < width, "{width}: {lines:#?}");
+            assert!(lines[line].starts_with("  └──── tr"), "{width}: {lines:#?}");
+        }
+        // A field it is still to be said of, and that the cursor has left,
+        // has no such line: it is asked where the cursor is.
+        assert!(!drawn(&rows, 1, 100, 40, None).0.iter().any(|line| line.contains("treat inline")));
     }
 
     #[test]
-    fn a_secret_is_dots_in_the_preview_and_its_armour_is_shown() {
-        let all = readings(&KEY.replace('\n', "\\n"));
-        let drawn = |on: usize| -> Vec<String> { reading_lines(&all, on, true, true, 100, true).iter().map(|line| visible_text(line)).collect() };
-        assert_eq!(
-            drawn(0),
-            [
-                "❯ with line breaks   4 lines · 63 characters",
-                "    -----BEGIN PRIVATE KEY-----",
-                "    ••••",
-                "    ••••",
-                "    -----END PRIVATE KEY-----",
-                "  as typed           1 line · 66 characters",
-            ]
-        );
-        // On one line the armour is part of the secret's one line: all of
-        // it is dots, as long as it is.
-        assert_eq!(drawn(1)[1..], ["❯ as typed           1 line · 66 characters".to_string(), format!("    {}", "•".repeat(66))]);
-        // What only looks like armour is a secret.
-        let all = readings("-----BEGIN\\nhunter2-----");
-        let lines = reading_lines(&all, 0, false, true, 100, true);
-        assert_eq!(lines.iter().map(|line| visible_text(line)).collect::<Vec<_>>()[1..3], ["    ••••••••••", "    ••••••••••••"]);
-        // In the form: the field is dots, and so is the value under the
-        // reading, but for its armour.
-        let rows = vec![pasted(key_field("secret?"), &KEY.replace('\n', "\\n"))];
-        let (lines, _, _) = param_form_lines_with(&rows, 0, 100, 40, None, None, Some(0));
-        let said = lines.iter().map(|line| visible_text(line)).collect::<Vec<_>>().join("\n");
-        assert!(said.contains(&format!("privateKeyPem: {}\n", "•".repeat(66))), "{said}");
-        assert!(said.contains("-----BEGIN PRIVATE KEY-----\n    ••••\n") && !said.contains("AAAA") && !said.contains("BBBB"), "{said}");
-    }
-
-    #[test]
-    fn a_reading_is_chosen_until_the_text_changes() {
+    fn it_is_said_once_how_a_text_is_read() {
+        let one_line = KEY.replace('\n', "\\n");
         for kind in ["secret?", "strict string?", ""] {
-            let mut row = pasted(key_field(kind), &format!("\"{}\"", KEY.replace('\n', "\\n")));
-            // In a field of no type the text in its quotes is JSON.
-            if kind.is_empty() {
-                assert_eq!(row.value(), Some(json!(KEY)));
-                continue;
-            }
-            let all = row.asks();
-            assert_eq!(all.iter().map(|(reading, _)| *reading).collect::<Vec<_>>(), [Reading::Unquoted, Reading::AsTyped], "{kind}");
-            row.choose(all[0].1.clone());
-            assert_eq!((row.text.as_str(), row.value(), row.asks().len(), row.changed), (KEY, Some(json!(KEY)), 0, true), "{kind}");
+            // Yes: the line breaks that are written out are line breaks.
+            let mut row = pasted(key_field(kind), &one_line);
+            row.changed = false;
+            row.answer(true);
+            assert_eq!((row.text.as_str(), row.value(), row.question(), row.changed), (KEY, Some(json!(KEY)), None, true), "{kind}");
+            // No: the text is as it is typed, and is not asked about again.
+            let mut row = pasted(key_field(kind), &one_line);
+            row.answer(false);
+            assert_eq!((row.value(), row.question()), (Some(json!(one_line)), None), "{kind}");
         }
-        // The field holds the value that was chosen, and is asked about no
-        // more, also where the value could be read once again.
-        let mut row = pasted(key_field(""), "a\\\\nb\\n");
-        let all = row.asks();
-        row.choose(all[0].1.clone());
-        assert_eq!((row.text.as_str(), row.asks().len()), ("a\\nb\n", 0));
-        // It is the text it is, character for character: a line break at
-        // its end that was written as an escape stays, and so does what
-        // could be read as JSON.
-        assert_eq!(row.value(), Some(json!("a\\nb\n")));
-        let mut row = pasted(key_field(""), "\\u0034\\u0032");
-        let all = row.asks();
-        row.choose(all[0].1.clone());
-        assert_eq!((row.value(), row.held_back()), (Some(json!("42")), None));
-        // As typed is a reading to choose like any other.
+        // What it was said of is the text it is, character for character: a
+        // line break at its end stays, and so does what could be read as
+        // JSON in a field of no type.
+        let mut row = pasted(key_field(""), "42\\n");
+        row.answer(true);
+        assert_eq!((row.value(), row.held_back()), (Some(json!("42\n")), None));
+        // Until the text changes: a key that moves the cursor leaves it as
+        // it was said, and what is typed after it is asked about only where
+        // it has a line break written out again.
         let mut row = pasted(key_field("string"), "C:\\new");
-        let all = row.asks();
-        row.choose(all[1].1.clone());
-        assert_eq!((row.value(), row.asks().len()), (Some(json!("C:\\new")), 0));
-        // Until the text changes: a key that moves the cursor leaves it
-        // chosen, one that types or takes out asks again.
+        row.answer(true);
         row.edit(KeyCode::Left, KeyModifiers::NONE);
-        assert!(row.asks().is_empty());
+        assert_eq!((row.said, row.question()), (Said::Chosen, None));
         row.edit(KeyCode::Char('x'), KeyModifiers::NONE);
-        assert_eq!(row.asks().len(), 2);
+        assert_eq!((row.said, row.question(), row.value()), (Said::Typed, None, Some(json!("C:\nexw"))));
+        row.edit(KeyCode::Char('\\'), KeyModifiers::NONE);
+        row.edit(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(row.question().as_deref(), Some(ASKS_N));
+        let mut row = pasted(key_field("string"), "C:\\new");
+        row.answer(false);
         row.edit(KeyCode::Backspace, KeyModifiers::NONE);
-        assert_eq!(row.asks().len(), 2);
+        assert_eq!((row.text.as_str(), row.question().as_deref()), ("C:\\ne", Some(ASKS_N)));
     }
 
     #[test]
     fn a_value_with_line_breaks_is_saved_on_one_line_and_read_back_the_same() {
         // What is sent and what is saved is JSON: a line break is `\n`
         // there, and a quote and a backslash in the value are escaped.
-        let value = format!("{KEY}\nsaid \"hi\" at C:\\new\n");
-        let mut row = pasted(key_field("secret?"), &value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"));
-        let all = row.asks();
-        assert_eq!(all[0], (Reading::Escapes, value.clone()));
-        row.choose(all[0].1.clone());
+        let value = format!("{KEY}\nsaid \"hi\" at C:\\Users\n");
+        let mut row = pasted(key_field("secret?"), &value.replace('\n', "\\n"));
+        assert_eq!(row.question().as_deref(), Some(ASKS_N));
+        row.answer(true);
         let sent = row.value().unwrap();
         assert_eq!(sent, json!(value));
         let body = json_on_one_line(&sent);
-        assert!(!body.contains('\n') && body.contains("KEY-----\\nAAAA\\n") && body.contains("said \\\"hi\\\" at C:\\\\new\\n\""), "{body}");
+        assert!(!body.contains('\n') && body.contains("KEY-----\\nAAAA\\n") && body.contains("said \\\"hi\\\" at C:\\\\Users\\n\""), "{body}");
         let path = "api/v1/config/oauth2/privateKeyPem".to_string();
         let file = params_text_with("{\n  \"api/v1/a/b\": 1\n}\n", &[(path.clone(), sent.clone())], "/api/v1").unwrap();
         assert_eq!(file.lines().count(), 4, "{file}");
@@ -44482,14 +44427,14 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!(read[&path], json!(value));
         let mut next = key_field("secret?");
         next.take(&read[&path]);
-        assert_eq!((next.value(), next.asks().len()), (Some(json!(value)), 0));
+        assert_eq!((next.value(), next.question()), (Some(json!(value)), None));
     }
 
     #[test]
-    fn a_pasted_object_is_not_read_for_escapes_a_second_time() {
+    fn a_pasted_object_is_not_asked_about() {
         // Parameters are JSON and say what they mean: `\n` in them is a
-        // line break, `\\n` a backslash and an `n`. No reading is asked for.
-        let Pasted::Values(values) = pasted_parameters(r#"{ "api/v1/config/oauth2/privateKeyPem": "a\\nb", "api/v1/x/quoted": "\"q\\t\"", "api/v1/x/lines": "c\nd" }"#) else {
+        // line break, `\\n` a backslash and an `n`. Nothing is asked.
+        let Pasted::Values(values) = pasted_parameters(r#"{ "api/v1/config/oauth2/privateKeyPem": "a\\nb", "api/v1/x/quoted": "\"q\\n\"", "api/v1/x/lines": "c\nd" }"#) else {
             panic!("parameters")
         };
         for kind in ["secret?", "strict string?", ""] {
@@ -44498,13 +44443,13 @@ PUT /flags/open true   > /tmp/f.json
             rows[2].path = "api/v1/x/lines".to_string();
             let (filled, unused) = take_pasted(&mut rows, &values);
             assert_eq!((filled, unused), (vec![0, 1, 2], 0));
-            assert_eq!(rows.iter().map(|row| row.value().unwrap()).collect::<Vec<_>>(), [json!("a\\nb"), json!("\"q\\t\""), json!("c\nd")], "{kind}");
-            assert!(rows.iter().all(|row| row.asks().is_empty()), "{kind}");
-            // No preview is drawn for them, and a value with a line break
-            // is drawn with it.
+            assert_eq!(rows.iter().map(|row| row.value().unwrap()).collect::<Vec<_>>(), [json!("a\\nb"), json!("\"q\\n\""), json!("c\nd")], "{kind}");
+            assert!(rows.iter().all(|row| row.question().is_none()), "{kind}");
+            // No line asks about them, and a value with a line break is
+            // drawn with it.
             for at in 0..3 {
                 let lines: Vec<String> = param_form_lines(&rows, at, 100, 40).0.iter().map(|line| visible_text(line)).collect();
-                assert!(!lines.iter().any(|line| line.contains("as typed")), "{lines:#?}");
+                assert!(!lines.iter().any(|line| line.contains("treat inline")), "{lines:#?}");
             }
             if !rows[2].secret {
                 let lines: Vec<String> = param_form_lines(&rows, 2, 100, 40).0.iter().map(|line| visible_text(line)).collect();

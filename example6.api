@@ -1,0 +1,83 @@
+# Parameter mode, with values of several lines: a key, a certificate.
+#
+#   api -sm example6.api
+#
+# The form asks for four fields. Put one of these on the clipboard and paste
+# it into a field (the key is made there and then, and is used for nothing):
+#
+#   # 1. The lines themselves, as a .pem file has them. Nothing is asked:
+#   #    the field shows a ↵ for each line break, and enter writes it.
+#   openssl genpkey -algorithm RSA 2>/dev/null | pbcopy
+#
+#   # 2. One line with \n written out, as a JSON file or an environment
+#   #    variable has it. A line under the field asks whether they are line
+#   #    breaks: enter or y says yes, n says no, ←/→ choose, esc goes back.
+#   openssl genpkey -algorithm RSA 2>/dev/null | awk 'NR>1{printf "\\n"}{printf "%s",$0}' | pbcopy
+#
+#   # 3. The same with \r\n written out: it is asked about as that, and
+#   #    each is one line break.
+#   openssl genpkey -algorithm RSA 2>/dev/null | awk 'NR>1{printf "\\r\\n"}{printf "%s",$0}' | pbcopy
+#
+# `privateKey` is a secret and is dots; `certificate` is a text, and shows
+# what is pasted. In `installPath` and `greeting`, type:
+#
+#   C:\new            asked: yes is a line break, no a backslash and an n
+#   C:\Users\me       not asked: no \n is written out in it
+#   first\nsecond     the question is there as soon as the \n is; enter goes to it
+#   a\\nb             not asked: the backslash is written out itself
+#   "Ann"             not asked, and the quotes are part of the text
+#
+# A field it is still to be said of is not written: leave one with ↓ and a
+# red block stands behind it, and the form does not end before it is said.
+#
+# Every run starts over: the panel is written with its four values cleared.
+# What was written is in /tmp/example6-configuration.json afterwards, the
+# line breaks as \n and the secret masked.
+
+url has localhost
+
+{
+  "title": {
+    "en-US": "Parameter mode example: values of several lines",
+    "sv-SE": "Exempel på parameterläge: värden på flera rader"
+  },
+  "description": {
+    "en-US": "Writes a config panel with an empty configuration and asserts four texts of it, one of them a secret, to paste a key into and to type escapes into."
+  }
+}
+
+set { "fail-fast": true }
+
+PUT /config-panels/com.heads.example6 {
+  "schema": {
+    "example": {
+      "description": "The settings of the line break example",
+      "members": {
+        "label": { "type": "string?", "description": "What the panel is" },
+        "privateKey": { "type": "secret?", "description": "The key the integration signs with, a PEM block" },
+        "certificate": { "type": "string?", "description": "The certificate of the key, a PEM block" },
+        "installPath": { "type": "string?", "description": "Where the integration is installed" },
+        "greeting": { "type": "string?", "description": "What a receipt opens with" }
+      }
+    }
+  },
+  "configurationType": "example",
+  // A member that is not written is kept, so each is cleared with a null.
+  "configuration": {
+    "label": "example6",
+    "privateKey": null,
+    "certificate": null,
+    "installPath": null,
+    "greeting": null
+  }
+}
+
+PUT /assert {
+  "api/v1/config-panels/com.heads.example6/configuration/privateKey": { "is not": null },
+  "api/v1/config-panels/com.heads.example6/configuration/certificate": { "is not": null },
+  "api/v1/config-panels/com.heads.example6/configuration/installPath": { "is not": null },
+  "api/v1/config-panels/com.heads.example6/configuration/greeting": { "is not": null }
+}
+
+# Reached only when the assertion holds.
+GET /config-panels/com.heads.example6/configuration > /tmp/example6-configuration.json

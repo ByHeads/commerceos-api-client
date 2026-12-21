@@ -14920,21 +14920,23 @@ fn param_seen(term: &mut pty::Prompt, server: &RecordingServer, count: usize) {
 const PARAM_KEYS: &str = "↑/↓ to move, tab for suggestions, enter to confirm, esc to skip";
 
 /// A value of several lines in the form: a key, a certificate. Pasted with
-/// its lines it keeps them, and nothing is asked. A text that can be read
-/// in several ways (`\n` written out) is not written before the person has
-/// chosen how it is read: not by enter, which goes to its readings, not by
-/// an arrow that leaves the field, and esc among the readings goes back to
-/// the field. What is written and saved is JSON, a line break `\n`.
+/// its lines it keeps them, and nothing is asked. A text with line breaks
+/// written out (`\n`) is asked about in a line under its field, and is not
+/// written before it is said whether they are line breaks: not by enter in
+/// the field, which goes to the question, not by an arrow that leaves the
+/// field, and esc at the question goes back to the field. What is written
+/// and saved is JSON, a line break `\n`.
 #[cfg(unix)]
 #[test]
-fn param_mode_asks_how_a_text_with_several_readings_is_read() {
-    const READING_KEYS: &str = "↑/↓ to choose how it is read, enter to take it, esc to go back";
+fn param_mode_asks_whether_a_written_line_break_is_one() {
+    const QUESTION: &str = "  └──── treat inline \\n as line breaks? yes no";
+    const QUESTION_KEYS: &str = "←/→ to choose, enter to confirm, esc to go back";
     let server = RecordingServer::start();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let asserted = concat!(
         r#"PUT /assert {"api/v1/param/typed/secretkey":{"is not":null},"api/v1/param/typed/pem":{"is not":null},"#,
-        r#""api/v1/param/typed/note":{"is not":null}}"#
+        r#""api/v1/param/typed/note":{"is not":null},"api/v1/param/typed/crlf":{"is not":null}}"#
     );
     std::fs::write(d.join("p.api"), format!("{asserted}\nGET /after\n")).unwrap();
     std::fs::write(d.join("params.json"), "").unwrap();
@@ -14944,15 +14946,21 @@ fn param_mode_asks_how_a_text_with_several_readings_is_read() {
     };
     let key = "-----BEGIN PRIVATE KEY-----\nAAAA\nBBBB\n-----END PRIVATE KEY-----";
     let written_key = "\"-----BEGIN PRIVATE KEY-----\\nAAAA\\nBBBB\\n-----END PRIVATE KEY-----\"";
-    let listed = |term: &pty::Prompt| param_form(term, 100).iter().any(|line| line.contains("as typed"));
+    let asked = |term: &pty::Prompt| param_form(term, 100).iter().any(|line| line.contains("treat inline"));
+    // The line under the field `name`.
+    let under = |term: &pty::Prompt, name: &str| -> String {
+        let form = param_form(term, 100);
+        let at = form.iter().position(|line| line.starts_with(&format!("  └──{name}:"))).unwrap_or_else(|| panic!("{form:#?}"));
+        form[at + 1].clone()
+    };
 
-    // The lines themselves, as a terminal pastes them, into a secret: one
-    // reading, so nothing is asked, and enter writes the key with its lines.
+    // The lines themselves, as a terminal pastes them, into a secret:
+    // nothing is asked, and enter writes the key with its lines.
     term.paste(&format!("{}\r", key.replace('\n', "\r")));
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
     assert_eq!(param_typed(&form, "secretkey"), "•".repeat(key.chars().count()), "{form:#?}");
-    assert!(!listed(&term) && form.iter().any(|line| line.ends_with("  4 lines")), "{form:#?}");
+    assert!(!asked(&term) && form.iter().any(|line| line.ends_with("  4 lines")), "{form:#?}");
     assert_eq!(form.last().unwrap(), PARAM_KEYS);
     assert!(writes(&server).is_empty());
     term.send(b"\r");
@@ -14960,74 +14968,80 @@ fn param_mode_asks_how_a_text_with_several_readings_is_read() {
     assert_eq!(writes(&server), [format!("PUT /param/typed/secretkey {written_key}")]);
     let sent = server.seen();
 
-    // One line with `\n` written out, into a text: the readings are listed,
-    // the cursor is on the one that reads the most, and nothing is written.
+    // One line with `\n` written out, into a text: it is asked in a line
+    // under the field, the cursor is on yes, and nothing is written.
     assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).iter().any(|line| line.contains("pem:"))));
     term.pump(Duration::from_millis(300));
+    let mark = term.screen.len();
     term.paste(&key.replace('\n', "\\n"));
-    assert!(pump_until(&mut term, Duration::from_secs(5), listed), "{}", term.screen);
+    assert!(pump_until(&mut term, Duration::from_secs(5), asked), "{}", term.screen);
     term.pump(Duration::from_millis(300));
     let form = param_form(&term, 100);
-    let at = form.iter().position(|line| line.starts_with("❯ ")).unwrap_or_else(|| panic!("{form:#?}"));
-    assert_eq!(
-        form[at..],
-        [
-            "❯ with line breaks   4 lines · 63 characters",
-            "    -----BEGIN PRIVATE KEY-----",
-            "    AAAA",
-            "    BBBB",
-            "    -----END PRIVATE KEY-----",
-            "  as typed           1 line · 66 characters",
-            READING_KEYS,
-        ],
-        "{form:#?}"
-    );
+    assert_eq!(under(&term, "pem"), QUESTION, "{form:#?}");
+    assert_eq!(form.last().unwrap(), QUESTION_KEYS);
     assert_eq!(param_typed(&form, "pem"), format!("\"{}\"", key.replace('\n', "\\n")));
-    // The other reading, with its value under it.
-    term.send(b"\x1b[B");
+    assert!(term.screen[mark..].contains("\x1b[7myes\x1b[0m no"), "{:?}", &term.screen[mark..]);
+    // Right goes to no, and left back.
+    let mark = term.screen.len();
+    term.send(b"\x1b[C");
     term.pump(Duration::from_millis(300));
-    let form = param_form(&term, 100);
-    assert_eq!(form[at..at + 3], ["  with line breaks   4 lines · 63 characters", "❯ as typed           1 line · 66 characters", &format!("    {}", key.replace('\n', "\\n"))]);
-    // Esc goes back to the field with nothing chosen: the form is still
-    // there, the readings are listed and none is marked.
+    assert!(term.screen[mark..].contains("yes \x1b[7mno\x1b[0m"), "{:?}", &term.screen[mark..]);
+    let mark = term.screen.len();
+    term.send(b"\x1b[D");
+    term.pump(Duration::from_millis(300));
+    assert!(term.screen[mark..].contains("\x1b[7myes\x1b[0m no"), "{:?}", &term.screen[mark..]);
+    // Esc goes back to the field with nothing said: the form is still
+    // there, the question too, and neither answer is marked.
+    let mark = term.screen.len();
     term.send(b"\x1b");
     assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).last().unwrap() == PARAM_KEYS), "{}", term.screen);
     term.pump(Duration::from_millis(300));
-    let form = param_form(&term, 100);
-    assert!(listed(&term) && !form.iter().any(|line| line.starts_with("❯ ")), "{form:#?}");
+    assert_eq!(under(&term, "pem"), QUESTION);
+    assert!(!term.screen[mark..].contains("\x1b[7m"), "{:?}", &term.screen[mark..]);
     // An arrow that leaves the field writes nothing of it, and the field
-    // keeps what was typed.
+    // keeps what was typed. It is asked where the cursor is.
     term.send(b"\x1b[B");
     term.pump(Duration::from_millis(300));
-    assert!(!listed(&term), "{:#?}", param_form(&term, 100));
+    assert!(!asked(&term), "{:#?}", param_form(&term, 100));
     term.send(b"\x1b[A");
     term.pump(Duration::from_millis(300));
-    assert!(listed(&term));
+    assert!(asked(&term));
     assert_eq!(server.seen(), sent);
-    // Enter goes to the readings and writes nothing. Enter there takes the
-    // one the cursor is on, and writes it as enter does a field.
+    // Enter goes to the question and writes nothing. Enter there takes the
+    // answer the cursor is on, yes, and writes the text as enter does a field.
     term.send(b"\r");
-    assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).last().unwrap() == READING_KEYS), "{}", term.screen);
+    assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).last().unwrap() == QUESTION_KEYS), "{}", term.screen);
     term.pump(Duration::from_millis(300));
     assert_eq!(server.seen(), sent);
     term.send(b"\r");
     assert!(pump_until(&mut term, Duration::from_secs(10), |_| writes(&server).len() == 2), "{}", term.screen);
     assert_eq!(writes(&server)[1], format!("PUT /param/typed/pem {written_key}"));
-    // The field holds the value that was chosen: a line break is drawn as
-    // one character.
+    // The field holds the text with its line breaks: each is drawn as one
+    // character, and it is not asked about again.
     assert!(pump_until(&mut term, Duration::from_secs(5), |term| param_form(term, 100).iter().any(|line| line.contains("KEY-----↵AAAA↵BBBB↵-----END"))), "{}", term.screen);
+    term.pump(Duration::from_millis(300));
+    assert!(!asked(&term));
 
-    // A text whose backslash is no line break: as typed is a reading like
-    // any other, and the last field ends the form when it is taken.
-    term.pump(Duration::from_millis(300));
+    // A text whose `\n` is no line break: `n` says so at once, and it is
+    // written as it is typed.
     term.paste("C:\\new");
-    assert!(pump_until(&mut term, Duration::from_secs(5), listed), "{}", term.screen);
+    assert!(pump_until(&mut term, Duration::from_secs(5), asked), "{}", term.screen);
     term.pump(Duration::from_millis(300));
-    term.send(b"\x1b[B");
+    assert_eq!(under(&term, "note"), QUESTION);
+    term.send(b"n");
+    assert!(pump_until(&mut term, Duration::from_secs(10), |_| writes(&server).len() == 3), "{}", term.screen);
+    assert_eq!(writes(&server)[2], "PUT /param/typed/note \"C:\\\\new\"");
+
+    // `\r\n` written out is asked about as that, and is one line break.
+    // The quotes of a text that is typed in its quotes stay. `y` says yes,
+    // and on the last field the form ends.
+    assert!(pump_until(&mut term, Duration::from_secs(5), |term| !asked(term)), "{}", term.screen);
     term.pump(Duration::from_millis(300));
-    let form = param_form(&term, 100);
-    assert!(form.contains(&"❯ as typed           1 line · 6 characters".to_string()), "{form:#?}");
-    term.send(b"\r");
+    term.paste("\"a\\r\\nb\"");
+    assert!(pump_until(&mut term, Duration::from_secs(5), asked), "{}", term.screen);
+    term.pump(Duration::from_millis(300));
+    assert_eq!(param_form(&term, 100).iter().find(|line| line.contains("treat inline")).unwrap(), "  └──── treat inline \\r\\n as line breaks? yes no");
+    term.send(b"y");
     assert_eq!(param_run_ended(&mut term), Some(true), "{}", term.screen);
     assert_eq!(
         without_checks(server.take(), asserted),
@@ -15036,6 +15050,7 @@ fn param_mode_asks_how_a_text_with_several_readings_is_read() {
             &format!("PUT /param/typed/secretkey {written_key}"),
             &format!("PUT /param/typed/pem {written_key}"),
             "PUT /param/typed/note \"C:\\\\new\"",
+            "PUT /param/typed/crlf \"\\\"a\\nb\\\"\"",
             asserted,
             "GET /after"
         ]
@@ -15043,7 +15058,9 @@ fn param_mode_asks_how_a_text_with_several_readings_is_read() {
     // Saved on one line, as the JSON it is. The secret is not saved.
     assert_eq!(
         std::fs::read_to_string(d.join("params.json")).unwrap(),
-        format!("{{\n  \"api/v1/param/typed/pem\": {written_key},\n  \"api/v1/param/typed/note\": \"C:\\\\new\"\n}}\n")
+        format!(
+            "{{\n  \"api/v1/param/typed/pem\": {written_key},\n  \"api/v1/param/typed/note\": \"C:\\\\new\",\n  \"api/v1/param/typed/crlf\": \"\\\"a\\nb\\\"\"\n}}\n"
+        )
     );
 }
 
