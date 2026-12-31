@@ -943,7 +943,12 @@ const DEFAULT_TIMEOUT_SECS: u64 = 600; // 10 minutes
 fn tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    // rustls 0.23.48 deprecates its ring provider for having no post-quantum
+    // key exchange. It is kept: the one that has it, aws-lc-rs, needs cmake
+    // and a C compiler for every cross-compiled target (see Cargo.toml).
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("ring supports the default TLS versions")
         .with_root_certificates(roots)
