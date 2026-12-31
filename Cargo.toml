@@ -39,7 +39,7 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 # stdin is something else (`api -sm seed.api < /dev/null`, `api -sm -`), as
 # the form of `-m` reads them. Without it crossterm waits for `/dev/tty` with
 # kqueue, which macOS does not have for that device, and no key is read.
-crossterm = { version = "0.27", features = ["use-dev-tty"] }
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 
 # Display width of a character in terminal columns (CJK and most emoji take
 # two, a combining mark none), for everything the prompt lays out. Pure Rust.
@@ -74,7 +74,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # An interrupt (ctrl+c, `kill`) during a streamed `> file` has to remove the
 # partial file before the run ends: see `watch_for_interrupt`. Nothing new is
-# built for it: crossterm depends on all three already.
+# built for it: all three are in the tree already, through crossterm.
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
 libc = "0.2"
