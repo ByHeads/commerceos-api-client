@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "api-rust"
-version = "3.5.13"
+version = "3.5.14"
 dependencies = [
  "arboard",
  "assert_cmd",
