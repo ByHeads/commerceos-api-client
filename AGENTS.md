@@ -1870,7 +1870,7 @@ api -sm params.json -m tooling.json seed.api   # tooling.json is only read
 
   ```sh
   api -sf seed.api -m '{ "api/v1/people/com.heads.foo=123/name": "Johnny" }'
-  api -sf -m params.json -m '{ "/config/webshop/siteURL": "https://x" }' seed.api
+  api -sf -m params.json -m '{ "api/v1/config/webshop/siteURL": "https://x" }' seed.api
   ```
 
   - It is read as a body argument is (comments allowed, a raw newline in a
