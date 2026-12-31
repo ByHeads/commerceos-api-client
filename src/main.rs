@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read as IoRead, Write};
@@ -366,6 +364,7 @@ const STREAMING_HELP_PROSE: &[&str] = &[
 
 /// Width the help section is written to. Lines are printed as-is, so anything
 /// longer would wrap and break the fixed-height block.
+#[cfg(test)]
 const STREAMING_HELP_MAX_COLS: usize = 68;
 
 /// Where the API docs live for a connection — `ctrl+b` opens this, and the
@@ -1582,15 +1581,11 @@ struct PathItem {
     #[serde(default, deserialize_with = "lenient")]
     patch: Option<OperationItem>,
     #[serde(default, deserialize_with = "lenient")]
-    delete: Option<OperationItem>,
-    #[serde(default, deserialize_with = "lenient")]
     parameters: Option<Vec<PathParameter>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct PathParameter {
-    #[serde(default, deserialize_with = "lenient")]
-    name: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     schema: Option<SchemaRef>,
 }
@@ -1628,8 +1623,6 @@ struct SchemaRef {
     schema_type: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     items: Option<Box<SchemaRef>>,
-    #[serde(default, deserialize_with = "lenient_map_option")]
-    properties: Option<HashMap<String, SchemaRef>>,
     #[serde(default, deserialize_with = "lenient", rename = "enum")]
     enum_values: Option<Vec<serde_json::Value>>,
     #[serde(default, deserialize_with = "lenient")]
@@ -2732,34 +2725,6 @@ fn fit_painted(parts: &Painted, budget: usize, coloured: bool) -> String {
     out
 }
 
-/// `parts` on one line of at most `budget` columns, keeping its end, as
-/// `fit_tail_to_width` does: for a value being typed.
-fn fit_painted_tail(parts: &Painted, budget: usize, coloured: bool) -> String {
-    let whole: String = parts.iter().map(|(text, _)| text.as_str()).collect();
-    if str_width(&whole) <= budget {
-        return fit_painted(parts, budget, coloured);
-    }
-    if budget == 0 {
-        return String::new();
-    }
-    let mut room = budget - 1;
-    let mut kept: Vec<String> = Vec::new();
-    for (text, colour) in parts.iter().rev() {
-        let shown = tail_chars(text, room);
-        room -= str_width(shown);
-        match colour.filter(|_| coloured && !shown.is_empty()) {
-            Some(colour) => kept.push(format!("{}{}\x1b[0m", colour, shown)),
-            None => kept.push(shown.to_string()),
-        }
-        if shown.len() < text.len() {
-            break;
-        }
-    }
-    kept.push("…".to_string());
-    kept.reverse();
-    kept.concat()
-}
-
 /// A JSON value on one line, as it is written by hand: a blank behind each
 /// comma and each colon (`["a", "b"]`, `{"a": 1}`). A number keeps its digits.
 fn json_on_one_line(value: &Value) -> String {
@@ -3642,11 +3607,6 @@ impl PickerState {
     fn delete_search_char(&mut self) {
         self.search_query.pop();
         self.update_filter();
-    }
-
-    fn clear_search(&mut self) {
-        self.search_query.clear();
-        self.filtered_indices = (0..self.items.len()).collect();
     }
 
     fn rebuild_items(&mut self) {
@@ -7902,6 +7862,7 @@ fn csv_rows_to_append<'a>(path: &str, header: Option<&str>, payload: &'a str) ->
 ///
 /// No path ever rewrites existing content bytes. An unparseable target is
 /// always text-appended — appending must never destroy what's already there.
+#[cfg(test)]
 fn append_to_outfile(path: &str, new_content: &str) -> io::Result<()> {
     append_to_outfile_as(path, new_content, false)
 }
@@ -17088,6 +17049,7 @@ const PREVIEW_ROWS: usize = 3;
 /// where they end. Of a secret every character is a dot but the line breaks
 /// that are written out, so that its shape is what shows. With each row
 /// comes what is said behind it, dimmed.
+#[cfg(test)]
 fn line_break_preview(text: &str, secret: bool, yes: bool, room: usize) -> Vec<(String, String)> {
     text_in_rows(text, secret, if yes { Rows::Read } else { Rows::Typed }, room)
 }
@@ -18818,6 +18780,7 @@ fn param_needs(row: &ParamRow, with_was: bool) -> Painted {
 /// with the cursor's own, so none scrolls off: on a short terminal the
 /// blank lines go first, then what is said of the field, then the title,
 /// then the fields furthest from the cursor.
+#[cfg(test)]
 fn param_form_lines(rows: &[ParamRow], chosen: usize, width: usize, height: usize) -> (Vec<String>, usize, usize) {
     param_form_lines_with(rows, chosen, width, height, None, None, None)
 }
@@ -18848,6 +18811,7 @@ fn flash_shade(ms: u128) -> Option<u16> {
 /// `answer` is the answer the cursor is on while it is in that line: yes
 /// or no. The value then stands under the name of its field as that answer
 /// makes it, in `PREVIEW_ROWS` rows, where there is room for them.
+#[cfg(test)]
 fn param_form_lines_with(
     rows: &[ParamRow],
     chosen: usize,
@@ -22407,13 +22371,6 @@ fn close_bracket_typed(state: &mut AppState, c: char) {
 /// Enter with the cursor inside the brackets of a body, under `-x`: a body on
 /// one line is laid out over several, and the cursor gets a line of its own
 /// at the depth it is at.
-/// How many brackets are open at the cursor, a bracket in a comment of the
-/// body being none: the depth Enter indents to. Never below zero, which a
-/// line with more closers than openers before the cursor would give.
-fn body_depth_at(input: &str, cursor_pos: usize) -> usize {
-    bracket_depth_at(&without_body_comments(input), cursor_pos).max(0) as usize
-}
-
 /// How many levels a new line at the cursor is indented by: the brackets
 /// that are open there, those that were opened on one line counted once.
 /// `[{` is one level, as Tab writes it: its members stand two blanks in and
@@ -23506,11 +23463,6 @@ enum InlineInput {
     /// from in here left the top ruler (and an unused session's splash) in
     /// the shell, and the terminal's paste and keyboard modes switched on.
     Quit,
-}
-
-// Read a line of input in raw mode (already in raw mode when called from interactive)
-fn read_inline_input(stdout: &mut io::Stdout, prompt: &str, mask: bool, prefill: &str) -> io::Result<InlineInput> {
-    read_inline_input_within(stdout, prompt, mask, prefill, None, None, None)
 }
 
 /// The prompt and the value of an inline input as one line of at most `cols`
@@ -24665,15 +24617,6 @@ fn show_streaming_info(state: &mut AppState) {
     state.status_msg_at = Some(Instant::now());
 }
 
-/// Drop the streaming caveat if it's the message currently up — used when
-/// streaming is switched off before the notice has finished.
-fn clear_streaming_info(state: &mut AppState) {
-    if state.status_msg == STREAMING_INFO_MSG {
-        state.status_msg.clear();
-        state.status_msg_at = None;
-    }
-}
-
 fn flash_rulers<W: Write>(stdout: &mut W, state: &mut AppState, color: &str, ms: u64) -> io::Result<()> {
     // The host is counted in columns, as `render` counts it.
     let w = state.width as usize;
@@ -25046,11 +24989,6 @@ fn splash_line_count(term_width: u16) -> u16 {
 
 /// Narrower than this, the splash box is not drawn at all.
 const SPLASH_MIN_WIDTH: usize = 36;
-
-fn print_splash(config: &Config) {
-    // Default to 80 width when called without terminal size
-    print_splash_with_width(config, 80);
-}
 
 /// Load what a session needs from the connection the form just made, with
 /// the form still on screen and its spinner turning.
@@ -34539,25 +34477,8 @@ mod tests {
         for _ in 0..3 {
             show_streaming_info(&mut state);
             assert_eq!(state.status_msg, STREAMING_INFO_MSG);
-
-            // Switching off takes it down with the state it describes.
-            clear_streaming_info(&mut state);
-            assert!(state.status_msg.is_empty());
-            assert!(state.status_msg_at.is_none());
+            state.status_msg.clear();
         }
-    }
-
-    #[test]
-    fn clearing_streaming_info_leaves_other_messages_alone() {
-        // Toggling streaming off must not wipe an unrelated notice that
-        // happens to be up at the time.
-        let mut state = AppState::new(Config::default());
-        state.status_msg = "curl command copied to clipboard".to_string();
-        state.status_msg_at = Some(Instant::now());
-
-        clear_streaming_info(&mut state);
-        assert_eq!(state.status_msg, "curl command copied to clipboard");
-        assert!(state.status_msg_at.is_some());
     }
 
 
@@ -38991,8 +38912,9 @@ mod tests {
         assert_eq!(picker.selected, 3);
         picker.delete_search_char();
         assert_eq!((picker.filtered_indices.clone(), picker.selected), (vec![1, 2, 3], 1));
-        picker.clear_search();
-        assert_eq!(picker.search_query, "");
+        while !picker.search_query.is_empty() {
+            picker.delete_search_char();
+        }
         assert_eq!(picker.filtered_indices, [0, 1, 2, 3]);
         picker.delete_search_char();
         assert_eq!((picker.filtered_indices.clone(), picker.selected), (vec![0, 1, 2, 3], 0));
@@ -39449,8 +39371,6 @@ mod tests {
         // What the line ends in is what stands before its comment.
         assert_eq!(entered_in_brackets("PUT /x {\n  \"a\": 1, // née^"), "PUT /x {\n  \"a\": 1, // née\n  ");
         assert_eq!(entered_in_brackets("PUT /x {\n  \"a\": {\n    \"b\": 1 // last,^"), "PUT /x {\n  \"a\": {\n    \"b\": 1 // last,\n  ");
-        assert_eq!(body_depth_at("PUT /x {\"a\": 1 // }}", 99), 1);
-        assert_eq!(body_depth_at("}}} {", 99), 0);
 
         // A body on one line with a comment in it is not laid out anew: the
         // comment stays whole, and Enter is a new line where the cursor is.
@@ -45452,15 +45372,6 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!(fit_painted(&line, 0, true), "");
         for budget in 0..30 {
             assert!(str_width(&visible_text(&fit_painted(&line, budget, true))) <= budget, "{budget}");
-        }
-        // A value being typed keeps its end, with its colours.
-        assert_eq!(fit_painted_tail(&line, 28, true), fit_painted(&line, 28, true));
-        assert_eq!(fit_painted_tail(&line, 8, true), format!("…o be {number}42{r}"));
-        assert_eq!(fit_painted_tail(&line, 20, true), format!("…{text}ny\"{r}, needs to be {number}42{r}"));
-        assert_eq!(fit_painted_tail(&line, 1, true), "…");
-        assert_eq!(fit_painted_tail(&line, 0, true), "");
-        for budget in 0..30 {
-            assert!(str_width(&visible_text(&fit_painted_tail(&line, budget, true))) <= budget, "{budget}");
         }
     }
 
