@@ -46,20 +46,20 @@ crossterm = { version = "0.27", features = ["use-dev-tty"] }
 unicode-width = "0.2"
 
 # Base64 encoding for Basic auth
-base64 = "0.21"
+base64 = "0.23"
 
 # Clipboard, text only (no image support). `wayland-data-control` copies on a
 # Wayland desktop without going through XWayland; X11 is always there.
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 
 # Home directory expansion
-dirs = "5"
+dirs = "7"
 
 # File globbing for @file bodies
 glob = "0.3"
 
 # Colored output for non-TUI mode
-colored = "2"
+colored = "3"
 
 # Platform keychain for credential storage (macOS Keychain, Windows Credential Manager, Linux file-based)
 # Note: sync-secret-service requires dbus which doesn't cross-compile, so we use linux-native (file-based) for Linux
@@ -67,7 +67,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "linux-
 
 # `import archive`: checksum and unpacking of a downloaded .tar.gz / .tar / .zip
 # (all pure Rust, so the cross-compiled targets need no system libraries)
-sha2 = "0.10"
+sha2 = "0.11"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
