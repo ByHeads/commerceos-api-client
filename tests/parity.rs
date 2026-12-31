@@ -1287,7 +1287,7 @@ fn a_line_means_the_same_in_a_file_and_as_split_or_quoted_arguments() {
         check(&case, "file", &from_file, &shown, &case.sent);
 
         // As one quoted argument.
-        let (quoted, shown) = run_cli(&server, dir.path(), &[case.line.clone()]);
+        let (quoted, shown) = run_cli(&server, dir.path(), std::slice::from_ref(&case.line));
         check(&case, "one quoted argument", &quoted, &shown, &case.sent);
         assert_eq!(quoted, from_file, "[{}] quoted argument differs from the file", case.label);
 
@@ -2535,7 +2535,7 @@ fn the_prompt_writes_an_outfile_as_a_batch_does() {
     let mut prompt = Prompt::open(cmd);
     prompt.wait_ready(Duration::from_secs(15));
     prompt.pump(Duration::from_millis(500));
-    let mut enter = |prompt: &mut Prompt, line: &str, wait_for: &str| {
+    let enter = |prompt: &mut Prompt, line: &str, wait_for: &str| {
         prompt.send(b"\x15");
         prompt.pump(Duration::from_millis(60));
         let mark = prompt.screen.len();
@@ -2858,7 +2858,7 @@ fn describe_first_wraps_to_the_width_of_the_terminal() {
     prompt.wait_for("Run?", Duration::from_secs(10));
     let shown = pty::plain(&prompt.screen);
     let described: Vec<&str> = shown.split("Preview").next().unwrap().lines().map(str::trim_end).collect();
-    assert!(described.iter().any(|line| *line == "Catalog"), "{shown}");
+    assert!(described.contains(&"Catalog"), "{shown}");
     assert!(described.len() > 6, "the description was not wrapped:\n{shown}");
     assert!(described.iter().all(|line| line.chars().count() <= 40), "{shown}");
     // Every word is still there, in order.
@@ -2938,7 +2938,7 @@ fn the_prompt_reads_modified_keys_as_what_they_are() {
     let d = dir.path();
     std::fs::write(d.join("seed.api"), "GET /inc1\nGET /inc2\n").unwrap();
     let mut prompt = open_prompt(&server, d, &[]);
-    let mut type_line = |prompt: &mut pty::Prompt, line: &str| {
+    let type_line = |prompt: &mut pty::Prompt, line: &str| {
         prompt.send(b"\x15");
         prompt.pump(Duration::from_millis(60));
         prompt.send(line.as_bytes());
@@ -3305,7 +3305,7 @@ fn switching_connection_at_the_prompt_keeps_the_flags() {
     let mut prompt = Prompt::open(cmd);
     prompt.wait_ready(Duration::from_secs(15));
     prompt.pump(Duration::from_millis(500));
-    let mut get = |prompt: &mut Prompt, line: &str| {
+    let get = |prompt: &mut Prompt, line: &str| {
         prompt.send(b"\x15");
         prompt.pump(Duration::from_millis(60));
         server.take();
@@ -4719,7 +4719,7 @@ fn a_stream_is_coloured_by_what_it_is_itself() {
 
     // Stderr to a file, stdout at the terminal: the other way round.
     let _ = std::fs::remove_file(dir.path().join("err.log"));
-    let screen = run(&["-a", "p.api"], "2> err.log");
+    run(&["-a", "p.api"], "2> err.log");
     let log = std::fs::read_to_string(dir.path().join("err.log")).unwrap();
     assert!(log.contains("HTTP/1.1 200 OK") && log.contains("↳ skipped 1 request"), "{log}");
     assert!(!log.contains('\x1b'), "escape codes in a file:\n{log:?}");
@@ -5757,7 +5757,7 @@ fn the_body_editor_sends_what_was_typed_or_pasted() {
     prompt.wait_ready(Duration::from_secs(15));
     prompt.pump(Duration::from_millis(500));
 
-    let mut edit = |prompt: &mut Prompt, line: &str, body: &[&[u8]], end: &[u8]| -> Vec<String> {
+    let edit = |prompt: &mut Prompt, line: &str, body: &[&[u8]], end: &[u8]| -> Vec<String> {
         prompt.send(b"\x15");
         prompt.pump(Duration::from_millis(60));
         server.take();
@@ -5863,7 +5863,7 @@ fn ctrl_g_gets_the_uri_on_the_line() {
     prompt.wait_ready(Duration::from_secs(15));
     prompt.pump(Duration::from_millis(500));
 
-    let mut on_line = |prompt: &mut Prompt, line: &str, key: &[u8]| -> (Vec<String>, String) {
+    let on_line = |prompt: &mut Prompt, line: &str, key: &[u8]| -> (Vec<String>, String) {
         prompt.send(b"\x15");
         prompt.pump(Duration::from_millis(60));
         server.take();
@@ -6242,8 +6242,7 @@ fn the_connection_picker_reads_the_store_afresh() {
 fn last_ruler(output: &str) -> usize {
     pty::plain(output)
         .split(|c: char| c != '─')
-        .filter(|run| !run.is_empty())
-        .last()
+        .rfind(|run| !run.is_empty())
         .map_or(0, |run| run.chars().count())
 }
 
@@ -6630,7 +6629,7 @@ fn a_menu_key_takes_ctrl_c_back_in_the_settings_menu() {
     let mut prompt = Prompt::open_sized(api(server.port, dir.path()), COLS as u16);
     prompt.wait_ready(Duration::from_secs(15));
     prompt.pump(Duration::from_millis(600));
-    let mut keys = |prompt: &mut Prompt, keys: &[u8]| {
+    let keys = |prompt: &mut Prompt, keys: &[u8]| {
         prompt.send(keys);
         prompt.pump(Duration::from_millis(400));
         pty::rows(&prompt.screen, COLS).last().unwrap().clone()
@@ -7529,7 +7528,7 @@ fn tab_completes_the_uri_from_the_servers_spec() {
 
     // With an outfile on the line, Tab and Shift+Tab in the URI leave it.
     let mut keys = vec!["GET /pe > out.json"];
-    keys.extend(std::iter::repeat(LEFT).take(11));
+    keys.extend(std::iter::repeat_n(LEFT, 11));
     keys.extend(["\t", "\t", "\t", SHIFT_TAB, "\t"]);
     let shown = press(&mut prompt, &keys);
     assert_eq!(entered(&mut prompt, &server), ["GET /pets"], "{shown}");
@@ -7676,7 +7675,7 @@ fn a_ghost_is_drawn_where_tab_writes_it() {
     // At the end of a segment with more of the line behind it. The ghost
     // used to be drawn behind the blank: `GET /peo ple&& GET /pets`.
     let mut keys = vec!["GET /peo && GET /pets"];
-    keys.extend(std::iter::repeat(LEFT).take(13));
+    keys.extend(std::iter::repeat_n(LEFT, 13));
     assert_eq!(input_rows(&mut prompt, &keys), ["GET /people && GET /pets"]);
     keys.push("\t");
     let rows = input_rows(&mut prompt, &keys);
@@ -7684,7 +7683,7 @@ fn a_ghost_is_drawn_where_tab_writes_it() {
     assert_eq!(sent(&mut prompt), ["GET /people", "GET /pets"]);
     // In the blank behind the segment there is none, and Tab leaves the line.
     let mut keys = vec!["GET /peo && GET /pets"];
-    keys.extend(std::iter::repeat(LEFT).take(12));
+    keys.extend(std::iter::repeat_n(LEFT, 12));
     assert_eq!(input_rows(&mut prompt, &keys), ["GET /peo && GET /pets"]);
     keys.push("\t");
     assert_eq!(input_rows(&mut prompt, &keys), ["GET /peo && GET /pets"]);
@@ -9139,7 +9138,7 @@ fn a_line_taller_than_the_terminal_is_shown_around_the_cursor() {
     assert_eq!(area[area.len() - 3], "⋯", "{}", area.join("\n"));
     assert!(!area.iter().any(|row| row.contains("key149")), "{}", area.join("\n"));
     // In the middle: a marker on both sides.
-    let rights: Vec<&str> = std::iter::repeat("\x1b[C").take(COLS * 6).collect();
+    let rights: Vec<&str> = std::iter::repeat_n("\x1b[C", COLS * 6).collect();
     prompt.send(rights.concat().as_bytes());
     prompt.pump(Duration::from_millis(1500));
     let area = shown(&mut prompt, &["\x1b[C"], "in the middle");
@@ -12911,7 +12910,8 @@ fn the_settings_menu_takes_a_resize_a_paste_and_an_unanswered_dialog() {
     prompt.wait_for("Response streaming", Duration::from_secs(5));
     prompt.pump(Duration::from_millis(200));
     let mark = prompt.screen.len();
-    for cols in [90u16] {
+    {
+        let cols = 90u16;
         prompt.resize(cols, 60);
         prompt.pump(Duration::from_millis(700));
         let rows = pty::rows(&prompt.screen[mark..], cols as usize);
@@ -13175,7 +13175,7 @@ fn the_request_of_a_check_is_sent_as_a_plain_line_sends_it() {
     // As an argument and from stdin too.
     let got = run_in(&server, d, &[&format!("assert PUT /checked {one_line}")]);
     assert_eq!(got.code, Some(0), "{}", got.stderr);
-    assert_eq!(got.sent.iter().map(|l| sent_body(l)).collect::<Vec<_>>(), [plain.clone()]);
+    assert_eq!(got.sent.iter().map(|l| sent_body(l)).collect::<Vec<_>>(), std::slice::from_ref(&plain));
 }
 
 /// `>>` adds to what its target holds without reading it as text first: a
@@ -13938,7 +13938,7 @@ fn a_1p_run_does_not_wait_for_the_list_and_the_next_run_keeps_it() {
     while op.left() != [newer.clone()] && whole.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(op.left(), [newer.clone()]);
+    assert_eq!(op.left(), std::slice::from_ref(&newer));
     op.asked();
 
     // The next run goes by it: the key `good`, at once. Its own read of
@@ -14060,10 +14060,10 @@ fn param_mode_writes_the_values_of_its_file_and_asserts_again() {
         ran.sent,
         [
             "PUT /param/held 1",
-            &assert_a_b[..],
+            assert_a_b,
             "PUT /param/a \"Ann\"",
             "PUT /param/b {\"n\":1}",
-            &assert_a_b[..],
+            assert_a_b,
             "GET /after",
         ],
         "{}",
@@ -14268,7 +14268,7 @@ fn param_mode_writes_no_default_that_is_not_a_value_to_write() {
         std::fs::write(d.join("p.api"), format!("{asserted}\n")).unwrap();
         let ran = run_in(&server, d, &["-s", "-m", "p.api"]);
         assert_eq!(ran.code, Some(0), "{path} {default}: {}", ran.stderr);
-        assert_eq!(ran.sent, [asserted.clone()], "{path} {default}");
+        assert_eq!(ran.sent, std::slice::from_ref(&asserted), "{path} {default}");
         assert!(ran.stdout.contains(&format!("{asserted}\n└─HTTP/1.1 409 Conflict")), "{path} {default}: {}", ran.stdout);
         assert_eq!(server.described(), asked.into_iter().collect::<Vec<_>>(), "{path} {default}");
     }
@@ -14459,7 +14459,7 @@ fn param_mode_writes_a_default_only_where_the_path_held_nothing() {
             // No `PUT` to the path: the run ends at the `409`, whose body is
             // the last thing on stdout, as it is without the default.
             assert_eq!(ran.code, Some(1), "{name}: {}\n{}", ran.stdout, ran.stderr);
-            assert_eq!(ran.sent, [asserted.clone()], "{name}");
+            assert_eq!(ran.sent, std::slice::from_ref(&asserted), "{name}");
             assert_eq!(ran.stderr, warned, "{name}");
             let body = ran.stdout.rsplit_once("409 Conflict").unwrap().1.split_once('\n').unwrap().1;
             let failed: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{name}: {e}: {body}"));

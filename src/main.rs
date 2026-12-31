@@ -2814,18 +2814,20 @@ fn highlight_bodies(input: &str, typing_at: Option<usize>) -> String {
         // All of a `confirm` line is its question.
         let is_question = line.split_whitespace().next().is_some_and(|first| first.eq_ignore_ascii_case("confirm"));
         let mut segment_at = 0;
-        while !is_question {
-            let (from, to) = chain_segment_bounds_at(line, segment_at);
-            if let Some(start) = line_body_start(&line[from..to]).map(|start| line_start + from + start).filter(|&start| start >= drawn) {
-                let (painted, len) = paint_body(&input[start..line_start + to], typing_at.and_then(|cursor| cursor.checked_sub(start)));
-                out.push_str(&input[drawn..start]);
-                out.push_str(&painted);
-                drawn = start + len;
+        if !is_question {
+            loop {
+                let (from, to) = chain_segment_bounds_at(line, segment_at);
+                if let Some(start) = line_body_start(&line[from..to]).map(|start| line_start + from + start).filter(|&start| start >= drawn) {
+                    let (painted, len) = paint_body(&input[start..line_start + to], typing_at.and_then(|cursor| cursor.checked_sub(start)));
+                    out.push_str(&input[drawn..start]);
+                    out.push_str(&painted);
+                    drawn = start + len;
+                }
+                if to >= line.len() {
+                    break;
+                }
+                segment_at = to + 2;
             }
-            if to >= line.len() {
-                break;
-            }
-            segment_at = to + 2;
         }
         if line_end >= input.len() {
             break;
@@ -3322,9 +3324,9 @@ fn clamp_input_viewport(rendered: &str, width: usize, max_lines: u16, cursor_lin
         out.push('\n');
         count += 1;
     }
-    for idx in start..end {
-        out.push_str(logical[idx]);
-        count += line_h(logical[idx]);
+    for (idx, line) in logical.iter().enumerate().take(end).skip(start) {
+        out.push_str(line);
+        count += line_h(line);
         if idx + 1 < end {
             out.push('\n');
         }
@@ -3552,13 +3554,11 @@ impl PickerState {
         }
 
         // Second pass: build formatted items with aligned URLs
-        for env_opt in &saved_connections {
-            if let Some(env) = env_opt {
-                let is_default = default_name.as_deref() == Some(env.name.as_str());
-                let suffix = if is_default { " ♥" } else { "  " };
-                let padding = max_alias_len.saturating_sub(str_width(&env.name)) + 3;
-                items.push(format!("{}{}{}{}", env.name, suffix, " ".repeat(padding), env.url));
-            }
+        for env in saved_connections.iter().flatten() {
+            let is_default = default_name.as_deref() == Some(env.name.as_str());
+            let suffix = if is_default { " ♥" } else { "  " };
+            let padding = max_alias_len.saturating_sub(str_width(&env.name)) + 3;
+            items.push(format!("{}{}{}{}", env.name, suffix, " ".repeat(padding), env.url));
         }
         items.push("+ Add new connection".to_string());
         saved_connections.push(None);
@@ -4000,10 +4000,10 @@ impl ConnectionFlow {
             let top_left = top_pad / 2;
             let top_right = top_pad - top_left;
             execute!(stdout, Print("\r\n"))?;
-            execute!(stdout, Print(format!("{}{}{}{}{}\r\n",
+            execute!(stdout, Print(format!("{}{} {} {}{}\r\n",
                 "╭".dimmed(),
                 "─".repeat(top_left).dimmed(),
-                format!(" {} ", "CommerceOS API".bold()),
+                "CommerceOS API".bold(),
                 "─".repeat(top_right).dimmed(),
                 "╮".dimmed()
             )))?;
@@ -4861,7 +4861,7 @@ fn url_ghost(url: &str) -> String {
     let localhost_full = "localhost:5000";
     let suffix = TENANT_DOMAIN;
     let lower = url.to_ascii_lowercase();
-    let starts_with_digit = url.chars().next().map_or(false, |c| c.is_ascii_digit());
+    let starts_with_digit = url.chars().next().is_some_and(|c| c.is_ascii_digit());
 
     if url.is_empty() || lower.starts_with("http://") || lower.starts_with("https://") {
         String::new()
@@ -5217,7 +5217,7 @@ fn main() {
                 // An option that is the last word of the line (`api -c`):
                 // clap calls it an invalid value, and names none.
                 let value = e.get(clap::error::ContextKind::InvalidValue).map(|v| v.to_string());
-                if e.kind() == clap::error::ErrorKind::InvalidValue && value.map_or(true, |v| v.is_empty()) {
+                if e.kind() == clap::error::ErrorKind::InvalidValue && value.is_none_or(|v| v.is_empty()) {
                     errln!("error: {} needs a value", option);
                     exit_process(1);
                 }
@@ -6771,8 +6771,6 @@ fn op_environment(env_data: &Value, selector: &str) -> Result<(String, String), 
     Ok((normalize_base_uri(text("url")?), text("key")?.to_string()))
 }
 
-/// Returns (connected, complete) where:
-/// - connected: true if server responded at all
 /// Whether a server with this `openapi-metadata-version` has a spec the
 /// client can complete from: 1.1 or later. Only the first two numbers are
 /// looked at, and a missing second one is 0, so `1.1`, `1.1.0`, `1.2-beta`,
@@ -6802,7 +6800,7 @@ fn metadata_version_has_spec(version: &str) -> bool {
 /// - connected: true if server responded
 /// - complete: true if server has openapi-metadata-version >= 1.1
 /// - streaming: true if response:streaming feature flag is present
-/// Err(status) for auth errors (401/403)
+/// - Err(status) for auth errors (401/403)
 fn check_connection(config: &Config) -> Result<(bool, bool, bool), u16> {
     let url = format!("{}{}/about", config.base_uri, config.api_path);
 
@@ -7100,13 +7098,13 @@ fn parse_request_line(line: &str) -> Option<(String, String, String)> {
         } else {
             let uri_end = uri_end(after_method);
             let uri = after_method[..uri_end].to_string();
-            let body = after_method[uri_end..].trim_start_matches(|c: char| c == ' ' || c == '\t').to_string();
+            let body = after_method[uri_end..].trim_start_matches([' ', '\t']).to_string();
             (first_upper, uri, body)
         }
     } else if starts_a_request(first_word) {
         let first_end = uri_end(&working);
         let uri = working[..first_end].to_string();
-        let body = working[first_end..].trim_start_matches(|c: char| c == ' ' || c == '\t').to_string();
+        let body = working[first_end..].trim_start_matches([' ', '\t']).to_string();
         ("GET".to_string(), uri, body)
     } else {
         return None;
@@ -8115,7 +8113,7 @@ fn is_os_junk(path: &std::path::Path) -> bool {
     match path.file_name().and_then(|n| n.to_str()) {
         Some(name) => {
             let lower = name.to_ascii_lowercase();
-            JUNK.iter().any(|j| *j == lower.as_str())
+            JUNK.contains(&lower.as_str())
         }
         None => false,
     }
@@ -16253,7 +16251,7 @@ impl OutTarget<'_> {
         if self.is_clipboard() {
             return copy_to_clipboard(text)
                 .map(|()| text.len() as u64)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e));
+                .map_err(io::Error::other);
         }
         if self.append {
             let before = file_len(self.path);
@@ -18680,7 +18678,7 @@ fn markdown_as_text(text: &str) -> String {
                     let apart = is_blank(before) && is_blank(after);
                     let in_word = c == '_' && is_word(before) && is_word(after);
                     if apart || in_word {
-                        out.extend(std::iter::repeat(c).take(run));
+                        out.extend(std::iter::repeat_n(c, run));
                     }
                     at += run;
                     continue;
@@ -19076,7 +19074,7 @@ fn param_form_drawn(
     let rows_of = match answer.filter(|_| asked.is_some()) {
         Some(true) => Some(Rows::Read),
         Some(false) => Some(Rows::Typed),
-        None => Some(Rows::Lines).filter(|_| unfolded),
+        None => unfolded.then_some(Rows::Lines),
     };
     let preview = match rows_of.filter(|_| width >= 12) {
         Some(_) if avail == usize::MAX || total(true, cost(chosen, chosen, PREVIEW_ROWS), info.len(), true) <= avail => PREVIEW_ROWS,
@@ -21108,7 +21106,7 @@ fn paste_in_index_mode(input: &str, cursor_pos: usize) -> bool {
     let byte_idx = char_to_byte_idx(input, cursor_pos);
     // The cursor must sit at the END of its token (next char is whitespace or
     // end of input) — expanding mid-token would splice text into the URI.
-    if !input[byte_idx..].chars().next().map_or(true, |c| c.is_whitespace()) {
+    if !input[byte_idx..].chars().next().is_none_or(|c| c.is_whitespace()) {
         return false;
     }
     let before_cursor = &input[..byte_idx];
@@ -21589,7 +21587,7 @@ fn parse_input(state: &mut AppState, input: &str) {
             state.uri = after_method_trimmed[..uri_end].to_string();
             // Body is everything after URI; trim leading spaces/tabs but preserve newlines
             let after_uri = &after_method_trimmed[uri_end..];
-            let body = after_uri.trim_start_matches(|c: char| c == ' ' || c == '\t');
+            let body = after_uri.trim_start_matches([' ', '\t']);
             state.body = if body.trim().is_empty() { String::new() } else { body.to_string() };
         }
     } else if starts_a_request(first_word) {
@@ -21598,7 +21596,7 @@ fn parse_input(state: &mut AppState, input: &str) {
         state.uri = trimmed[..first_end].to_string();
         // Body is everything after URI; trim leading spaces/tabs but preserve newlines
         let after_uri = &trimmed[first_end..];
-        let body = after_uri.trim_start_matches(|c: char| c == ' ' || c == '\t');
+        let body = after_uri.trim_start_matches([' ', '\t']);
         state.body = if body.trim().is_empty() { String::new() } else { body.to_string() };
     }
 }
@@ -23282,7 +23280,7 @@ impl BodyShape {
 fn expected_body_shape(state: &AppState, uri: &str) -> BodyShape {
     let is_array = state.array_endpoints.contains(uri);
     let (schema, _, _) = resolve_type_at_path(state, &format!("{}/", uri.trim_end_matches('/')));
-    let is_object = schema.map_or(false, |s| state.schema_props.contains_key(&item_schema(state, s)));
+    let is_object = schema.is_some_and(|s| state.schema_props.contains_key(&item_schema(state, s)));
     match (is_array, is_object) {
         (true, true) => BodyShape::ArrayOfObjects,
         (true, false) => BodyShape::ArrayOfScalars,
@@ -23455,7 +23453,7 @@ fn cycle_method(state: &mut AppState) {
 
     // If not on GET and >5s since last cycle, reset to GET instead of cycling
     let stale = state.last_method_cycle
-        .map_or(true, |t| t.elapsed() > Duration::from_secs(5));
+        .is_none_or(|t| t.elapsed() > Duration::from_secs(5));
     let new_method = if stale && current != "GET" {
         "GET"
     } else {
@@ -24475,7 +24473,7 @@ fn render_input_content(state: &mut AppState, width: usize) -> (String, u16, Str
     let last_line = lines.last().unwrap_or(&"");
     let mut final_line = last_line.to_string();
 
-    let last_input_line = state.input.split('\n').last().unwrap_or("");
+    let last_input_line = state.input.split('\n').next_back().unwrap_or("");
     let last_line_len = str_width(&expand_tabs(last_input_line)) + str_width(&ghost) + 1;
 
     if !param_hint.is_empty() {
@@ -24583,7 +24581,7 @@ fn footer_indicator(state: &AppState, left_width: usize) -> Option<(usize, Strin
     (0..markers.len()).find_map(|from| {
         let label = markers[from..].join(" · ");
         let used = 2 + left_width + str_width(&label) + STREAMING_INDICATOR_MARGIN;
-        (width >= used + 1).then(|| (width - used, label))
+        (width > used).then(|| (width - used, label))
     })
 }
 
@@ -24801,15 +24799,10 @@ fn render<W: Write>(stdout: &mut W, state: &mut AppState) -> io::Result<()> {
     // - Help menu: its fixed rows, plus the streaming section when it applies
     let help_lines: u16 = help_line_count(state);
     let normal_lines: u16 = 2 + state.prev_input_lines; // ruler + input line(s) + hint
-    let lines_to_clear: u16 = if state.prev_show_help && !state.show_help {
-        help_lines  // Closing help - clear all help lines
-    } else if state.show_help && state.prev_show_help {
-        help_lines  // Help already showing - redraw help area
-    } else if state.show_help && !state.prev_show_help {
-        normal_lines  // Opening help - clear normal input, expand down
-    } else {
-        normal_lines  // Normal input area
-    };
+    // What the last frame drew is what is cleared: the help area if help was
+    // showing (it is closing, or drawn again), and else the input area (help
+    // is opening, or there is none).
+    let lines_to_clear: u16 = if state.prev_show_help { help_lines } else { normal_lines };
 
     // Update prev_show_help for next render
     state.prev_show_help = state.show_help;
@@ -25507,7 +25500,7 @@ fn index_spec(spec: ApiSpec, result: &mut BackgroundLoadResult) {
                         prop_type_map.insert(prop_name.clone(), array);
                     } else if prop_ref.examples.as_ref()
                         .and_then(|ex| ex.first())
-                        .map_or(false, |v| v.is_object())
+                        .is_some_and(|v| v.is_object())
                     {
                         // Property has object examples — mark as object-typed
                         prop_type_map.insert(prop_name.clone(), String::new());
@@ -25588,10 +25581,10 @@ fn index_spec(spec: ApiSpec, result: &mut BackgroundLoadResult) {
                 let mut enum_map: HashMap<String, Vec<String>> = HashMap::new();
                 for (prop_name, prop_ref) in props {
                     if let Some(ev) = &prop_ref.enum_values {
-                        let values: Vec<String> = ev.iter().filter_map(|v| {
+                        let values: Vec<String> = ev.iter().map(|v| {
                             match v {
-                                serde_json::Value::String(s) => Some(s.clone()),
-                                _ => Some(v.to_string()),
+                                serde_json::Value::String(s) => s.clone(),
+                                _ => v.to_string(),
                             }
                         }).collect();
                         if !values.is_empty() {
@@ -25624,7 +25617,7 @@ fn index_spec(spec: ApiSpec, result: &mut BackgroundLoadResult) {
             // Extract subtypes from x-child-types (metadata v1.2+) or allOf fallback
             if let Some(children) = &schema.x_child_types {
                 result.subtypes.entry(name.clone())
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .extend(children.iter().cloned());
             } else if let Some(all_of) = &schema.all_of {
                 for ref_item in all_of {
@@ -25632,7 +25625,7 @@ fn index_spec(spec: ApiSpec, result: &mut BackgroundLoadResult) {
                         if let Some(base_name) = ref_path.strip_prefix("#/components/schemas/") {
                             result.subtypes
                                 .entry(base_name.to_string())
-                                .or_insert_with(Vec::new)
+                                .or_default()
                                 .push(name.clone());
                         }
                     }
@@ -25767,11 +25760,7 @@ fn schema_inherits_from(parent_types: &HashMap<String, String>, schema: &str, an
 
 fn extract_schema_name(ref_path: &str) -> Option<String> {
     const PREFIX: &str = "#/components/schemas/";
-    if ref_path.starts_with(PREFIX) {
-        Some(ref_path[PREFIX.len()..].to_string())
-    } else {
-        None
-    }
+    ref_path.strip_prefix(PREFIX).map(str::to_string)
 }
 
 /// Where in a JSON body the cursor stands.
@@ -26167,7 +26156,7 @@ fn json_completions(state: &AppState, ctx: &JsonContext) -> Vec<String> {
 
     if ctx.pos == JsonPos::Key {
         let is_common_identifiers = schema_inherits_from(&state.parent_types, schema_name, "common identifiers");
-        let has_subtypes = !is_common_identifiers && state.subtypes.get(schema_name).map_or(false, |s| !s.is_empty());
+        let has_subtypes = !is_common_identifiers && state.subtypes.get(schema_name).is_some_and(|s| !s.is_empty());
         // Key position — offer property names from schema
         if let Some(props) = state.schema_props.get(schema_name) {
             for prop in props {
@@ -26453,7 +26442,7 @@ fn apply_json_completion(state: &mut AppState, ctx: &JsonContext) {
             // Cursor on the blank inner line
             state.cursor_pos = cursor_after_replacement + 1 + inner_indent.len();
         } else {
-            state.input.insert_str(cursor_byte_after, " ");
+            state.input.insert(cursor_byte_after, ' ');
             state.cursor_pos = cursor_after_replacement + 1;
         }
         // What Tab completes next is in the block, unless it is still
@@ -26699,8 +26688,7 @@ fn handle_file_tab_completion(state: &mut AppState) {
     // Check for ~ operator on body file argument
     if let Some((file_part, after_tilde)) = body_file_operator(&ctx) {
         let (file_part, after_tilde) = (file_part.to_string(), after_tilde.to_string());
-        if after_tilde.starts_with("map(") {
-            let inside_raw = &after_tilde[4..];
+        if let Some(inside_raw) = after_tilde.strip_prefix("map(") {
             // Strip trailing ) so cycling works after a completed type name
             let inside = inside_raw.trim_end_matches(')');
             let has_closing_paren = inside_raw.ends_with(')');
@@ -27161,7 +27149,7 @@ fn tab_pressed(state: &mut AppState) -> bool {
     with_chain_segment_view(state, |state| {
         // If input already has body content (brackets), don't fall through to URI completion
         let has_body_content = find_body_start(&state.input)
-            .map_or(false, |bs| state.input[bs..].trim().starts_with(|c: char| c == '[' || c == '{'));
+            .is_some_and(|bs| state.input[bs..].trim().starts_with(['[', '{']));
         let cursor_byte = char_to_byte_idx(&state.input, state.cursor_pos);
         let at_line_end = cursor_byte == state.input.len();
         if has_body_content && cursor_byte > line_uri_at(&state.input, char_to_byte_idx(&state.input, state.cursor_pos)).end {
@@ -27207,7 +27195,7 @@ fn tab_pressed(state: &mut AppState) -> bool {
             return true;
         }
         // Complete if URI contains a delimiter (we're typing after /, (, or ~)
-        let has_delim = uri.rfind(|c| c == '/' || c == '(' || c == '~').is_some();
+        let has_delim = uri.rfind(['/', '(', '~']).is_some();
         let should_complete = has_delim || had_completions;
 
         if !state.endpoints.is_empty() && should_complete {
@@ -27258,8 +27246,7 @@ fn get_completion_ghost(state: &AppState) -> String {
         }
         // Check for ~ operator on body file argument
         if let Some((_, after_tilde)) = body_file_operator(&ctx) {
-            if after_tilde.starts_with("map(") {
-                let inside_raw = &after_tilde[4..]; // after "map("
+            if let Some(inside_raw) = after_tilde.strip_prefix("map(") {
                 // Closed: the name is whole, whatever other name starts so.
                 if inside_raw.ends_with(')') {
                     return String::new();
@@ -27331,7 +27318,7 @@ fn get_completion_ghost(state: &AppState) -> String {
     }
 
     // Only show ghost text if URI contains a delimiter (we're typing after /, (, or ~)
-    if uri.rfind(|c| c == '/' || c == '(' || c == '~').is_none() {
+    if uri.rfind(['/', '(', '~']).is_none() {
         return body_bracket_ghost();
     }
 
@@ -27425,7 +27412,7 @@ fn get_completion_ghost_at_cursor(state: &AppState) -> String {
     let uri = &state.input[at.start..cursor_byte];
 
     // Only show ghost text if the URI contains a delimiter
-    if uri.rfind(|c: char| c == '/' || c == '(' || c == '~').is_none() || cycling_uri(state, uri) {
+    if uri.rfind(['/', '(', '~']).is_none() || cycling_uri(state, uri) {
         return String::new();
     }
 
@@ -27834,7 +27821,7 @@ fn get_file_completions_with(partial: &str, backslash_separates: bool) -> Vec<St
     // Split into directory and file prefix, at the last separator as it is
     // written: `Path` has no name for `.` and `..`, and took `> ..` for
     // nothing typed in the working directory.
-    let (dir, file_prefix) = match expanded.rfind(|c| c == '/' || c == std::path::MAIN_SEPARATOR) {
+    let (dir, file_prefix) = match expanded.rfind(['/', std::path::MAIN_SEPARATOR]) {
         Some(last_separator) => {
             (std::path::PathBuf::from(&expanded[..=last_separator]), expanded[last_separator + 1..].to_string())
         }
@@ -28052,10 +28039,9 @@ fn complete_path(state: &AppState, uri: &str) -> Vec<String> {
     let base_path = parent_uri.strip_suffix('/').unwrap_or(&parent_uri);
 
     // Detect *member projection mode (e.g., /pos-profiles/*name)
-    let (star_mode, clean_partial) = if partial.starts_with('*') {
-        (true, &partial[1..])
-    } else {
-        (false, partial)
+    let (star_mode, clean_partial) = match partial.strip_prefix('*') {
+        Some(rest) => (true, rest),
+        None => (false, partial),
     };
 
     if star_mode {
@@ -28445,8 +28431,7 @@ fn resolve_type_at_path(state: &AppState, uri: &str) -> (Option<String>, bool, O
     let mut expects_index = false;
     let mut index_hint: Option<String> = None;
 
-    for i in start_idx..path_parts.len() {
-        let segment = path_parts[i];
+    for &segment in path_parts.iter().skip(start_idx) {
 
         // Skip empty segments
         if segment.is_empty() {
@@ -28569,7 +28554,7 @@ fn get_param_hint(state: &AppState, uri: &str) -> String {
     }
 
     // Find the last delimiter position
-    let last_delim = uri.rfind(|c| c == '/' || c == '~' || c == '(').unwrap_or(0);
+    let last_delim = uri.rfind(['/', '~', '(']).unwrap_or(0);
 
     // Get the parent path (with trailing slash) and current segment
     let (parent_uri, current_segment) = if last_delim > 0 {
@@ -30293,9 +30278,9 @@ mod tests {
             ("raw", Setting::Raw(true), Setting::Raw(false)),
             ("stream", Setting::Stream(true), Setting::Stream(false)),
         ] {
-            assert_eq!(set(&format!(r#"{{"{name}":true}}"#)), [on.clone()], "{name}");
-            assert_eq!(set(&format!(r#"{{"{name}":false}}"#)), [off.clone()], "{name}");
-            assert_eq!(set(&format!(r#"{{"{name}":null}}"#)), [off.clone()], "{name}");
+            assert_eq!(set(&format!(r#"{{"{name}":true}}"#)), std::slice::from_ref(&on), "{name}");
+            assert_eq!(set(&format!(r#"{{"{name}":false}}"#)), std::slice::from_ref(&off), "{name}");
+            assert_eq!(set(&format!(r#"{{"{name}":null}}"#)), std::slice::from_ref(&off), "{name}");
             assert_eq!(on.name(), name);
             // A setting alone is shown as the line that sets it.
             assert_eq!(on.line(), format!(r#"set {{"{name}":true}}"#));
@@ -30428,7 +30413,7 @@ mod tests {
         assert_eq!(
             steps("set {\"include-nulls\":true}\nset {\"export\":\"a.b.c\"}\nplain.api\n", false),
             [
-                written(nulls.clone(), &[nulls.clone()]),
+                written(nulls.clone(), std::slice::from_ref(&nulls)),
                 written(export("a.b.c"), &[nulls.clone(), export("a.b.c")]),
                 scope(&[]),
                 get("/plain"),
@@ -30459,11 +30444,11 @@ mod tests {
         assert_eq!(
             steps("set {\"include-nulls\":true}\nown.api\n", false),
             [
-                written(nulls.clone(), &[nulls.clone()]),
+                written(nulls.clone(), std::slice::from_ref(&nulls)),
                 scope(&[]),
                 written(export("in.ner.id"), &[export("in.ner.id")]),
                 get("/own"),
-                scope(&[nulls.clone()]),
+                scope(std::slice::from_ref(&nulls)),
             ]
         );
         // After `off` an include needs nothing around it again.
@@ -30523,7 +30508,7 @@ mod tests {
             Setting::Timeout(Some(30)),
         ];
         for setting in &all {
-            assert_eq!(apply_set_step(&mut config, &Some(set_of(setting)), &file(&[setting.clone()])), []);
+            assert_eq!(apply_set_step(&mut config, &Some(set_of(setting)), &file(std::slice::from_ref(setting))), []);
         }
         apply_set_step(&mut config, &None, &file(&all));
         assert_eq!(config.export_id.as_deref(), Some("a.b.c"));
@@ -30548,7 +30533,7 @@ mod tests {
             (Setting::Timeout(None), "--timeout 30"),
             (Setting::Timeout(Some(5)), "--timeout 30"),
         ] {
-            let said = apply_set_step(&mut config, &Some(set_of(&line)), &file(&[line.clone()]));
+            let said = apply_set_step(&mut config, &Some(set_of(&line)), &file(std::slice::from_ref(&line)));
             // With what the run holds for the setting, which a session says.
             assert_eq!(said, [(config.given.get(&line), option.to_string())], "{line:?}");
         }
@@ -30565,14 +30550,14 @@ mod tests {
         assert_eq!(config.timeout_secs, 30);
         // A line that asks for what holds anyway is kept from nothing.
         for setting in &all {
-            assert_eq!(apply_set_step(&mut config, &Some(set_of(setting)), &file(&[setting.clone()])), []);
+            assert_eq!(apply_set_step(&mut config, &Some(set_of(setting)), &file(std::slice::from_ref(setting))), []);
         }
 
         // `--no-stream` and `API_STREAM`.
         let mut config = Config { no_streaming: true, ..Config::default() };
         let stream = Setting::Stream(true);
         let options = |said: Vec<(Setting, String)>| said.into_iter().map(|(_, option)| option).collect::<Vec<_>>();
-        assert_eq!(options(apply_set_step(&mut config, &Some(set_of(&stream)), &file(&[stream.clone()]))), ["--no-stream"]);
+        assert_eq!(options(apply_set_step(&mut config, &Some(set_of(&stream)), &file(std::slice::from_ref(&stream)))), ["--no-stream"]);
         assert!(!config.stream_requested);
         let mut config = Config { stream_by_env: true, ..Config::default() };
         config.given.stream = true;
@@ -33010,7 +32995,7 @@ mod tests {
         // 15 rows of 80 on a cap of 7: `PUT /x ` and a compact body.
         let line: String = (0..1200).map(|i| char::from(b'a' + (i / 80) as u8)).collect();
         let shown_rows = |out: &str| -> Vec<String> {
-            out.split('\n').map(|row| visible_text(row)).collect()
+            out.split('\n').map(visible_text).collect()
         };
 
         // At the start: the first rows, and a marker below.
@@ -34578,7 +34563,6 @@ mod tests {
 
     #[test]
     fn classify_streamed_matches_buffered_within_the_prefix() {
-        use RequestOutcome::*;
         // A body that fit in the retained prefix decides exactly as a buffered
         // read would — streaming must not change chain semantics.
         for body in ["false", "null", "0", "\"\"", "[]", "{}", "true", "[{\"id\":1}]"] {
@@ -44237,7 +44221,7 @@ PUT /flags/open true   > /tmp/f.json
             "a/x/flag":{"was":false,"expected":{"is not in":[false]}},
             "a/x/open":{"was":null,"expected":{"is not":null}},
             "a/x/none":{"was":null,"expected":{"is in":[]}}}}"#;
-        let mut rows = failed_parameters(asked).unwrap();
+        let rows = failed_parameters(asked).unwrap();
         // The first of several alternatives is filled in, and tab goes on
         // through them.
         assert_eq!((rows[0].suggestions.clone(), rows[0].picked, rows[0].text.as_str()), (vec![json!("Ann"), json!("Bob")], Some(0), "Ann"));
@@ -44599,7 +44583,6 @@ PUT /flags/open true   > /tmp/f.json
         assert_eq!(rows(&one_line, false, true, 60), ["-----BEGIN PRIVATE KEY-----", "AAAA", "BBBB  … 1 more line"]);
         // No: the text as it is typed, folded over the rows.
         assert_eq!(rows(&one_line, false, false, 80), [one_line.as_str(), "", ""]);
-        let folded = |room: usize| -> Vec<String> { one_line.chars().collect::<Vec<_>>().chunks(room).map(|row| row.iter().collect()).collect() };
         // A line break that is written out is not folded apart.
         assert_eq!(rows(&one_line, false, false, 30), ["-----BEGIN PRIVATE KEY-----", "\\r\\nAAAA\\r\\nBBBB\\r\\n-----END P", "RIVATE KEY-----"]);
         // What does not fit in the rows is cut, in both.
@@ -44806,7 +44789,7 @@ PUT /flags/open true   > /tmp/f.json
         row.suggestions = vec![json!("Martin Törnwall"), json!("Anna Wester")];
         row.pick(0);
         let none = KeyModifiers::NONE;
-        let mut keys = |row: &mut ParamRow, keys: &[(KeyCode, KeyModifiers)]| {
+        let keys = |row: &mut ParamRow, keys: &[(KeyCode, KeyModifiers)]| {
             for (code, modifiers) in keys {
                 assert!(row.edit(*code, *modifiers), "{code:?}");
             }
